@@ -1,0 +1,24 @@
+# 目标硬件唯一：Tesla T10（Turing sm_75）。其他架构一律拒绝配置，
+# 免得有人误用 86/89/120 编出在 T10 上跑不了的二进制（seppia 就是这么栽的）。
+
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "")
+  set(CMAKE_CUDA_ARCHITECTURES 75 CACHE STRING "CUDA architectures" FORCE)
+endif()
+
+if(NOT CMAKE_CUDA_ARCHITECTURES MATCHES "^75$")
+  message(FATAL_ERROR
+    "prototype-t10 只支持 sm_75（4xTesla T10）。收到 CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES}。"
+    " 要移植到别的代际请先改本文件与 docs/CONTRACTS.md 的架构假设。")
+endif()
+
+add_compile_options(
+  $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wshadow -Wconversion>
+  $<$<COMPILE_LANGUAGE:CXX>:-Wno-unused-parameter>
+  $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -lineinfo -Xcompiler=-Wall,-Wextra>)
+
+if(PT10_FAST_MATH)
+  add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
+else()
+  # 数值门要求 GPU 与 CPU 参考实现在容差内可复现，默认不开 fast math。
+  add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:-fmad=true>)
+endif()

@@ -1,0 +1,12 @@
+build/
+build-*/
+.cache/
+compile_commands.json
+*.o
+*.obj
+*.exe
+*.pdb
+*.log
+CMakeUserPresets.json
+tests/data/*.tmp
+__pycache__/

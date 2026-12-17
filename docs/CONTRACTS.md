@@ -1,0 +1,73 @@
+# prototype-t10 接口契约（v0 · 约束性）
+
+本文是并行开发的**唯一仲裁依据**。任何人（含 worker Agent）与本文冲突的实现，以本文为准；要改本文必须在协同看板发 `decision_needed` 并由协调器裁决。
+
+命名空间 `pt10`。语言 C++17。构建 CMake ≥ 3.24 + Ninja。CUDA 架构**只允许 sm_75**（硬门，见 `cmake/Cuda75.cmake`）。第三方只允许两个单头库（`third_party/httplib.h`、`third_party/json.hpp`，均 MIT），**不引入 ggml / llama.cpp / NCCL**。
+
+## 一、v0 范围（已与用户确认）
+
+**进 v0**
+
+1. GGUF 直读（mmap，无 ggml）：metadata、tensor 目录、按层惰性加载、多文件 bundle、块量化 CPU 解码 + GPU 上传。
+2. OpenAI + Anthropic 两套 HTTP API（含 SSE 流式、`/v1/models`、`/health`、Anthropic `count_tokens`），错误体各自按对方规范。
+3. 架构可扩展：前向路径**只依赖 `pt10::arch::Profile`**；`Qwen4ExpMoE` 与 `Qwen4Dense` 两种 kind 由 GGUF metadata 驱动切换，新增 kind 不得改 `src/model/` 与 `src/kernels/`。
+4. 4 卡 TP 的**结构与接口**：rank 进程模型、rendezvous、shard plan、peer-write allreduce，并过 2-rank 通信 smoke test。
+5. PLE host-RAM n-gram 表：mmap + pinned/UVA 读路径 + GPU 查询融合点。
+6. 单机单流为主的 decode（并发批量推 v1）。
+
+**推 v1**：rk4v4 级 4-bit KV（接口留好，v0 用 F16）、CUDA Graph、投机解码（MTP/DFlash2 按域开关）、连续批处理、prefix/context 缓存恢复、IQ3_XXS 等重表量化解码。
+
+**M2（骨架之后的第二个里程碑）**：35B-A3B 在 4 卡端到端出 token。v0 的验收是「关键路径打通」：真实 bundle 直读 + 单层/子集前向数值对齐 + API 全链路（可对 MockEngine）+ 远程 sm_75 构建与测试全绿。
+
+## 二、目录与归属（写冲突的唯一解）
+
+| 路径 | owner | 说明 |
+|---|---|---|
+| `CMakeLists.txt`、`cmake/**`、`third_party/**`、`scripts/**`、`.gitignore` | `w-infra` | 构建体系与远程构建脚本 |
+| `src/arch/**`、`docs/ARCHITECTURE.md` | `w-infra` | Profile 构建与 kind 工厂 |
+| `src/gguf/**`、`src/tensor/**`、`tests/gguf/**`、`tests/tensor/**`、`docs/BUNDLE-QWEN4.md` | `w-loader` | GGUF 直读、dtype/block 解码 |
+| `src/kernels/**`、`src/tools/**`、`tests/kernels/**` | `w-kernel` | sm_75 内核（shale MIT 移植 + 自写）与标定工具 |
+| `src/server/**`、`src/tokenizer/**`、`src/serve/**`、`tests/{server,tokenizer}/**`、`docs/API.md` | `w-api` | HTTP/SSE、两套 API、分词器 |
+| `src/parallel/**`、`tests/parallel/**` | `w-tp` | rank 模型、shard plan、allreduce |
+| `src/model/**`、`src/engine/**`、`tests/{model,engine}/**` | `w-model` | 前向组装、CPU 参考实现、decode 循环 |
+| `src/kv/**`、`src/ple/**`、`tests/{kv,ple}/**` | `w-kvple` | KV 分页 + codec 接口、PLE 表 |
+| `tests/integration/**`、`docs/STATUS.md` | `w-integrate` | 端到端与数值黄金门 |
+| `include/pt10/**`、`docs/CONTRACTS.md` | **coordinator** | 公共头与契约已冻结；worker 不得改 |
+
+worker 只能改自己 ownedScope 内的文件。公共头确实需要变更时：**发看板 `decision_needed`，不要自己改头**。私有头（`src/<自己的域>/*.hpp`）自由。
+
+## 三、数值与验收纪律
+
+1. **CPU 参考实现优先**：每个 GPU 内核必须有一个 CPU 参考实现（`tests/` 内），GPU vs CPU 容差门：块量化解码**逐位一致**；F16 计算路径相对误差 ≤ 1e-2 且给出误差分布；宣称「与 NInfer 对齐」时必须附 NInfer 的导出读数与导出命令。
+2. **禁止用文档数字当验收**：内核性能一律本机（WS-DEV T10）实测，工具是 `pt10-probe`，每内核报 GB/s 与占实测峰值（375 GB/s）的比例。
+3. **构建门**：任何任务置 `in_review` 前，必须在 WS-DEVGUET 上 `-DCMAKE_CUDA_ARCHITECTURES=75` 全量配置 + 编译 + `ctest --output-on-failure` 全绿（用 `scripts/remote-build.ps1`）。本地 Windows 无 CUDA 工具链，不允许只凭本地语法检查交差。
+4. **来源标注**：从 shale 移植的每个文件首部必须写
+   `// SPDX-License-Identifier: MIT`
+   `// provenance: shale (VecSzn / PolyStrata) engine/src/poly/<file> @ <上游 commit>`
+   自写文件写 `// SPDX-License-Identifier: Apache-2.0`。**seppia 是 BUSL-1.1，只允许借设计，禁止复制任何代码行。**
+5. **不可比数据不许混用**：shale 的 tok/s 全部来自单张改装 2080 Ti 22G（68 SM、616 GB/s），不得与 T10（56 SM、实测 375 GB/s）直接加减；跨机换算必须注明是按带宽（0.609）还是按 SM 数（0.82）。
+
+## 四、关键工程决定（已定，不再讨论）
+
+- **TP 交换走 P2P peer-write，不用 NCCL**：NInfer 生产 decode 实测 8 KiB peer-write 一轮 `4.83 µs × 80 ≈ 0.39 ms`（占轮时 ≈3.5%），已证明这条路在 T10 上够用且开销可控；allreduce 用 push+reduce 两趟或 one-shot（小消息）。
+- **单流不要指望流水线收益**：2TP+2PP 下 dev0 ∩ dev2 = 0，单流零流水线重叠；PP 只在多请求并发时摊薄。拓扑默认 `2TP+2PP`（对齐现网）与 `TP4` 两条都要能配。
+- **字节账是设计输入**：B=1 时四卡合计约 `3.471 GB/token`、每卡 `1.7356 GB`，理想带宽墙 `216 tok/s`，基线落在其 41.87%。内核与内存布局设计必须以此为分母，不得凭直觉。
+- **注意力 head-dim 是 256**：shale 的 `fattn_q8_sm75` 只支持 head-dim **128**，移植到 d256 属于**照配方重写**，不能整文件复制后声称已支持。
+- **KV v0 用 F16 + 可插拔 codec 接口**：rk4v4（Lloyd-Max + Hadamard，实测 8,160 B/token、PPL ±0.09%）在 v1 接入 `KvCodec`，接口必须现在就留准。
+- **Tokenizer 的 chat template** 从 GGUF metadata 取 Jinja 模板；v0 只要求实现目标模型模板实际用到的构造子集，并在 `docs/API.md` 写清不支持的构造与降级行为。
+
+## 五、公共头一览（已冻结在 `include/pt10/`）
+
+| 头 | 内容 |
+|---|---|
+| `types.hpp` | `DType`、块大小表、`Error`、常量 |
+| `device.hpp` | 设备探测、拓扑、`DeviceArena`/`DeviceBuffer` |
+| `tensor.hpp` | `Shape`、`TensorRef`、layout、slice |
+| `gguf.hpp` | `GgufFile`/`GgufBundle`、metadata、tensor 目录、惰性加载、词表访问 |
+| `arch.hpp` | `ModelKind`、`Profile`、`profile_from_gguf`、kind 工厂 |
+| `kv.hpp` | 分页 KV、`KvFormat`、`KvCodec` 接口 |
+| `ple.hpp` | PLE 表 mmap、驻留策略、GPU 查询句柄 |
+| `parallel.hpp` | `Topology`、`RankContext`、`ShardPlan`、集合通信接口 |
+| `engine.hpp` | `EngineConfig`/`Engine`、`SamplingParams`、`TokenSink`、`Usage` |
+| `tokenizer.hpp` | 分词器与 chat template 接口 |
+| `api.hpp` | HTTP 路由、SSE 事件、OpenAI/Anthropic DTO |
