@@ -28,6 +28,9 @@ enum class DType : std::uint8_t {
   Q8_0,
   IQ3_XXS,
   IQ4_XS,
+  /// 32 元素 / 18 字节：f16 scale + 16 字节 nibble 索引，值 = d * kvalues_iq4nl[nibble]。
+  /// 真实 bundle 的 token_embd.weight 用这个类型，没有它词嵌入无法解码。
+  IQ4_NL,
   Q2_K,
 };
 

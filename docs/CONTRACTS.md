@@ -40,6 +40,8 @@ worker 只能改自己 ownedScope 内的文件。公共头确实需要变更时�
 
 `include/pt10/types.hpp` 与 `include/pt10/tensor.hpp` 声明的自由函数（`to_string(DType)`、`dtype_from_name`、`dtype_is_block_quantized`、`dtype_is_floating`、`dtype_block_elements`、`dtype_block_bytes`、`dtype_row_bytes`、`Shape::nelement`、`slice_rows*`、`f16_to_f32` / `f32_to_f16`）**只由 `src/tensor/dtype.cpp` 与 `src/tensor/tensor.cpp` 实现**（owner: w-loader）。`src/arch/` 只实现 `arch.hpp` 声明的符号，不得再定义上面任何一个；`arch::to_string(ModelKind/LayerKind/TensorRole)` 在 `pt10::arch` 命名空间内，不冲突。各域是独立静态库，重复定义在最终链接才会爆，所以必须现在就不重复。
 
+**2026-12-17 14:05 追加**：`DType` 新增 `IQ4_NL`（32 元素/18 字节，f16 scale + 16 字节 nibble 索引，值 = `d * kvalues_iq4nl[nibble]`）。依据：真实 text 权重的 `token_embd.weight` 就是 IQ4_NL（0.474 GiB），不加则词嵌入无法解码。块几何、名字 `"IQ4_NL"`、`dtype_is_block_quantized=true` 归 `src/tensor/dtype.cpp` 实现（owner: w-loader）。**新增枚举值后，各域对 `DType` 做穷举 switch 的地方必须同步**（缺 default 会出 `-Wswitch`）。
+
 ## 二·三 主机资源纪律（2026-12-17 13:40 修订，硬约束）
 
 **前提已变更**（用户 2026-12-17 13:30 确认）：
