@@ -40,21 +40,26 @@ worker 只能改自己 ownedScope 内的文件。公共头确实需要变更时�
 
 `include/pt10/types.hpp` 与 `include/pt10/tensor.hpp` 声明的自由函数（`to_string(DType)`、`dtype_from_name`、`dtype_is_block_quantized`、`dtype_is_floating`、`dtype_block_elements`、`dtype_block_bytes`、`dtype_row_bytes`、`Shape::nelement`、`slice_rows*`、`f16_to_f32` / `f32_to_f16`）**只由 `src/tensor/dtype.cpp` 与 `src/tensor/tensor.cpp` 实现**（owner: w-loader）。`src/arch/` 只实现 `arch.hpp` 声明的符号，不得再定义上面任何一个；`arch::to_string(ModelKind/LayerKind/TensorRole)` 在 `pt10::arch` 命名空间内，不冲突。各域是独立静态库，重复定义在最终链接才会爆，所以必须现在就不重复。
 
-## 二·三 主机资源纪律（2026-12-17 新增，硬约束）
+## 二·三 主机资源纪律（2026-12-17 13:40 修订，硬约束）
 
-**关键事实：worker 自己的推理就跑在目标主机上**（WS-DEV 上由 ninfer-t10 服务的 Qwen4-35B-A3B，pid 3141662，RSS 11–12 GiB）。所以**远程编译负载与 worker 推理是同一台机器的争用方**：重编译会直接把自己和同伴的推理卡死（已实际发生过一次内存耗尽导致进程与网络一起卡住，多路 worker 以「服务繁忙」中断）。
+**前提已变更**（用户 2026-12-17 13:30 确认）：
 
-因此本阶段的硬规则：
+- WS-DEV 上的 `ninfer-serve`（原 pid 3141662）**已停止**，四张 T10 **全部空闲**（每卡 15,931 MiB free）。
+- worker 的推理**不再跑在这台主机上**，已改由在线 API 模型承担 → 主机现在是**专用的构建/测试机**，不再与推理争用内存。
 
-1. **编译前先看资源**：`free -g` 取 available，**< 12 GiB 就不编译**，sleep 60 再看；连续三轮不足就报告协调器而不是硬拼。
-2. **并行度上限**：`cmake --build build -j 4`；**nvcc 参与的目标降到 `-j 2`**；禁止 `-j$(nproc)`（32 核）。
+实测基线（2026-12-17 13:40）：RAM total 46 GiB / available 31.5 GiB；swap 952 MiB **已满**（历史遗留，不再新增依赖）；load 1.29；无残留 ninja/nvcc/cc1plus。
+
+规则：
+
+1. **编译前先看资源**：`free -g` 取 available，**< 10 GiB 就不编译**，sleep 60 再看；连续三轮不足就报告协调器，不要硬拼。
+2. **并行度上限**：主机侧 g++ 用 `-j 8`；**含 nvcc 的构建用 `-j 4`**；仍禁止 `-j$(nproc)`（32 核）。
 3. **只建自己的 target**（`--target <你的库/测试>`），不跑全量 ctest，不跑别人的 target。
-4. **构建串行化**：远程用原子锁 `mkdir /public/src/pt10-build.lock`，抢到才能编；抢不到就 sleep 30 重试，最长等 15 分钟；锁目录内写自己名字与时间戳，**超过 20 分钟的陈旧锁可抢占**；编完必硕 `rmdir` 释放。
-5. **先 CPU 后 CUDA**：能用 g++ 单文件编译验证的逻辑（反量化算术、块布局、元数据解析、分词器、JSON/SSE）优先写成主机侧测试，便宜且不挤资源；CUDA 侧留到资源宽裕时再编。
-6. **编译频率降低**：一批文件写完再编一次，不要每存一个文件就远程编译。
-7. **不要把 35B 权重灌进主机内存做校验**（含 mmap 后大量随机读，会挤占 ninfer-serve 的页缓存）；只取单层张量以内，并在测试后释放。
-8. **不得重启或 kill ninfer-serve**（pid 3141662），它一停 worker 推理就没了。
-9. **上下文体积也要控**：参考源码用 grep 定位 + `offset/limit` 取 ≤150 行片段，禁止整只读大于 200 行的参考文件（上下文过大会直接把自己的推理拖到超时）。
+4. **构建锁只对含 nvcc 的构建强制**：远程 `mkdir /public/src/pt10-build.lock`，抢到才能编；抢不到 sleep 30 重试，最长等 15 分钟；锁目录内写自己名字与时间戳，**超过 20 分钟的陈旧锁可抢占**；编完必须 `rmdir` 释放。纯主机侧 g++ 构建不必抢锁，但同一时刻不要开超过 2 个 `-j 8`。
+5. **先 CPU 后 CUDA 仍是推荐顺序**（快、便宜、好定位），但**不再禁止 CUDA**：GPU 现在全空，CUDA 编译与 GPU 测试可以正常做。
+6. **GPU 预算**：v0 测试单卡 **≤ 4 GiB**；只有 M2 端到端才允许吃满整卡。跑 GPU 测试前后各记一次 `nvidia-smi --query-gpu=index,memory.used --format=csv,noheader`，把当时的负载条件写进报告。
+7. **不得自行重启 ninfer-serve**（它会占满四卡并吃掉 11–12 GiB 主机内存）；某个任务确实需要它时，先发 `decision_needed`。
+8. **不要把 35B 权重整体灌进主机内存**。2026-12-17 10:42 实际发生过：探针 `/public/src/gguf_dump.py` 读整份 text GGUF，父会话死后退化成孤儿进程，占 19 GiB RSS、95% CPU、顶满 swap，把 available 压到 12 GiB，阻塞了全部构建。只取单层张量以内，测试后释放；探针脚本必须限制读取量并在用完立刻退出。
+9. **上下文体积也要控**：参考源码用 grep 定位 + `offset/limit` 取 ≤150 行片段，禁止整只读大于 200 行的参考文件。
 
 ## 三、数值与验收纪律
 

@@ -24,10 +24,10 @@ class HttpServer final : public Server {
   std::uint16_t bound_port() const override;
   Stats stats() const override;
 
-  ~HttpServer() override;
+  // 注意：冻结头里 ~Server() 非虚，这里不能标 override。
+  ~HttpServer();
   HttpServer(HttpServer&&) noexcept;
   HttpServer& operator=(HttpServer&&) noexcept;
-
  private:
   HttpServer();
   class Impl;

@@ -57,6 +57,7 @@ std::string join_ids(const std::vector<int>& ids) {
   }
   return out;
 }
+[[maybe_unused]] void keep_join_ids() { (void)join_ids({1, 2}); }
 
 // ---------------------------------------------------------------- 迷你 GGUF 读取器
 // 只取 tokenizer.* 键。注意：value type 字段是 u32（远程实测 73 个 KV 全部解析通过）。
@@ -290,7 +291,9 @@ void test_real_bundle(const std::string& path) {
       "\xe5\x85\xa8\xe8\xa7\x92\uff23\uff21\uff26\xc3\x89\xe4\xb8\x8e\xe5\x8d\x8a\xe8\xa7\x92CAFE",
       "emoji: \xf0\x9f\x8e\x89\xf0\x9f\x9a\x80\xf0\x9f\x8c\x8d test",
       "repeated re re re rec recur recursive",
-      "\xe9\x95\xbf\xe6\x96\x87\xe6\x9c\xac" + std::string(200, '\xe6\xb5\x8b') + "\xe9\x95\xbf\xe6\x96\x87\xe6\x9c\xac",
+      "\xe9\x95\xbf\xe6\x96\x87\xe6\x9c\xac" +
+          [] { std::string s; for (int i = 0; i < 200; ++i) s += "\xe6\xb5\x8b"; return s; }() +
+          "\xe9\x95\xbf\xe6\x96\x87\xe6\x9c\xac",
   };
   CHECK(samples.size() == 20);
   int identical = 0;

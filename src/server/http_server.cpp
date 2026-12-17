@@ -186,6 +186,7 @@ class HeartbeatWriter final : public SseWriter {
   SseWriter* inner_;
   std::string comment_;
   std::chrono::seconds interval_;
+  std::thread th_;
   std::mutex mu_;
   std::condition_variable cv_;
   std::atomic<bool> stop_{false};
@@ -266,24 +267,24 @@ ModelRegistry::~ModelRegistry() = default;
 
 void ModelRegistry::add(const std::string& alias, std::unique_ptr<Engine> engine) {
   std::lock_guard<std::mutex> lk(impl_->mu);
-  if (index.count(alias)) held[index[alias]].engine = std::move(engine);
+  if (impl_->index.count(alias)) impl_->held[impl_->index[alias]].engine = std::move(engine);
   else {
-    index[alias] = held.size();
-    held.push_back(Held{alias, std::move(engine)});
+    impl_->index[alias] = impl_->held.size();
+    impl_->held.push_back(Held{alias, std::move(engine)});
   }
   impl_->active[alias] = 0;
 }
 
 bool ModelRegistry::has(const std::string& alias) const {
   std::lock_guard<std::mutex> lk(impl_->mu);
-  return index.count(alias) > 0;
+  return impl_->index.count(alias) > 0;
 }
 
 std::vector<ModelRegistry::Entry> ModelRegistry::list() const {
   std::lock_guard<std::mutex> lk(impl_->mu);
   std::vector<Entry> out;
-  out.reserve(held.size());
-  for (const auto& h : held) out.push_back(Entry{h.alias, h.engine->info()});
+  out.reserve(impl_->held.size());
+  for (const auto& h : impl_->held) out.push_back(Entry{h.alias, h.engine->info()});
   return out;
 }
 
@@ -1303,7 +1304,7 @@ void HttpServer::start(bool block) {
   });
 
   if (block) {
-    join_conns();
+    im.join_conns();
   }
 }
 
@@ -1316,7 +1317,7 @@ void HttpServer::stop() {
     im.listen_fd = -1;
   }
   if (im.accept_thread.joinable()) im.accept_thread.join();
-  join_conns();
+  im.join_conns();
 }
 
 std::uint16_t HttpServer::bound_port() const { return impl_->port; }

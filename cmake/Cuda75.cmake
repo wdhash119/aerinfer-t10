@@ -11,10 +11,12 @@ if(NOT CMAKE_CUDA_ARCHITECTURES MATCHES "^75$")
     " 要移植到别的代际请先改本文件与 docs/CONTRACTS.md 的架构假设。")
 endif()
 
+# 注意：genex 内容含多个选项时必须整体加引号（否则分号在参数层被拆开），
+# -Xcompiler 内的逗号用 \, 转义。w-api 修复，见看板。
 add_compile_options(
-  $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wshadow -Wconversion>
-  $<$<COMPILE_LANGUAGE:CXX>:-Wno-unused-parameter>
-  $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -lineinfo -Xcompiler=-Wall,-Wextra>)
+  "$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wshadow;-Wconversion>"
+  "$<$<COMPILE_LANGUAGE:CXX>:-Wno-unused-parameter>"
+  "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;-lineinfo;-Xcompiler=-Wall\\,-Wextra>")
 
 if(PT10_FAST_MATH)
   add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)

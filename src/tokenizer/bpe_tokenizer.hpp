@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "pt10/tokenizer.hpp"
@@ -26,11 +27,21 @@ class Template;
 
 namespace pt10 {
 
-/// GPT-2 byte-to-unicode 表（0x20 等控制字节映射到 U+0120 等）。
-const std::array<std::uint32_t, 256>& byte_to_unicode_table();
-std::string byte_to_unicode_char(unsigned char b);
-/// 反向：token 字符串里的一个 UTF-8 码点 → 原始字节。非 byte-to-unicode 像的码点返回 false。
-bool byte_from_unicode_codepoint(std::uint32_t cp, unsigned char& out);
+/// C++17 没有 std::hash<pair>；merge rank 表的键哈希（w-api）。
+struct PairHash {
+  std::size_t operator()(const std::pair<int, int>& p) const noexcept {
+    const std::uint64_t h = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(p.first)) << 32) |
+                            static_cast<std::uint32_t>(p.second);
+    // splitmix64 finalizer
+    std::uint64_t z = h + 0x9e3779b97f4a7c15ULL;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return static_cast<std::size_t>(z ^ (z >> 31));
+  }
+};
+
+/// GPT-2 byte-to-unicode 表与正/反向映射是实现细节：定义在 bpe_tokenizer.cpp 的
+/// 匿名命名空间里，不在本头导出（测试与调用方都只经由 BpeTokenizer）。
 
 /// 从 VocabMeta 构造的 BPE 分词器。构造即建好 merge rank 表与特殊 token 表。
 class BpeTokenizer final : public Tokenizer {
@@ -74,7 +85,7 @@ class BpeTokenizer final : public Tokenizer {
   VocabMeta meta_;
   std::unordered_map<std::string, int> token_to_id_;
   /// pair(token id a, token id b) → merge rank（下标即 rank）。
-  std::unordered_map<std::pair<int, int>, int> merge_rank_;
+  std::unordered_map<std::pair<int, int>, int, PairHash> merge_rank_;
   /// 特殊 token 字符串 → id（CONTROL/USER_DEFINED 型）。
   std::unordered_map<std::string, int> special_to_id_;
   std::vector<std::int32_t> eos_tokens_;

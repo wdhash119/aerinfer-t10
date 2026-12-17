@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <climits>
 #include <cstring>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "tokenizer/jinja_mini.hpp"
@@ -609,6 +610,6 @@ Tokenizer::Status BpeTokenizer::status() const {
   return st;
 }
 
-bool BpeTokenizer::add_bos_default() const noexcept { return meta_.add_bos_token; }
+// add_bos_default 在头文件内 inline 定义。
 
 }  // namespace pt10

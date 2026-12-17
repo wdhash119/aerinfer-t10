@@ -5,6 +5,8 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <unordered_map>
+#include <unordered_map>
 
 namespace pt10::jinja_mini {
 namespace {
@@ -445,7 +447,6 @@ struct ExprParser {
       const std::size_t save = i;
       std::string maybe_name;
       ws();
-      const std::size_t id_start = i;
       while (i < s.size() && (std::isalnum(static_cast<unsigned char>(s[i])) || s[i] == '_')) maybe_name += s[i++];
       ws();
       if (!maybe_name.empty() && i < s.size() && s[i] == '=' &&
