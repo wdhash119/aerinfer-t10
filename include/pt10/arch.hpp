@@ -100,6 +100,11 @@ struct Profile {
   std::uint32_t vocab = 0;
   std::uint32_t context_train = 0;
   std::uint32_t n_mtp_layers = 0;
+  /// Hyper-connection（HC）几何。来自 GGUF 的 `hc_count` / `hc_lowrank`；
+  /// NInfer 侧校验 hc_lowrank == hidden/8、hc_count == 4。HC 矩阵宽度 = hc_count * hidden。
+  /// **v0 前向不建模 HC**：has_hc() 为真时前向必须抛 Error{Unsupported}，不允许静默按单流残差算。
+  std::uint32_t hc_count = 0;
+  std::uint32_t hc_lowrank = 0;
   AttentionDesc attn;
   MlpDesc mlp;
   MoeDesc moe;
@@ -111,6 +116,8 @@ struct Profile {
 
   bool has_moe() const noexcept { return kind == ModelKind::Qwen4ExpMoE && moe.n_experts > 0; }
   bool has_ple() const noexcept { return ple.enabled; }
+  /// 该模型是否带 hyper-connection。为真而前向未实现时，必须拒绝运行而不是算错。
+  bool has_hc() const noexcept { return hc_count > 0; }
   std::uint32_t experts_on_layer(std::uint32_t layer) const noexcept;
 };
 
