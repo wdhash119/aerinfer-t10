@@ -16,8 +16,15 @@
 //   PT10_QWEN4_MANIFEST            真实 .gguf-bundle manifest 路径（缺省回落到 WS-DEVGUET 默认路径）
 //   PT10_INTEGRATION_GOLDEN_FILE   覆盖黄金文件路径（缺省 <源码>/golden/qwen4_bundle_golden.txt）
 //
-// 真实 bundle（或其引用的文件）缺失时打印 SKIP 并以退出码 77 退出（CTest SKIP_RETURN_CODE=77），
-// 不 FAIL。黄金文件缺失属于仓库不完整，FAIL。
+// **SKIP 口径（收紧后，2026-12-17 起）**：只有「环境里没有这套真实权重」才允许 SKIP——
+//   ① manifest 路径不存在；② manifest 里引用的分片文件不存在（Error{Io} 且 message 以
+//      "open failed" 或 "bundle path does not exist" 开头，前者于 GgufFile::open
+//      src/gguf/gguf_file.cpp:183/:198，后者于 expand_gguf_paths src/gguf/bundle.cpp:309）。
+// 这两种情况打印 SKIP 并以退出码 77 退出（CTest SKIP_RETURN_CODE=77），不 FAIL。
+// **格式错误的 bundle 一律 FAIL**：manifest 的 JSON 语法错 / format 不是 gguf-bundle-v1 /
+// 缺 text 组件 / 分片不是合法 GGUF（magic、版本、目录截断、张量范围越界）都返回 1。
+// 判据刻意落在「文件级缺失」这一条 message 前缀上，而不是笼统的 Error::Code::Io——
+// 否则截断/坏 magic 这类真缺陷会被当成环境问题跳过。黄金文件缺失属于仓库不完整，FAIL。
 //
 // 注意：黄金文件里的哈希由**oracle 从文件原始块**计算，不取自 src/gguf 的解码输出；
 // src/gguf 的输出只用于与 oracle 逐位比较，不进入快照——避免黄金值同源导致的循环论证。
@@ -57,6 +64,12 @@ constexpr std::uint64_t kFnvPrime = 1099511628211ULL;
 
 int g_checks = 0;
 int g_failures = 0;
+
+// SKIP 判定用：只看 Error::what() 的前缀（Error 把 detail 拼在 message 后面，
+// 形如 "open failed: <path>"，因此前缀匹配即等价于命中 GgufFile::open 的文件缺失分支）。
+bool starts_with(const std::string& s, const char* prefix) {
+  return s.compare(0, std::strlen(prefix), prefix) == 0;
+}
 
 void check(bool ok, const std::string& what) {
   ++g_checks;
@@ -388,8 +401,16 @@ int main(int argc, char** argv) {
   try {
     bundle = GgufBundle::open(manifest);
   } catch (const Error& e) {
-    if (e.code() == Error::Code::Io) {
-      std::printf("[integration] SKIP: bundle open failed (missing/incomplete file): %s\n", e.what());
+    // 只有「引用的分片文件不存在」算环境缺失。两个来源：
+    //   GgufFile::open 的 "open failed"（src/gguf/gguf_file.cpp:183 Windows / :198 POSIX）；
+    //   expand_gguf_paths 的 "bundle path does not exist"（src/gguf/bundle.cpp:309，
+    //   manifest 的 text/ple 组件指向不存在的文件时走这里）。
+    // 其余 Error{Io}（bad GGUF magic、truncated GGUF、tensor extends past end of file …）
+    // 与全部其他错误码都是真缺陷 -> FAIL。
+    if (e.code() == Error::Code::Io &&
+        (starts_with(e.what(), "open failed") ||
+         starts_with(e.what(), "bundle path does not exist"))) {
+      std::printf("[integration] SKIP: bundle part file missing: %s\n", e.what());
       return kSkipReturnCode;
     }
     std::fprintf(stderr, "FAIL: GgufBundle::open(%s): %s\n", manifest.c_str(), e.what());
@@ -414,6 +435,18 @@ int main(int argc, char** argv) {
     snap.put("meta.vocab", std::to_string(profile.vocab));
     snap.put("meta.context_train", std::to_string(profile.context_train));
     snap.put("meta.preferred_activation", pt10::to_string(profile.preferred_activation));
+
+    // hyper-connection（HC）几何：GGUF 键 `qwen4exp.hyper_connection.count` / `.low_rank`
+    // （src/arch/profile_builder.cpp:75-76）。真实 bundle 必须 has_hc()==true；若这两个键
+    // 静默变 0，v0 前向会按「不带 HC」走单流残差而算错（arch.hpp:108-113 明令不允许），
+    // 因此这里对真实 bundle 直接断言，并把两个键钉进黄金快照。
+    snap.put("meta.hc.count", std::to_string(profile.hc_count));
+    snap.put("meta.hc.low_rank", std::to_string(profile.hc_lowrank));
+    snap.put("meta.hc.stream_width", std::to_string(profile.hc_count * profile.hidden));
+    check(profile.has_hc(), "profile.has_hc() true for the real qwen4exp bundle (HC must not read 0)");
+    check(profile.hc_lowrank * 8 == profile.hidden,
+          "HC low_rank == hidden/8 (NInfer 校验口径, qwen4_exp/config.cpp)");
+    check(profile.hc_count == 4, "HC count == 4 (NInfer 校验口径)");
 
     snap.put("meta.attn.n_heads", std::to_string(profile.attn.n_heads));
     snap.put("meta.attn.n_kv_heads", std::to_string(profile.attn.n_kv_heads));
@@ -494,6 +527,42 @@ int main(int argc, char** argv) {
              fs::path(bundle.primary().path()).filename().string());
     snap.put("bundle.tensor_count", std::to_string(bundle.tensors().size()));
 
+    // split.* 元数据的**观测**（不是校验）。v0 明确不对 split.tensors.count 做一致性校验
+    // （协调器裁决，看板 T-7 第 7 项）。实测（2026-12-17 WS-DEVGUET，直接开两个分片 dump kv）：
+    //   text 分片 …-text-UD-Q4_K_XL.gguf：n_kv=73、n_tensors=911，**无任何 split.* 键**；
+    //   ple   分片 …-ple-Q8_0.gguf：n_kv=3，只有 split.count=2 / split.no=1 /
+    //         split.tensors.count=912 三个键（gguf-split 把整份 PLE 表当成 text 的第 2 片切）。
+    // 因此「声明 912」与「单片实有 911」本来就不相等：912 = text 911 + ple 1，
+    // 正确口径是跨片求和后再比，而本层没有跨片求和的契约，故 v0 只观测不判。
+    // 下面把声明值原样写进快照，一旦上游换切分方式或元数据漂移，快照会显式变红而不是静默通过。
+    // 这与 docs/BUNDLE-QWEN4.md 一致：:15 说 manifest 的 text 组件是「单文件 GGUF v3（无 split.* 键）」，
+    // :16/:73 说 ple 分片自带 split.count=2 / split.no=1 / split.tensors.count=912。
+    // （:24-28/:74 讲的是另一种形态 `-NNNNN-of-MMMMM.gguf` 分片目录，那是 unsloth 的另一份权重，
+    //  与本 manifest 的 text/ple 组件不是同一文件，两者不矛盾。）
+    for (std::size_t pi = 0; pi < bundle.parts().size(); ++pi) {
+      const pt10::GgufFile& pf = bundle.parts()[pi];
+      const std::string pfx = "bundle.split.part" + std::to_string(pi) + ".";
+      snap.put(pfx + "basename", fs::path(pf.path()).filename().string());
+      snap.put(pfx + "has_split_keys", pf.has("split.count") ? "1" : "0");
+      snap.put(pfx + "count", std::to_string(pf.get_i64("split.count", -1)));
+      snap.put(pfx + "no", std::to_string(pf.get_i64("split.no", -1)));
+      snap.put(pfx + "tensors_count_declared", std::to_string(pf.get_i64("split.tensors.count", -1)));
+      snap.put(pfx + "tensors_actual", std::to_string(pf.n_tensors()));
+    }
+    // 观测事实的断言（只钉「实测到的键位确实是这样」，不把它当正确性门）。
+    const pt10::GgufFile& text_part = bundle.parts().at(0);
+    const pt10::GgufFile& ple_part = bundle.parts().at(1);
+    check(!text_part.has("split.count"),
+          "observation: text part carries NO split.* keys (911 tensors, n_kv=73)");
+    check(text_part.n_tensors() == 911, "observation: text part actually holds 911 tensors");
+    check(ple_part.get_i64("split.count", -1) == 2, "observation: ple part declares split.count=2");
+    check(ple_part.get_i64("split.no", -1) == 1, "observation: ple part declares split.no=1");
+    check(ple_part.get_i64("split.tensors.count", -1) == 912,
+          "observation: ple part declares split.tensors.count=912 (NOT checked against 911+1 by v0)");
+    check(ple_part.n_tensors() == 1, "observation: ple part actually holds 1 tensor");
+    check(bundle.tensors().size() == 912,
+          "observation: 912 catalog entries = 911 text + 1 ple (cross-part sum, not per-part)");
+
     const TensorInfo* ple_ti = bundle.find("per_layer_token_embd.weight");
     check(ple_ti != nullptr, "PLE table tensor per_layer_token_embd.weight located in bundle");
     if (ple_ti != nullptr) {
@@ -506,6 +575,32 @@ int main(int argc, char** argv) {
                    .filename()
                    .string());
       check(ple_ti->part_index != 0, "PLE table lives in the ple part, not the text part");
+      // PLE 表的真实形状（T-5/T-6 独立核过）：GGUF ne = [128, 160003584]，按本树 Shape 约定
+      // dims[0] = GGUF ne[0] = 128（每行元素数 = cols）、行数 = nelem/dims[0] = 160,003,584；
+      // nelem = 20,480,458,752，Q8_0 几何 34 B/32 值（1.0625 B/值）=> n_bytes = 21,760,487,424 B
+      // = 20.266 GiB；分片文件大小 21,760,487,616 B（差 192 B 头/目录）。
+      // 同时钉住「真实 bundle 的 metadata 里没有 ple.table_rows / ple.table_cols 键」：
+      // 上面 meta.ple.table_rows/table_cols 恒为 0 不是 bug，是权重本身不声明；
+      // 表的行列只能从张量目录取（src/ple 的 open_from_bundle 已改成这么做到）。
+      snap.put("bundle.ple_tensor.rows_from_shape",
+               std::to_string(ple_ti->shape.nelement() / ple_ti->shape.dims.front()));
+      snap.put("bundle.ple_tensor.cols_from_shape", std::to_string(ple_ti->shape.dims.front()));
+      snap.put("bundle.ple_tensor.part_file_bytes",
+               std::to_string(fs::file_size(bundle.parts()
+                                                .at(static_cast<std::size_t>(ple_ti->part_index))
+                                                .path())));
+      check(ple_ti->shape.dims.size() == 2 && ple_ti->shape.dims.front() == 128 &&
+                ple_ti->shape.nelement() / ple_ti->shape.dims.front() == 160003584ULL,
+            "PLE table geometry: cols=128, rows=160003584");
+      // n_bytes 按 ggml 行几何算（src/gguf/ggml_types.cpp:94-101）：Q8_0 = 32 元素/34 字节块
+      // （同文件 :25 的 {8,"Q8_0",32,34}），128 元素/行 = 4 块 = 136 B/行，
+      // 乘 160,003,584 行 = 21,760,487,424 B。**不是** 1 B/值。
+      check(ple_ti->n_bytes == 21760487424ULL,
+            "PLE table n_bytes == 136 B/row x 160003584 rows == 21760487424");
+      check(ple_ti->n_bytes * 32ULL == ple_ti->shape.nelement() * 34ULL,
+            "PLE table n_bytes matches Q8_0 geometry (34 B per 32 values)");
+      check(!profile.ple.enabled || profile.ple.table_rows == 0,
+            "real bundle declares no ple.table_rows (0 expected; rows come from the tensor dir)");
     }
 
     // ---- 3. ArchAdapter：role -> 张量名、必选张量表 ----
@@ -641,7 +736,10 @@ int main(int argc, char** argv) {
         << "#   engine/include/strata/artifact/dequant.hpp @ a8dc9f388181be32e863747226e333b640d8c99a (MIT)\n"
         << "# hash: 64-bit FNV-1a（offset 14695981039346656037, prime 1099511628211）逐字节作用于\n"
         << "#   oracle 解码出的 canonical F32 小端字节流（F16/BF16 经 oracle 转 F32；F32 原样）。\n"
-        << "# 真实 bundle 缺失时测试返回退出码 77（CTest SKIP），不 FAIL。\n";
+        << "# SKIP 只允许两种情形（退出码 77，CTest SKIP_RETURN_CODE=77）：manifest 路径不存在、\n"
+        << "#   或 manifest 引用的分片文件不存在。格式错误的 bundle（JSON 语法错 / format 不是\n"
+        << "#   gguf-bundle-v1 / 缺 text 组件 / 分片不是合法 GGUF）一律 FAIL。\n"
+        << "# 黄金值只由独立 oracle 从分片原始字节计算；src/gguf 的输出只参与逐位比对，不进快照。\n";
     for (const auto& kv : snap.kv) {
       out << kv.first << "=" << kv.second << "\n";
     }

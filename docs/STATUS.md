@@ -1,8 +1,27 @@
 # prototype-t10 状态汇总（`docs/STATUS.md`）
 
-更新时间：2026-12-17 14:15（GMT+8）。owner：w-integrate（看板 T-8）。
+更新时间：2026-12-18 00:44（GMT+8）。owner：w-integrate2（看板 T-7；前版 w-integrate / T-8）。
 口径：**只收有命令与输出行支撑的实测**，每个数字标注来源（哪个 worker / 看板消息 / 哪条命令）与当时的负载条件。
-未亲手复测、只是移交声明或仍缺实现的内容一律列在「未验」，不混入「已验」。看板任务 T-9/T-10/T-11/T-12/T-13（独立验收与 arch HC 补齐）截至本文件更新时仍为 `in_progress`，尚无验收报告。
+未亲手复测、只是移交声明或仍缺实现的内容一律列在「未验」，不混入「已验」。
+
+本轮（w-integrate2 / T-7，2026-12-18）对本文做了口径收正：
+① §1.4 删除无产物支撑的「229 GB/s」与「以 M-19 原报为准」，改为逐条引用
+`src/tools/probe-t10-2026-12-17*.json` 的文件名与文件内数值，并补齐 IQ4_NL 读数；
+② §1.4 新增「数值门口径」段：GPU/CPU「逐位一致」是同源对拍，不得写成充分门；
+③ §1.1 SKIP 口径收紧（只允许文件缺失，格式错误一律 FAIL）+ 黄金快照补 HC 与 split 键；
+④ §1.3 / §1.7 / §2 / §3 把已被 T-5、T-6 验收推翻的「未上 GPU」「open_from_bundle 未接」等旧句
+改成已验，并登记 v0 有意不做的缺口。
+
+第二轮（verifier-model 独立复现后，同一时间）继续清理过期状态：
+⑤ §1.2–§1.7 小节标题的 `in_review` / `in_progress` 全部改为看板实际状态（done），
+⑥ §1.5 补 T-10 后的当前读数（server 109 / tokenizer 71）并把「`--gguf` 未复跑」「weak 符号桥接」
+改成已验/已改，§1.6 补 2-rank / 4-rank 实测数据，§1.7 标「行对齐修复前」读数，
+⑦ §2 表与 §3 清单重写：HC 已建模（旧「不建模/须抛 Unsupported」撤回）、`compress_ratio` 固定为 4
+（旧「应为 32」撤回）、`tests/model`/`tests/engine` 已落盘（668 / 1101 passed）、shale 内核已全部移植并实测、
+独立验收 T-1–T-8 均已出结果。
+⑧ 撤回一条错误指控：上一轮写的「`docs/BUNDLE-QWEN4.md` :15 与 :27 矛盾」不成立（`:15` 说的是
+manifest 的 `text` 组件，`:24-28` 说的是另一种形态的 `-NNNNN-of-MMMMM.gguf` 分片目录，不是同一文件）；
+该文档本身自洽，本轮未改它。
 
 ## 0. 环境与负载基线
 
@@ -24,14 +43,22 @@
       --cuda yes --lock-name w-integrate    # configure + build[1..18]，含 device.cu(nvcc)，ALL OK（无警告）
   ctest --test-dir build -R '^integration_pipeline$' --output-on-failure
   ```
-- 结果：`1/1 Test #13: integration_pipeline ... Passed 8.43 sec`；输出
+- 结果（首轮，w-integrate）：`1/1 Test #13: integration_pipeline ... Passed 8.43 sec`；输出
   `pt10_test_integration: OK checks=101 failures=0 tensors=9 golden_keys=180`。
+- **本轮复跑（w-integrate2 / T-7，2026-12-18）**：`/public/src/pt10-w-integrate2`，`--cuda yes` + `-j 4` + `--clean-first`，
+  构建 18/18 无警告；`ctest -R '^integration_pipeline$'` → `1/1 Test #15: integration_pipeline ... Passed 7.70 sec`；
+  直跑输出 `pt10_test_integration: OK checks=115 failures=0 tensors=9 golden_keys=198`；
+  `/usr/bin/time -v` Max RSS **2,677,544 KB**（≈2.55 GiB）、wall 7.64 s；四卡 0 MiB / 0 %（本测试不用 GPU）。
 - 链路：manifest `Qwen4-35B-A3B-OpenUncensored.gguf-bundle` → `GgufBundle::open`（parts=2，912 张量，
    primary=text 分片，PLE 表在 part 1）→ `arch::profile_from_gguf(primary)` → `create_adapter` 的
    `required_tensors` 639/639 命中（missing=0）→ 9 个单张量 `GgufBundle::decode_to_cpu` 与
    `tests/integration/oracle/shale_dequant_oracle.hpp`（shale dequant.hpp @ a8dc9f388181be32e863747226e333b640d8c99a，MIT）
    **逐位比较 0 处不一致**（量化：float bit pattern；F16/BF16/F32：原样字节）。
-- 黄金文件：`tests/integration/golden/qwen4_bundle_golden.txt`（180 键；生成命令/条件/哈希口径见 `tests/integration/golden/README.md`）。
+- 黄金文件：`tests/integration/golden/qwen4_bundle_golden.txt`（**198 键**；原 180 键，本轮补 18 键：
+  `meta.hc.count=4` / `meta.hc.low_rank=256` / `meta.hc.stream_width=8192`、
+  `bundle.ple_tensor.{cols_from_shape,rows_from_shape,part_file_bytes}`、
+  `bundle.split.part{0,1}.*` 共 10 键。生成命令/条件/哈希口径见 `tests/integration/golden/README.md`）。
+  重生成的 9 个张量哈希与 `first4_f32_hex` 逐字节未变（`diff` 核对），即本轮只扩元数据键、未动数值门。
 - 9 个张量的实测哈希（oracle 输出 FNV-1a64，src/gguf 结果只用于逐位比较，不进入快照）：
 
   | 张量 | dtype | 元素数 | `hash_fnv1a64` | 逐位 |
@@ -49,15 +76,32 @@
 - 生成模式 `--write-golden` 实测（`/usr/bin/time -v`，available=30 GiB，GPU0 161 MiB / 其余 0，纯主机侧）：
   wall 8.80 s、User 7.82 s、Sys 0.92 s、Max RSS 2,677,316 KB（≈2.55 GiB）、swap 0；
   `WROTE golden (180 keys, 9 tensors)`。三张大张量（Q4_K/Q6_K/IQ4_NL）是一次一个整张量解码后释放，不整读 35B 权重。
-- SKIP 路径实测：`PT10_QWEN4_MANIFEST=/public/src/nonexistent.gguf-bundle ./build/tests/integration/pt10_test_integration`
-  → `[integration] SKIP: bundle manifest not found: ...`，退出码 **77**（CTest `SKIP_RETURN_CODE 77`；manifest 缺失/文件缺失记为 Skipped，不 FAIL）。
+- **SKIP 口径已收紧（2026-12-17/18，w-integrate2）**：只有两种情形允许 SKIP（退出码 **77**，
+  CTest `SKIP_RETURN_CODE 77`）——① manifest 路径不存在；② manifest 引用的分片文件不存在
+  （`Error{Io}` 且 message 以 `open failed`（`src/gguf/gguf_file.cpp:183/:198`）或
+  `bundle path does not exist`（`src/gguf/bundle.cpp:309`）开头）。
+  **格式错误的 bundle 一律 FAIL（退出码 1）**。旧实现把所有 `Error{Io}` 都当 SKIP，
+  会把「坏 magic」「目录截断」这类真缺陷静默成 Skipped。
+  九情形实测矩阵（`/public/src/pt10-w-integrate2`，2026-12-18）：
+
+  | # | 输入 | 期望 | 实测输出 / 退出码 |
+  |---|---|---|---|
+  | 1 | manifest 路径不存在 | SKIP 77 | `SKIP: bundle manifest not found` / 77 |
+  | 2 | manifest 在、`text` 组件文件不存在 | SKIP 77 | `SKIP: bundle part file missing: bundle path does not exist` / 77 |
+  | 3 | manifest 不是合法 JSON | FAIL 1 | `malformed JSON: expected '"'` / 1 |
+  | 4 | `format=gguf-bundle-v2` | FAIL 1 | `unsupported bundle manifest format` / 1 |
+  | 5 | 无 `text` 组件 | FAIL 1 | `bundle manifest has no 'text' component` / 1 |
+  | 6 | `text` 指向随机字节文件 | FAIL 1 | `bad GGUF magic` / 1 |
+  | 7 | `text` 是截断的合法头 GGUF | FAIL 1 | `truncated GGUF` / 1 |
+  | 8 | 真实 bundle 校验模式 | OK 0 | `OK checks=115 failures=0 golden_keys=198` / 0 |
+  | 9 | ctest `^integration_pipeline$` | Passed | `1/1 ... Passed 7.70 sec` |
 - 真实 bundle 结构事实（本测试从 `GgufBundle` + `profile_from_gguf` 实测，与 T-1/T-2 独立一致）：
   `kind=Qwen4ExpMoE`、40 层（30 LinearAttn + 10 FullAttn，首个 FullAttn 在 layer 3）、MTP 1、
   hidden 2048、vocab 248320、ctx 1048576、heads 16、kv heads 2、head_dim 256、qsa=1（indexer heads 4 / topk 2048 / rope 128）、
   partial_rotary_dim 64、rope_theta 1e7（`0x1.312dp+23`）、experts 256 / top-8 / shared 1 / intermediate 512 / softmax / renorm、
   PLE enabled（ngram 3、conv 4、start=end=1、eos=248044、layer_has_ple=1 层）、norm rmsnorm eps≈1e-6、required 639/639。
 
-### 1.2 T-1 构建体系、头门、arch profile（w-infra，in_review；看板 M-20）
+### 1.2 T-1 构建体系、头门、arch profile（w-infra；**已 done**，看板 M-20）
 
 - 命令（`/public/src/pt10-w-infra`，available=30 GiB）：
   `python scripts/remote_build.py --name w-infra --target pt10_test_arch --target pt10_test_gate_headers --target pt10_test_gate_headers_nvcc --ctest-regex "arch_profile|gate_headers" --cuda yes --lock-name w-infra`
@@ -66,9 +110,10 @@
 - 符号去重链接验证：arch 全部 `.cpp` + `src/tensor/dtype.cpp` 同链编译运行通过（`DEDUP_LINK_OK`）；
   `nm libpt10_arch.a` 只导出 `pt10::arch::to_string(ModelKind/TensorRole)`，`DType` 自由函数 0 个。
 - 真实 bundle metadata 单测：`kind=Qwen4ExpMoE layers=40 mtp=1 hidden=2048 vocab=248320 ctx=1048576 heads=16 kv=2 hd=256 qsa=1 moe=256 top8 shared=1 ple=1(ngram=3 conv=4 eos=248044 layers 1..1) required=639 present=639 missing=0`。
-- 未验（T-1 自述）：Dense 只有合成 metadata 单测（无真实 dense bundle）；`remote_build.py` 的 host-only / cuda auto 路径仅 dry-run。
+- 未验（T-1 自述，本轮未变）：Dense 只有合成 metadata 单测（无真实 dense bundle）；
+  `remote_build.py` 的 host-only / cuda auto 路径仅 dry-run。
 
-### 1.3 T-2 GGUF 直读 + 块解码 + bundle（w-loader，in_review；看板 M-30）
+### 1.3 T-2 GGUF 直读 + 块解码 + bundle（w-loader；**已 done**，看板 M-30）
 
 - 命令（`/public/src/pt10-w-loader`，available=30 GiB）：
   `cmake --build build --target pt10_test_gguf pt10_test_tensor -j 4`；
@@ -81,43 +126,148 @@
   `data_offset=11,007,232` 且 `data_offset + Σn_bytes = 24,719,106,816 = file_size`（严格闭合）。
 - 块量化：Q8_0/Q4_K/Q5_K/Q6_K/IQ4_NL 手写块级期望值 + shale oracle 随机块 bitwise + 真实权重块抽样 3 块/类型全部一致；
   未收录类型（Q4_0/Q2_K/Q3_K/IQ3_XXS/IQ4_XS 等）抛 `Error{Unsupported}`。
-- 未验（T-2 自述）：`upload()`/`load_layer()` 的 CUDA 路径未上 GPU 运行（只过编译链接，语义=原生块字节直传 `BlockPacked`）；
-  `unsloth-UD-Q8_K_XL` 未断言；`split.tensors.count` 不做一致性校验。
+- **已上 GPU 实测（推翻旧「未上 GPU 运行」句；verifier-loader 独立验收，T-5 = PASS）**：
+  `PT10_GGUF_GPU_SMOKE=1 ./build/tests/gguf/pt10_test_gguf` → `checks=3507 failures=0`（比不带该环境变量的
+  3456 多 **51 个站点**，全部执行）；真实 Q4_K 3-D 权重 `n_bytes=150,994,944`（144 MiB）上卡后
+  头/尾各 1 MiB 逐字节一致 + 4608 B 行切片逐字节一致，arena peak=2048 B；
+  独占窗口 00:50:19.827→00:50:20.722（0.9 s，dev0），跑前四卡 0 MiB / apps 空、跑后 apps 空。
+  即 `upload()` / `load_layer()` 的 CUDA 路径已验证，不再是「只过编译链接」。
+- 已知缺口（v0 不修，登记）：**`split.tensors.count` 不做一致性校验**（协调器裁决）。
+  观测事实（2026-12-17/18 直接 dump 两个分片的 KV 实测，不是转述）：
+  text 分片 `…-text-UD-Q4_K_XL.gguf`（n_kv=73、n_tensors=911）**没有任何 `split.*` 键**；
+  ple 分片 `…-ple-Q8_0.gguf`（n_kv=3）只有 `split.count=2` / `split.no=1` / `split.tensors.count=912`；
+  而 bundle 目录合计 912 = text 911 + ple 1。也就是说「单片声明数」与「单片实有数」在真实权重上
+  本来就不等，正确口径是跨片求和后比，而本层无跨片求和契约 → v0 只写快照不判。
+  这与 `docs/BUNDLE-QWEN4.md` 一致：`:15` 说 manifest 的 `text` 组件是「单文件 GGUF v3（无 `split.*` 键）」，
+  `:16`/`:73` 说 ple 分片自带 `split.count=2` / `split.no=1` / `split.tensors.count=912`。
+  （`:24-28`/`:74` 讲的是另一种形态 `-NNNNN-of-MMMMM.gguf` 分片目录——unsloth 的另一份权重，
+  与本 manifest 的 text/ple 组件不是同一文件；verifier-model 已 dump 四个 GGUF 逐条对过，文档自洽。）
+- 设计注记：bundle 跨片**不去重**。冻结头 `include/pt10/gguf.hpp` 没有去重契约，
+  `GgufBundle::Impl` 按 `(name, part_index)` 稳定排序聚合（`src/gguf/bundle.cpp:392-402`），
+  同名张量会各保留一份并带不同 `part_index`；真实两片（text 911 / ple 1）无同名张量，故 v0 不触发。
+- 集成注记（T-6 行为变更）：`PleTable::open_from_bundle` 不再校验调用方传入的
+  `desc.table_rows` / `desc.table_cols`（不一致的非零 desc 不会再抛 `Contract`），也不再按文件名
+  含 `ple` 猜表文件，必须由 `GgufBundle` 目录定位 `per_layer_token_embd.weight`；
+  真实 bundle 的这两个 metadata 键恒为 0，因此现网行为不变。
+- 仍未验：`unsloth-UD-Q8_K_XL` 未断言。
 
-### 1.4 T-3 sm_75 内核标定（w-kernel，**阶段性，T-3 仍 in_progress**；看板 M-19）
+### 1.4 T-3 sm_75 内核标定（w-kernel / w-kernel2；**已 done**，看板 M-19；内核独立验收 T-3 = PASS 7/7）
 
 - 自写内核（`block_decode.hpp`/`dot_gemv.cu`/`mmq_gemv.cu`/`device_cuda.cu`/`tests/kernels/test_kernels.cu`）：
-  `pt10_test_kernels` PASS——5 种块量化 GPU/CPU 解码逐位一致 mismatch=0 + 手写期望；
-  gemv/mmvq norm_rel ≤ ~2e-8；F16 路径 norm_rel max ~1e-3（分布已打印）。
-- `pt10-probe` 实测（WS-DEVGUET T10）：read peak **384 GB/s**；gemv_f32 **379 GB/s**（99%）；
-  gemv_quant Q8_0/Q6_K/Q4_K/Q5_K/Q4_0 = **182 / 186 / 114 / 134 / 100 GB/s**；mmvq_m1 Q8_0 **229 GB/s**；ptxas 0 spill。
-- 注：M-19 未附当次 `nvidia-smi` 负载快照，仅记「四卡空闲，GPU 分配 w-kernel=0」的当轮前提；数字以看板 M-19 原报为准。
-- 未完成（T-3 下一步自述）：逐个移植 shale MIT 内核（`fdec_int8tc`、`fattn` d128 + 自写 d256、`lmhead_prune`）及其对拍；
-  本轮核对时 `src/kernels/` 已见 `fattn_q8_d256.cu`、`fdec_int8tc_sm75.*`、`lmhead_prune_sm75.hpp` 文件，但没有新的实测汇报 → 未验。
+  `pt10_test_kernels` PASS——5 种块量化 GPU/CPU 解码 mismatch=0；gemv/mmvq norm_rel ≤ ~2e-8；
+  F16 路径 norm_rel max ~1e-3（分布已打印）。
+- **数值门口径（重要，不得误引）**：「GPU/CPU 解码逐位一致 mismatch=0」是**同源对拍**——
+  两侧调的是同一份 inline `dequant_block`（GPU 侧与 CPU 侧共用 `src/kernels/block_decode.hpp`）。
+  verifier-kernel2（T-3）用**变异回归**证明它抓不到语义错误：把 `block_decode` 改坏两处后
+  `bitwise_mismatch` 仍全 0，而手写期望与独立锚点 FAIL 32 处。因此：
+  - **不得把「逐位一致」写成充分门**；它只能证明两侧调用路径/打包一致。
+  - 真正的判别力来自 **手写常数期望 + 独立 Python 锚点**：
+    `tests/kernels/oracle/anchor_vectors.hpp` 共 **23 个锚点向量 / 4768 个元素**（由
+    `tests/kernels/oracle/kquant_oracle.py` 生成，纯 Python/numpy 重实现 llama.cpp
+    `ggml-common.h`/`ggml-quants.c` 公式，未转录任何上游 C 行）；
+    verifier 另写**第三份 numpy 实现**反解，实测 **23/23 向量、4768/4768 元素位一致**。
+  - 锚点自身的已知局限（`anchor_vectors.hpp:8-17` 已写明）：布局 / scale / IQ4_NL 码表部分是
+    独立的；但 half→float 一步两边都是同一 IEEE-754 binary16→binary32 位算法，
+    **不构成对该步的独立交叉验证**。
+  - 五类难例全覆盖（zero / all_ff / subnormal / max_finite / random_small；
+    Q6_K 用 scales_extremes 替代 6-bit 打包 scale，IQ4_NL 由 all_ff nibble 0xF 覆盖）。
+  - `mmvq` 的 5e-3 门（实测 ≤3e-8）**不包含激活量化误差**：CPU 参考用的是把 GPU 量化出的
+    Q8_1 块 D2H 回来再解码的值，两边抵消了量化误差，只衡量累加顺序/精度差异
+    （口径详见 `src/kernels/PORTING.md` §4.4）。
+- `pt10-probe` 实测（WS-DEVGUET T10）。**以下每个数字均标注来源 JSON 文件与文件内数值**
+  （旧版的「229 GB/s」与「以 M-19 原报为准」已删：树内无任何产物支撑 229）：
+  - 来源 A `src/tools/probe-t10-2026-12-17.json`（`peak_read_gbps=384.505754`，
+    `gpu_memory_used_before/after` = `0, 135 MiB; 1, 231 MiB; 2, 363 MiB; 3, 0 MiB`）：
+    gemv_quant Q8_0 **182.36** / Q6_K **211.04** / Q4_K **129.18** / Q5_K **151.30** / Q4_0 **108.44** /
+    IQ4_NL **45.76** GB/s；mmvq_m1 Q8_0 **246.04** GB/s。
+  - 来源 B `src/tools/probe-t10-2026-12-17-iq4nl.json`（`peak_read_gbps=384.600927`，
+    `gpu_memory_used_before/after` = `0, 135 MiB; 1, 0 MiB; 2, 0 MiB; 3, 0 MiB`）：
+    gemv_quant Q8_0 **182.67** / Q6_K **185.70** / Q4_K **114.17** / Q5_K **133.59** / Q4_0 **100.16** /
+    **IQ4_NL 47.17** GB/s；mmvq_m1 Q8_0 **255.59** GB/s。
+  - verifier-kernel2 独立复跑（T-3 报告）：mmvq_m1 Q8_0 **238.99** GB/s，落在上述两份之间。
+  - 复现命令：`CUDA_VISIBLE_DEVICES=0 ./build/src/tools/pt10-probe --iters 20 --out <json>`。
+  - `gemv_f32 = 379.32`（来源 A）/ **379.04 GB/s**（来源 B）= 实测纯读峰值 384.60 的 **98.55%**
+    （64 MiB DRAM，分母写明 384.60）。**不得**写成「占 375 的 101%」——375 是 triad（读+写+读）
+    口径，与本纯读峰值不同口径，不可相除（`src/kernels/PORTING.md` §4.1/§4.5）。
+  - **口径约束**（`src/kernels/PORTING.md` §4.2/§4.5）：上面 gemv/mmvq 的分子是权重字节，可引用；
+    但 **GB/s 跨度大半是 bytes/elem 分母假象**（各 dtype 字节数差 1.89×，耗时只差 1.32–1.50×），
+    **不得当格式性能排名**；应报同一 8192×4096 = 33,554,432 MAC 形状下的 ms 或 ps/elem。
+    按 ms：Q6_K 0.148 / Q4_K 0.165 / Q5_K 0.173 / Q8_0 0.195 / Q4_0 0.188 / **IQ4_NL 0.400**（来源 B）。
+    没有任何量化 GEMV 打满带宽（比各自带宽下界慢 2.07–8.15×，而同形状 gemv_f32 只慢 1.01×），
+    瓶颈在内层解码循环。**IQ4_NL 是唯一的真离群点**：与 Q4_0 字节数完全相同（18,874,368 B）
+    却慢 2.12×（`iq4nl_value()` 运行期查表，ptxas 显示 16 B stack frame）；`token_embd.weight`
+    正是 IQ4_NL（text 911 张量中唯一 1 个）→ v0 最值得优先修的单点。
+  - **口径待定**（不得当验收带宽读数；数值均取自来源 B）：
+    `fattn_q8_d256_rewrite = 4.54 GB/s`（B）、`fattn_q8_d128_port = 19.36 GB/s`（B）是「唯一 KV 字节」口径；
+    d256 因每 (token, head) 一个 CTA 重复读 KV，按重复流量折算实际约 **570 GB/s**，
+    但该值**未用计数器实测**，只能标「口径待定」。
+    `lmhead_prune_T1 = 73.96 GB/s`（B）是 PlaneA 口径（分子 = 粗索引 230,440,960 B），可引用但须带分子说明。
+    `dot_f32 = 15.92 GB/s`（B）只是单 CTA 延迟指标，不进带宽对比表。
+    同一批内核在来源 A 的对应值（不得与 B 拼表）：fattn d256 4.04 / d128 19.13、
+    lmhead 73.36、dot_f32 15.82。两次运行间同一内核可波动约 10–30%（`PORTING.md` §4）。
+    另有 T-4 16:52 在 GPU 全空条件下的第三次复跑（peak 383.99；gemv_quant Q8_0 184.20 等），
+    **JSON 未入库**，因此不得引用——这正是本文只引两份已入库 JSON 的原因。
+  - ptxas 0 spill（热路径）；栈帧与寄存器区间见 `src/kernels/PORTING.md` §2。
+- 注：M-19 未附当次 `nvidia-smi` 负载快照；上面的数字以**树内两份 JSON 的文件内容**为准，
+  不再以看板原报为准。
+- **shale 内核移植已全部落盘并实测**（旧「未完成/未验」句已删；T-3 验收 PASS 7/7）：
+  `fdec_int8tc_sm75.{cu,hpp}`、`fattn_q8_sm75.{cu,hpp}`（head-dim 128 稠密路径）、
+  `fattn_q8_d256.cu`（自写照配方重写，Apache-2.0）、`lmhead_prune_sm75.{cu,hpp}` 均在 `src/kernels/`。
+  对拍读数（`src/kernels/PORTING.md` §3.2）：`fdec_int8tc` d256 G=2 n=4 rel_l2=2.216e-03 /
+  d128 2.124e-03 / d256 whole 2.382e-03；`fattn_q8` d256 causal n=4 rel_l2=1.250e-03（whole 1.628e-03）、
+  G=4 n=20 1.711e-03、d128 n=20 1.851e-04、d64 返回 false（Unsupported）；
+  `lmhead_prune` n_out=64 / n_in=2048、T=1/4 全部 argmax token 与 CPU 精确点积一致（5/5 match）。
+  仍未覆盖：`fattn` head-dim 64 与 QSA 稀疏路径（`fattn_q8_qsa_sm75`）按设计返回 false。
 
-### 1.5 T-4 OpenAI + Anthropic API（含 SSE）与分词器（w-api，in_review；看板 M-24/M-25）
+### 1.5 T-4 OpenAI + Anthropic API（含 SSE）与分词器（w-api / w-api2；**已 done**，看板 M-24/M-25；API 独立验收 T-1 = PASS）
 
 - 命令（`/public/src/pt10-w-api`）：
   `cmake --build build -j 8 --target pt10_test_server pt10_test_tokenizer pt10-serve` 成功；
   `ctest --test-dir build -R '^(server|tokenizer)$' --output-on-failure` → **2/2 Passed**。
-- 输出：`test_server: 107 passed, 0 failed`；`test_tokenizer: 70 passed, 0 failed`；
-  带 `PT10_QWEN4_GGUF` 真实 248320 词表运行：`[real] roundtrip identical: 20/20 (keep_special), 20/20 (skip control)`；
+- 输出（T-4 首轮）：`test_server: 107 passed, 0 failed`；`test_tokenizer: 70 passed, 0 failed`。
+  **T-10 补完后的当前读数**（verifier-api2 独立复现，`--cuda yes`、`-j 4`、`--clean-first`，39/39 构建）：
+  `pt10_test_server` **109 passed**、`pt10_test_tokenizer`（带 `PT10_QWEN4_GGUF`）**71 passed**，均 0 failed。
+  净增来源已逐条对账：109 比 107 多的 2 条是 OpenAI 首 chunk 位置与取值双断言
+  （`tests/server/test_server.cpp:292-293`），恒真替换回旧写法后回到 107，不是凑数。
+  带 `PT10_QWEN4_GGUF` 真实 248320 词表：`[real] roundtrip identical: 20/20 (keep_special), 20/20 (skip control)`；
   `status().unsupported_template_constructs` 实测列出 `stmt:include` / `filter:batch`。
 - `pt10-serve --mock-model --mock-pieces Hello,' world' --port 18080` 起服务后 curl 验证：`/health`、`/v1/models`、
   `/v1/chat/completions`（非流式 + SSE）、`/v1/messages` SSE（含 ping 与完整事件序列）、`count_tokens`、404 错误体均通。
-- 未验：`--gguf` 真实分词器路径（T-4 自测时 `GgufFile::vocab()` 尚未实现；本轮核对时 w-loader 已补 `vocab()`，
-  但 T-4 未带 `--gguf` 复跑，`from_gguf` 真实路径端到端未验）；Engine 基类 ctor/dtor 目前由
-  `src/server/engine_stub.cpp` 的 weak 定义桥接，API 接真 Engine 未验。
+- **`--gguf` 真实分词器路径已端到端验（旧「未验」句已删）**：T-17 已落盘 `Tokenizer::from_gguf`，
+  `src/serve/main.cpp:179-180` 按值持 `GgufFile` 再交 `Tokenizer::from_gguf(file)`（与 `include/pt10/gguf.hpp:55` 一致）。
+  verifier-api2 真实 `--gguf` 起服日志：`tokenizer loaded from .../Qwen4-35B-A3B-OpenUncensored-text-UD-Q4_K_XL.gguf (vocab 248320)`；
+  非流式 200、OpenAI SSE 7 个 data 行（无 event 行、无三连 LF）、`count_tokens` 返回 `{"input_tokens":24}`。
+- **Engine 桥接方式已改（旧「weak 定义桥接」句已删）**：`src/server/engine_stub.cpp:4-6` 明确
+  「这里故意**不用 weak**」——weak 会在 stub 与 `pt10_engine` 同时存在时静默胜出、把真 Engine 遮掉；
+  去掉 weak 后两边同时进入链接就是 duplicate symbol 链接错误。verifier-api2 核过链接产物：
+  `build.ninja` 中 `engine_stub` 计数 0、`pt10_server.dir` 仅 `http_server.cpp.o` + `mock_engine.cpp.o`、
+  两个可执行里 `pt10::Engine::Engine()` 均为 `T`。**API 接真 Engine（`pt10_engine`）仍未接**（属 M2）。
 
-### 1.6 T-5 TP 主机侧离线部分（w-tp，**仅 offline 部分，T-5 仍 in_progress**；看板 M-31）
+### 1.6 T-8 TP：主机侧离线 + `cuda_exchange` 2-rank / 4-rank 实测（w-tp；**已 done**，看板 M-31；TP 独立验收 T-8 = PASS）
 
 - w-tp 首报（WS-DEVGUET，g++ 14.2，无锁）：`parallel_offline 949 checks 0 failed`，覆盖
   `parse_topology`（tp4 / 2tp2pp / 2tp2pp:stage=21,19 / 开发与错误路径 / to_string 回环）与 `ShardPlan`
   对合成 MoE(8/256 专家) 与 Dense profile 的行切分 / 换位切分 / 整份复制 / 专家分片四维断言。
-- 未验：`rank_runtime.cpp` 只过了主机语法检查；`cuda_exchange.cu` 的 2-rank GPU 通信与微秒延时未跑
-  （M-31 称在等构建锁）；**4-rank 未验**（占满四卡需先协调）。
+  verifier-tp 独立复现：`parallel_offline` **1123 checks / 0 failed**。
+- **`cuda_exchange.cu` 的 2-rank 与 4-rank 已实测**（旧「2-rank 未跑 / 4-rank 未验」句已删）：
+  verifier-tp 独占窗口 00:48:07–00:48:23（跑前四卡 0 MiB / apps 空，窗口 5 Hz 采样 60 样本 / 44 busy，
+  2-rank 恰 2 PID、4-rank 恰 4 PID，跑后空）。口径 `pipe_us`（插桩关闭、R 轮背靠背 + 末尾一次 sync、
+  rank0 墙钟均值、带 warmup、非 best-of-N；≤16 KiB 时 R=2000）：
+  - 2-rank：floor 6.577 / 5.687；8 KiB 15.390 / 12.729；16 KiB 17.51–17.57；1 MiB 177.8–180.8；4 MiB 794.6–794.8 µs。
+  - 4-rank：floor 10.631–10.736；8 KiB 22.275–22.373；64 KiB 52.18–52.20；1 MiB 333.66–334.37；4 MiB 1464.8–1466.9 µs。
+    4-rank 全档与 w-tp 自报差 ≤0.1–0.3 µs。
+  - 4-rank 12 方向：探针 6/6 `canAccessPeer=yes`、9.1–9.8 GB/s；one-shot 每 rank 3 写 + 3 读。
+    这更正了早期「p2p cross false」的说法。
+  - HostStaging 降级路径三条证据全复现（p7/p8 `timing=1` 而 `last_allreduce_us=0.00`；
+    32 MiB 被拒文本 `> slot 16777216 B`；staging 下 broadcast/allgather/barrier PASS），
+    降级 8 KiB 4-rank 18.05–18.97 µs。
+- 非阻断观察（不阻塞结论）：“≤8 KiB staging 比 P2P 快”在 4-rank 稳定、**2-rank 不稳定**
+  （2-rank 第 2 轮整体快约 15%），2-rank 交叉点结论只宜作参考；Auto ≤16 KiB one-shot 阈值
+  本轮经协调器裁决不改。协调器同时裁决：2TP+2PP 的 send/recv 选 A 推迟到 M2（v0 不改冻结头；
+  v0 验收口径 = 同 TP 组内 tp=N，2tp2pp 仅离线覆盖）；`exchange_pool_bytes=8 MiB` ⇒
+  staging 单条 allreduce 上限 4 MiB 记 M2 再议。
 
-### 1.7 T-7 KV 分页 + codec 接口，PLE host-RAM 表（w-kvple，in_review；看板 M-26）
+### 1.7 T-6 KV 分页 + codec 接口，PLE host-RAM 表（w-kvple / w-kvple2；**已 done**，看板 M-26；KV/PLE 独立验收 T-6 = PASS）
 
 - 命令（`/public/src/pt10-w-kvple`）：
   `cmake --build build -j 4 --target pt10_test_kv pt10_test_ple` → BUILD OK；
@@ -129,11 +279,25 @@
   容量超限抛 `Capacity`、auto max_pages、RK4V4 占位 cache 构造 + append 抛 `Unsupported` 全 PASS。
 - PLE：`open_mmap` 真实 `-ple-Q8_0.gguf`（rows=160,003,584，cols=128，entry=136 B，file=21,760,487,616 B）；
   整表 pin 请求 20.27 GiB > safe limit≈15.0 GiB（MemAvailable 30.2 GiB 的一半）→ `HostMmapOnly` + `degradation_note`；
-  `GpuMirrorPartial` 256 KiB → `mirrored_bytes=262,072`（1927 行，向下取整到整行）；`PinnedHostUva` 256 KiB →
-  `pinned_bytes=262,144`，`cudaHostRegisterReadOnly` 成功；CPU 查表 4 行（0/1/中位/末行）与测试内独立 Q8_0 oracle 逐位一致，
+  CPU 查表 4 行（0/1/中位/末行）与测试内独立 Q8_0 oracle 逐位一致，
   row0 first4 = `0.28094 0.20959 0.04459 0.49499`。
-- 未验/未接（T-7 自述）：`open_from_bundle` 未接 T-2 `GgufBundle` 句柄（现在可按 `TensorInfo.part_index → parts()[i].path()` 接）；
-  RK4V4 `encode/decode` 按 v1 计划抛 `Unsupported`；PLE 表尚未进入前向。
+- **行对齐修复前的读数（保留作历史，已被下面一条覆盖）**：256 KiB 预算下
+  `GpuMirrorPartial` → `mirrored_bytes=262,072`、`PinnedHostUva` → **`pinned_bytes=262,144`**
+  （未向下取整到 136 B 整数倍，262,144 = 256 KiB 本身），`cudaHostRegisterReadOnly` 成功。
+  修复后两个路径均为 **262,072 B**（= 1927 × 136），见下一条；引用时用 262,072，不要用 262,144。
+- **已关闭（T-6 / w-kvple2，verifier-loader 独立验收 PASS）**：`open_from_bundle` 已接真 `GgufBundle`——
+  `src/ple/ple_table.cpp:599` `find_bundle_table_tensor()`、`:623` `GgufBundle::open`、`:635` `parts()[part_index].path()`，
+  旧的 `resolve_ple_path`（按目录名/文件名猜）已删净；`:646-:666` 用 bundle 目录 dims/n_bytes 与 mmap 重解析交叉校验。
+  实测日志：parts=2、part_index=1、rows=160,003,584、cols=128、entry=136 B、file=21,760,487,616 B
+  （verifier 独立 stat 同值；rows×entry = 21,760,487,424 = 目录 n_bytes）。
+  行对齐也已修：`floor_to_rows()`（`:32`）+ `row_alignment_ok()`（`:39`）在 `Impl::request()`（`:465`）统一向下取整到
+  entry_bytes 整数倍；实测 512→408、262,144→262,072（1927×136），半行 68 B 被拒并给 note。
+  变异回归（副本把 `floor_to_rows` 改回 `return bytes`）后 10 条 FAIL，还原后全过 → 断言有牙。
+- 集成注记（行为变更 2，verifier O1）：`open_from_bundle` **不再校验**调用方传入的
+  `desc.table_rows` / `desc.table_cols`（不一致的非零 desc 不会再抛 `Contract`）。
+  真实 bundle 的这两个 metadata 键恒为 0，因此现网行为不变；旧测已改为「一致 desc 被接受」。
+- 仍未接：RK4V4 `encode/decode` 按 v1 计划抛 `Unsupported`；PLE 表尚未进入前向
+  （`grep src/model|engine|serve` 无 `PleTable`/`ple::` 引用）。
 
 ---
 
@@ -141,43 +305,57 @@
 
 | 项 | 现状 | 责任人 / 阻塞 |
 |---|---|---|
-| T-5 4 卡 TP（rank 进程模型、shard plan、peer-write allreduce） | `in_progress`：主机侧 offline 949 checks 已报（M-31，见 1.6）；`cuda_exchange.cu` 的 2-rank/4-rank GPU 正确性与延时未实测；4-rank 占满四卡需先协调 | w-tp |
-| T-6 前向组装 + decode 循环（CPU 参考 / GPU 前向 / Engine::generate） | `in_progress`，无任何实测；本轮核对 `src/model/`、`src/engine/` 有 WIP 文件（`model.cpp`/`ops.cpp`/`weights.cpp`/`engine.cpp`/`sampler.cpp` 等），`tests/model`、`tests/engine` 尚未落盘。协调器 M-33 已裁决：`include/pt10/arch.hpp` 已补 `hc_count`/`hc_lowrank`/`has_hc()`，v0 不建模 HC（`has_hc()` 为真时前向须抛 `Error{Unsupported}`）；RoPE split-half 前 `partial_rotary_dim` 维确认；QSA `compress_ratio` 私有常量标 provisional；PLE 本轮不接；GDN/MoE 语义假设准予（待 verifier-numerics 复核） | w-model（+ w-arch T-12 补 Profile 读取与 HC 张量普查） |
+| ~~T-8 TP 4 卡~~ | **已关闭**：`cuda_exchange` 2-rank / 4-rank 均已 GPU 实测（见 §1.6；verifier-tp T-8 = PASS，含 5 Hz 独占窗口采样与 12 方向 peer 探针）。仍开口：2TP+2PP 的 send/recv 选 A 推迟到 M2（协调器裁决） | — |
+| T-9 模型前向：M-40 语义修正 + HC 多流 | **已 done**：`pt10_test_model` **668 passed** / `pt10_test_engine` **1101 passed**（0 failed），verifier-model 独立 clean 复跑读数一致。`tests/model/`、`tests/engine/` **已落盘**。HC **已纳入 v0 建模**（`src/model/model.cpp:568` 走多流残差栈，宽度 `hc_count*hidden`；旧「v0 不建模 HC、`has_hc()` 为真须抛 `Unsupported`」的 M-33 裁决**已被 2026-12-17 改判推翻**，见 `include/pt10/arch.hpp:108-113`）。QSA `compress_ratio` 固定为 **4**（来源 `qwen4exp.attention.compress_ratios=4`；旧「应为 32」的推算已撤回，见 §3） | — |
+| 单层真权重前向（GPU 前向 vs CPU 参考）的完整数值门 | 模型前向本身已 668/1101 过（合成 Profile）；**真实权重的单层 GPU 前向误差分布仍未测**（依赖 `pt10_engine` 接真权重） | w-model（M2） |
 | 单层真权重前向数值门（GPU vs CPU 误差分布） | 依赖 T-6 CPU 参考与 T-3 内核（fattn d256/gdn/lmhead_prune）；Phase 1 只覆盖到单张量解码 | w-model + w-kernel |
-| 35B 四卡端到端出 token（M2 目标） | 未开始：依赖 T-6、T-3 剩余移植、T-5 4 卡、PLE 接线、`GgufFile::vocab()` 之后的真实 tokenizer 链路 | 全体，属 M2 |
-| tokenizer `--gguf` 真实路径 | `GgufFile::vocab()` 本轮核对时已在 `src/gguf/gguf_file.cpp` 实现，但 T-4 自测早于该实现，未复跑 `pt10_test_tokenizer`/`pt10-serve --gguf` | w-api（复跑） |
-| API 接真 Engine（`pt10_engine`） | T-4 只验到 `--mock-model`（MockEngine）；`src/engine` 的 `Engine::Engine/~Engine` 强定义未落地前，server 靠 `engine_stub.cpp` weak 符号 | w-model 落地 `pt10_engine` 后 w-api 复跑 |
-| PLE 表接入前向 / `open_from_bundle` 接线 | T-7 接口与 mmap 读写已验，未接 `GgufBundle`，未进前向 | w-kvple + w-model |
-| T-2 `upload()`/`load_layer()` GPU 路径 | 仅编译链接通过，未上 GPU 运行 | w-loader |
+| 35B 四卡端到端出 token（M2 目标） | 未开始：依赖真实权重单层前向数值门、PLE 接前向、2TP+2PP（均推迟到 M2）。前置依赖已清：TP 2/4-rank 已验、shale 内核已全部移植并实测、`--gguf` 真实 tokenizer 已端到端验 | 全体，属 M2 |
+| ~~tokenizer `--gguf` 真实路径~~ | **已关闭**：T-17 已落盘 `Tokenizer::from_gguf`，verifier-api2 真实 `--gguf` 起服并跑通两族 API（见 §1.5） | — |
+| API 接真 Engine（`pt10_engine`） | `src/engine/engine.cpp:24` 已有 `Engine::Engine() = default` 强定义，`pt10::Engine` 在两个可执行里均为 `T`；但 server 仍跑 MockEngine，**真 Engine 未接入 HTTP 层** | w-api + w-model（M2） |
+| PLE 表接入前向 | `open_from_bundle` **已接真 `GgufBundle`**（T-6 / w-kvple2：`src/ple/ple_table.cpp:623` open、`:635` `parts()[part_index].path()`，旧的按文件名猜路径已删），verifier-loader 实测 parts=2 / part_index=1 / rows=160,003,584 / cols=128 / entry=136 / file=21,760,487,616。**仍未接前向**（`grep src/model|engine|serve` 无 `PleTable`/`ple::` 引用） | w-model |
+| ~~T-2 `upload()`/`load_layer()` GPU 路径~~ | **已关闭**：`PT10_GGUF_GPU_SMOKE=1` 实测 3507/0（+51 站点），真实 Q4_K 3-D 144 MiB 上卡头/尾各 1 MiB + 4608 B 行切片逐字节一致（见 §1.3；verifier-loader T-5 = PASS） | — |
+| `split.tensors.count` 一致性校验 | **v0 有意不做**（协调器裁决）。观测：text 片无任何 `split.*` 键（911 张量），ple 片声明 `split.count=2/no=1/tensors.count=912`（实有 1 张量），bundle 合计 912 = 911+1。正确口径需跨片求和，本层无此契约 | 已登记缺口（见 §1.3） |
 | T-2 `unsloth-UD-Q8_K_XL` 分片、`-of-` 分片目录运行时断言 | T-2 自述未断言（manifest bundle 与 text 单文件已实测） | w-loader |
 | `Qwen4Dense` 真实 bundle | 不存在真实 dense bundle；只有合成 metadata 单测（T-1） | 无数据，留待后续 |
 | RK4V4 KV codec encode/decode | v0 占位，按计划抛 `Unsupported`（v1 接入） | w-kvple（v1） |
 | `seppia` sm_75 全量构建 | 未验（seppia 为 BUSL-1.1，只借设计） | 未排期 |
-| T-3 shale 内核移植剩余项（`fdec_int8tc`、`fattn` d128/d256、`lmhead_prune`） | 有 WIP 文件，无实测汇报 | w-kernel |
+| ~~T-3 shale 内核移植剩余项~~ | **已关闭**：`fdec_int8tc_sm75`、`fattn_q8_sm75`（d128）、`fattn_q8_d256`、`lmhead_prune_sm75` 均已落盘并对拍实测（见 §1.4）；内核独立验收 T-3 = PASS 7/7。仍开口：`fattn` d64 与 QSA 稀疏路径按设计返回 false | — |
 | T-1 `remote_build.py` host-only / cuda auto 路径 | 仅 dry-run，未实测 | w-infra |
-| 独立验收 T-9 / T-10 / T-11 / T-13 与 T-12（arch HC 补字段+张量普查） | 均 `in_progress`，尚无报告/结果 | verifier-contract / verifier-numerics / verifier-api / verifier-loader / w-arch |
+| 独立验收 | **已全部出结果**：T-1（API，PASS）、T-2（模型/引擎，PASS）、T-3（内核，PASS 7/7）、T-4（许可证拆分，PASS）、T-5（GGUF 切行，PASS）、T-6（KV/PLE，PASS）、T-8（TP，PASS）均 done；T-7（本文）待本轮复验 | — |
 
 ---
 
-## 3. T-8 Phase 2 阻塞项清单（1 层真权重前向 + API 接真 Engine）
+## 3. M2 开口项清单（真实权重前向数值门 + API 接真 Engine）
 
-1. **@w-model（T-6）**：CPU 参考前向与 decode 循环尚未落地/自测（`tests/model`、`tests/engine` 未落盘）；
-   单层真权重前向需要它的 CPU 参考实现 + 权重加载接线（`Profile` + `ArchAdapter::tensor_name` 已在 Phase 1 验证：
-   required 639/639 命中，layer 0 GDN / layer 3 FullAttn / layer 1 PLE 张量名全部可定位）。
-   M-33 的裁决（见 §2 表）已给出：v0 不建模 HC，`has_hc()` 为真时须抛 `Unsupported`；RoPE split-half 确认；QSA `compress_ratio` 私有常量 provisional；PLE 本轮不接。
-   **口径待核实**：M-33 写 `compress_ratio = qsa_index_rope_dim / qsa_index_heads`（160/4=40），但 Phase 1 在真实 bundle 上实测
-   `qsa_index_rope_dim = 128`（`qwen4exp.attention.indexer.key_length`）、`qsa_index_heads = 4`，按该公式应为 **32** 而非 40；
-   `qsa_index_topk = 2048`。已发看板请协调器 / @w-model 按真实 bundle 口径确认（不要硬编码 40）。
-2. **@w-kernel（T-3）**：GPU 前向依赖的内核（fattn d256、GDN 线性注意力、lmhead 裁剪）移植与实测未完成，
-   目前只有 block decode / GEMV / MMQ 的实测。
-3. **@w-api（T-4 复跑）**：API 接真 Engine 需要 `pt10_engine` 提供 `Engine` 实现（`Engine::Engine/~Engine` 强定义、
-   `Engine::generate`），之后 server 去掉 weak stub 桥接，重跑 server 测试 + `pt10-serve` curl 两族 API SSE。
-4. **@w-loader（T-2 收尾）**：`GgufFile::vocab()` 已落盘但真实 tokenizer 链路未复跑；`load_layer`/`upload` 的 GPU 路径未实测。
-5. **@w-kvple（T-7 收尾）**：PLE `open_from_bundle` 接线（`TensorInfo.part_index → parts()[i].path()`）未落；
-   前向 PLE 注入需要 Profile 侧表维度/hash 参数（`ple.table_rows/cols` 从 text 分片读出为 0，表在 ple 分片）。
-6. **@w-tp（T-5）**：不影响单层/单卡 Phase 2，但阻塞 M2 四卡端到端（4-rank 需先在看板协调四卡占用）。
-7. **独立验收（T-9/T-10/T-11）**：结果未出；Phase 1 黄金门可作为 T-10 数值门复核的独立输入
-   （`tests/integration/golden/qwen4_bundle_golden.txt` + `oracle/shale_dequant_oracle.hpp`）。
+Phase 1 的阻塞项已基本清完（看板 T-1/T-2/T-3/T-5/T-6/T-8/T-9/T-10 均 **done**）。
+下面只留仍影响 M2 的开口，已关闭的项保留删除线供追溯。
+
+1. **真实权重的单层前向数值门**（仍开口）：CPU 参考前向与 decode 循环已落地并自测
+   （`tests/model` 668 passed、`tests/engine` 1101 passed），但跑的是**合成 Profile**；
+   真实权重的单层 GPU 前向误差分布仍无实测。权重加载接线本身已验（`Profile` + `ArchAdapter::tensor_name`
+   在 Phase 1 验证 required 639/639 命中，layer 0 GDN / layer 3 FullAttn / layer 1 PLE 张量名全部可定位）。
+2. ~~**HC 语义裁决**~~ → **已改判并实现**（旧「v0 不建模 HC、`has_hc()` 为真须抛 `Unsupported`」已撤回）：
+   `src/model/model.cpp:566-568` 在 `profile.has_hc()` 为真时走多流残差栈（宽度 `hc_count*hidden`），
+   仅 `has_hc()==false` 的合成 Profile 走单流残差；`src/model/weights.cpp:101-106` 与 `model.cpp:570`
+   对 `has_hc() && hc_lowrank==0` 抛 `Contract`。真实 bundle 的 HC 几何已钉进黄金快照（§4）。
+3. ~~**QSA `compress_ratio` 口径待核实**~~ → **已裁决，固定为 4**（旧「按公式应为 32 而非 40」的推算**已撤回**）：
+   真实来源是 GGUF 的 `qwen4exp.attention.compress_ratios`（全注意力层 = 4），上游读法见
+   `ninfer-t10 src/models/qwen4_exp/config.cpp:141`（`indexer_compress_ratio`）与 `:271`（`require_value(..., 4, ...)`），
+   block budget = `indexer_budget / 4` = 2048 / 4 = 512（`config.h:196`）。
+   **不得**拿 `qsa_index_rope_dim / qsa_index_heads` 推算：bundle 的 `indexer.key_length=128` 是 head dim
+   不是 rope dim，算出 32 或 40 都是错的（`src/model/ops.cpp:71-80` 已注释此点；`tests/model/test_model.cpp:140-150`
+   断言该常量恒为 4 且不随 head 数变）。冻结 Profile 没有 `compress_ratios` 字段，故仍为私有常量。
+4. ~~**shale 内核移植**~~ → **已全部落盘并实测**（见 §1.4）；仍开口：`fattn` head-dim 64 与 QSA 稀疏路径
+   按设计返回 false（Unsupported）。
+5. **API 接真 Engine**（仍开口，属 M2）：`src/engine/engine.cpp:24` 已有 `Engine::Engine() = default` 强定义，
+   但 server 仍跑 MockEngine。桥接方式已改（`src/server/engine_stub.cpp:4-6` 明确不用 weak）。
+6. **PLE 接入前向**（仍开口）：`open_from_bundle` 已接真 `GgufBundle`（见 §1.7），但表本身尚未进入前向。
+   需要 Profile 侧表维度/hash 参数：`ple.table_rows/cols` 从 text 分片读出恒为 0，
+   表维度只能从 ple 分片的 `per_layer_token_embd.weight` 目录取（cols=128、rows=160,003,584、entry=136 B）。
+7. ~~**TP 4-rank**~~ → **已关闭**（见 §1.6）；仍开口：2TP+2PP 的 send/recv 选 A 推迟到 M2（协调器裁决）。
+8. **`split.tensors.count` 一致性校验**：v0 有意不做（协调器裁决，已登记缺口，见 §1.3）。
+9. **Phase 1 黄金门的去向**：`tests/integration/golden/qwen4_bundle_golden.txt` + `oracle/shale_dequant_oracle.hpp`
+   仍可作 T-10 数值门复核的独立输入（本轮已扩到 198 键，见 §1.1）。
 
 ---
 
@@ -191,7 +369,19 @@
 - `ple.enabled=1`、`ngram_size=3`、`conv_kernel=4`、`start_layer=end_layer=1`、`eos_token_id=248044`，
   但 `ple.table_rows=0`、`ple.table_cols=0`（表维度不在 text 分片 metadata；真实表在 ple 分片
   `per_layer_token_embd.weight` Q8_0 `128x160003584`，part_index=1，raw_bytes=21,760,487,424）。
+  **本轮（T-7）复核仍准确**，并把它钉进了黄金快照：
+  `bundle.ple_tensor.rows_from_shape=160003584`、`bundle.ple_tensor.cols_from_shape=128`、
+  `bundle.ple_tensor.part_file_bytes=21760487616`（分片文件大小；比 n_bytes 多 192 B 头/目录）。
+  几何：GGUF ne = [128, 160003584]，按本树 `Shape` 约定 `dims[0]` = GGUF `ne[0]` = 128（cols）、
+  行数 = nelem/128 = 160,003,584；Q8_0 = 34 B/32 值（1.0625 B/值）=> 136 B/行 × 160,003,584 =
+  21,760,487,424 B = 20.266 GiB。**不是 1 B/值**（旧说法容易让人这么算）。
 - `ArchAdapter::required_tensors` 为 639 条（不含 `hc_*` hyper-connection 张量与 `ssm_conv1d.bias`），
   与 T-1 的 639/639 一致；text 分片实际有 911 张量。`create_adapter(Qwen4ExpMoE)` 的 role 映射在真实 bundle 全部命中。
+- **HC 几何（本轮补进快照）**：`meta.hc.count=4`、`meta.hc.low_rank=256`、`meta.hc.stream_width=8192`
+  （= hc_count × hidden）。GGUF 键位是 `qwen4exp.hyper_connection.count` / `.low_rank`
+  （`src/arch/profile_builder.cpp:75-76`；**不是** NInfer JSON 内部的 `hc_count`/`hc_lowrank`）。
+  真实 bundle `has_hc()==true`、`low_rank*8 == hidden`、`count == 4` 三项已为断言；
+  若这两个键静默变 0，v0 前向会按「不带 HC」走单流残差而算错（`include/pt10/arch.hpp:108-113` 明令不允许），
+  所以必须钉住。
 - `output_hc_norm.weight` 同时承担 `TensorRole::FinalNorm`（无独立 `output_norm.weight`），Phase 2 前向需注意
   参考实现的 HC/final norm 语义（对应 M-29 第 1 条）。

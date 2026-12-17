@@ -11,7 +11,10 @@
 #   engine/include/strata/artifact/dequant.hpp @ a8dc9f388181be32e863747226e333b640d8c99a (MIT)
 # hash: 64-bit FNV-1a（offset 14695981039346656037, prime 1099511628211）逐字节作用于
 #   oracle 解码出的 canonical F32 小端字节流（F16/BF16 经 oracle 转 F32；F32 原样）。
-# 真实 bundle 缺失时测试返回退出码 77（CTest SKIP），不 FAIL。
+# SKIP 只允许两种情形（退出码 77，CTest SKIP_RETURN_CODE=77）：manifest 路径不存在、
+#   或 manifest 引用的分片文件不存在。格式错误的 bundle（JSON 语法错 / format 不是
+#   gguf-bundle-v1 / 缺 text 组件 / 分片不是合法 GGUF）一律 FAIL。
+# 黄金值只由独立 oracle 从分片原始字节计算；src/gguf 的输出只参与逐位比对，不进快照。
 arch.adapter.kind=Qwen4ExpMoE
 arch.adapter.required_count=639
 arch.adapter.required_hash_fnv1a64=e72a4312b8dd918f
@@ -49,12 +52,27 @@ arch.role.ple.key_norm=blk.1.ple_norm_key.weight
 arch.role.ple.routing=blk.1.ple_key.weight
 arch.role.ple.value_norm=blk.1.ple_norm_conv.weight
 bundle.n_parts=2
+bundle.ple_tensor.cols_from_shape=128
 bundle.ple_tensor.dtype=Q8_0
 bundle.ple_tensor.part_basename=Qwen4-35B-A3B-OpenUncensored-ple-Q8_0.gguf
+bundle.ple_tensor.part_file_bytes=21760487616
 bundle.ple_tensor.part_index=1
 bundle.ple_tensor.raw_bytes=21760487424
+bundle.ple_tensor.rows_from_shape=160003584
 bundle.ple_tensor.shape=128x160003584
 bundle.primary_basename=Qwen4-35B-A3B-OpenUncensored-text-UD-Q4_K_XL.gguf
+bundle.split.part0.basename=Qwen4-35B-A3B-OpenUncensored-text-UD-Q4_K_XL.gguf
+bundle.split.part0.count=-1
+bundle.split.part0.has_split_keys=0
+bundle.split.part0.no=-1
+bundle.split.part0.tensors_actual=911
+bundle.split.part0.tensors_count_declared=-1
+bundle.split.part1.basename=Qwen4-35B-A3B-OpenUncensored-ple-Q8_0.gguf
+bundle.split.part1.count=2
+bundle.split.part1.has_split_keys=1
+bundle.split.part1.no=1
+bundle.split.part1.tensors_actual=1
+bundle.split.part1.tensors_count_declared=912
 bundle.tensor_count=912
 meta.architecture=qwen4exp
 meta.attn.gdn_conv_kernel=4
@@ -72,6 +90,9 @@ meta.attn.qsa_index_rope_dim=128
 meta.attn.qsa_index_topk=2048
 meta.attn.rope_theta=0x1.312dp+23
 meta.context_train=1048576
+meta.hc.count=4
+meta.hc.low_rank=256
+meta.hc.stream_width=8192
 meta.hidden=2048
 meta.kind=Qwen4ExpMoE
 meta.layer_has_ple.count=1
