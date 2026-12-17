@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: Apache-2.0
+// HttpServer：api::Server 的具体实现（socket + 线程池 per-connection）。
+// 冻结头没给 tokenizer 注入口，故用具体类的 set_tokenizer（serve 与测试使用）；
+// 纯 api::Server 使用者仍可走 ModelRegistry + set_generate_hook 完全自定义。
+#pragma once
+
+#include <memory>
+
+#include "pt10/api.hpp"
+
+namespace pt10::api {
+
+class HttpServer final : public Server {
+ public:
+  static std::unique_ptr<HttpServer> create(const ServerConfig& cfg, ModelRegistry& models);
+
+  /// 默认生成钩子用它做 prompt 编码（chat template + BPE）。不设则默认钩子报 500。
+  void set_tokenizer(std::shared_ptr<const Tokenizer> tok);
+  std::shared_ptr<const Tokenizer> tokenizer() const;
+
+  void set_generate_hook(GenerateFn hook) override;
+  void start(bool block) override;
+  void stop() override;
+  std::uint16_t bound_port() const override;
+  Stats stats() const override;
+
+  ~HttpServer() override;
+  HttpServer(HttpServer&&) noexcept;
+  HttpServer& operator=(HttpServer&&) noexcept;
+
+ private:
+  HttpServer();
+  class Impl;
+  std::shared_ptr<Impl> impl_;
+};
+
+}  // namespace pt10::api

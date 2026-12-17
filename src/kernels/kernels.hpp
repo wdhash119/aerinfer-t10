@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: Apache-2.0
+// prototype-t10 内核层伞头：本域自有内核声明 + shale 移植内核的公共类型。
+// 移植来的声明在各自 hpp 里（fdec_int8tc_sm75.hpp / fattn_q8_sm75.hpp / lmhead_prune_sm75.hpp），
+// 本头在末尾 include 它们；KvQ8 / Likeliest 移植自 shale 的 strata/poly/kernels.hpp（MIT）。
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+#include "pt10/types.hpp"
+
+namespace pt10::kernels {
+
+// ---------------------------------------------------------------------------
+// provenance: shale (VecSzn / PolyStrata) engine/include/strata/poly/kernels.hpp @ a8dc9f388181be32e863747226e333b640d8c99a
+// Kvq8 -> KvQ8：Q8_0 KV 缓存视图（codes/scales 行主，rs/ss 为行距覆盖，h_*/c_* 为 UVA host / cold 影子）。
+// ---------------------------------------------------------------------------
+struct KvQ8 {
+  const int8_t* codes = nullptr;
+  const uint16_t* scales = nullptr;
+  std::size_t rs = 0;  ///< 0: 用 kv_heads * dim
+  std::size_t ss = 0;  ///< 0: 用 rs / 32
+  const int8_t* h_codes = nullptr;
+  const uint16_t* h_scales = nullptr;
+  std::size_t h_rs = 0;
+  std::size_t h_ss = 0;
+  const int8_t* c_codes = nullptr;
+  const uint16_t* c_scales = nullptr;
+};
+
+// provenance: shale engine/include/strata/poly/kernels.hpp @ a8dc9f3（Likeliest）
+struct Likeliest {
+  std::int32_t token;
+  float prob;
+};
+
+// ---------------------------------------------------------------------------
+// 自写：点积与解码 GEMV（B=1 decode 主力路径，直接读 GGUF 块，不 repack）。
+// 权重块布局与 GGUF 一致（block_q8_0=34B/32 值、block_q4_0=18B/32、block_q4_K=144B/256、
+// block_q5_K=176B/256、block_q6_K=210B/256）；cols 必须是块元素数的整数倍，否则 Error{InvalidArgument}。
+// ---------------------------------------------------------------------------
+
+/// out = a·b（fp32）。
+void dot_f32(const float* a, const float* b, std::int64_t n, float* out, void* stream = nullptr);
+
+/// y[i] = Σ_j w[i*cols + j] * x[j]（fp32，行主权重）。
+void gemv_f32(const float* w, const float* x, std::int64_t rows, std::int64_t cols, float* y,
+              void* stream = nullptr);
+
+/// 量化 GEMV：权重按 GGUF 块直读，x 为 fp32。dtype ∈ {Q8_0, Q4_0, Q4_K, Q5_K, Q6_K}。
+void gemv_quant(const void* w, DType dtype, std::int64_t rows, std::int64_t cols, const float* x, float* y,
+                void* stream = nullptr);
+
+/// 该 dtype 每块字节数（GGUF 原生）；不支持返回 0。
+std::size_t gemv_block_bytes(DType dtype);
+/// 该 dtype 每块元素数；不支持返回 0。
+std::int64_t gemv_block_elements(DType dtype);
+
+// ---------------------------------------------------------------------------
+// 自写（照配方重写）：MMQ 路线 — 激活先量化成 Q8_1 块（llama.cpp block_q8_1 布局：
+// half2(d, sum) + 32×int8 = 36B/32 值），再对 M 行激活做多行 GEMV（dp4a，int32 精确点积，
+// fp 缩放）。配方来源：shale engine/src/poly/mmq.cu + vendored llama.cpp ggml-cuda
+// mmq-vec-dot.cuh 的 dp4a 路径（MIT）；本文件不复制其模板机器，是照配方重写。
+// ---------------------------------------------------------------------------
+
+/// x（rows × cols fp32，行主）量化为 Q8_1 块图；xq 容量见 mmq_q8_1_bytes。
+void mmq_quantize_q8_1(const float* x, void* xq, std::int64_t cols, std::int64_t rows, void* stream = nullptr);
+/// rows 行 Q8_1 块图字节数（含 128 块尾部余量，对齐 llama 的 pad512 习惯的简化版）。
+std::size_t mmq_q8_1_bytes(std::int64_t cols, std::int64_t rows);
+
+/// y[m*w_rows + i] = Σ_j W[i, j] * Xq[m, j]；W 为 GGUF 块直读（同 gemv_quant 的 dtype 集合），
+/// Xq 为 mmq_quantize_q8_1 的产物（rows 行）。m ∈ [1, 8]。
+void mmvq(const void* w, DType dtype, std::int64_t w_rows, std::int64_t w_cols, const void* xq,
+          std::int64_t m, float* y, void* stream = nullptr);
+
+}  // namespace pt10::kernels
+
+// 移植内核的声明（各自 hpp 内含 provenance 与契约注释）。
+#include "fattn_q8_sm75.hpp"
+#include "fdec_int8tc_sm75.hpp"
+#include "lmhead_prune_sm75.hpp"
