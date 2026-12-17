@@ -36,6 +36,7 @@ class Value {
     Value v; v.type_ = Type::Number; v.num_ = static_cast<double>(i); v.int_ = true; v.ival_ = i;
     return v;
   }
+  static Value string() { return Value::string(std::string()); }
   static Value string(std::string s) {
     Value v; v.type_ = Type::String; v.str_ = std::move(s); return v;
   }

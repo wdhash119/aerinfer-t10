@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <algorithm>
 #include <vector>
 
 #include "pt10/gguf.hpp"  // VocabMeta
@@ -30,6 +31,32 @@ inline VocabMeta make_synthetic_meta() {
       "s",     "p",      "e",     "i",    "l",
       "\u00e6", "\u00a8", "\u00a1",
   };
+  // 补齐 256 个 GPT-2 byte-to-unicode 单字节 token（已存在的字符不重复追加），
+  // 使合成词表也能编码任意文本（模板渲染结果、HTTP JSON 等）。
+  {
+    auto b2u = [](int b) -> std::string {
+      int cp = b;
+      if (!((b >= '!' && b <= '~') || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE && b <= 0xFF))) {
+        const int n0 = (b < 0x21) ? b : (b < 0x7F ? 0 : (b < 0xA1 ? 0 : (b == 0xAD ? 0 : 0)));
+        (void)n0;
+        int n = 0;
+        for (int x = 0; x < b; ++x) {
+          if (!((x >= '!' && x <= '~') || (x >= 0xA1 && x <= 0xAC) || (x >= 0xAE && x <= 0xFF))) ++n;
+        }
+        cp = 256 + n;
+      }
+      std::string s;
+      if (cp < 0x80) s += char(cp);
+      else if (cp < 0x800) { s += char(0xC0 | (cp >> 6)); s += char(0x80 | (cp & 0x3F)); }
+      else { s += char(0xE0 | (cp >> 12)); s += char(0x80 | ((cp >> 6) & 0x3F)); s += char(0x80 | (cp & 0x3F)); }
+      return s;
+    };
+    for (int b = 0; b < 256; ++b) {
+      const std::string sym = b2u(b);
+      if (std::find(m.tokens.begin(), m.tokens.end(), sym) == m.tokens.end())
+        m.tokens.push_back(sym);
+    }
+  }
   m.scores.assign(m.tokens.size(), 0.0f);
   m.token_type.assign(m.tokens.size(), 1);
   m.token_type[13] = 3;  // CONTROL

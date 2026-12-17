@@ -25,7 +25,7 @@ std::uint64_t row_count(const Shape& shape) {
 // slice_rows 需要 dtype 的行跨距，但 TensorRef 不带 TensorInfo；这里用
 // shape 的最后一维 + dtype 几何重算，与 GgufFile 写 n_bytes 时同一函数。
 std::size_t ref_row_bytes(const TensorRef& src) {
-  const std::uint64_t cols = src.shape.dims.empty() ? src.nelement() : src.shape.dims.back();
+  const std::uint64_t cols = src.shape.dims.empty() ? src.shape.nelement() : src.shape.dims.back();
   return dtype_row_bytes(src.dtype, cols);
 }
 
@@ -67,7 +67,7 @@ CpuTensor slice_rows_cpu(const CpuTensor& src, std::uint64_t row_begin, std::uin
                 "rows=" + std::to_string(rows) + " begin=" + std::to_string(row_begin) +
                     " end=" + std::to_string(row_end));
   }
-  const std::uint64_t cols = src.shape.dims.empty() ? src.nelement() : src.shape.dims.back();
+  const std::uint64_t cols = src.shape.dims.empty() ? src.shape.nelement() : src.shape.dims.back();
   const std::size_t elem = dtype_is_block_quantized(src.dtype)
                               ? 4  // decode_to_cpu 对块量化输出 F32
                               : dtype_block_bytes(src.dtype);

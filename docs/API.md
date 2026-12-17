@@ -1,0 +1,185 @@
+# pt10-serve API 参考（v0）
+
+本文描述 `src/server/`（`pt10_server`）与 `src/serve/`（`pt10-serve`）提供的 HTTP 接口、参数支持矩阵、降级行为、错误码，以及分词器与 chat template 的来源。权威类型定义见 `include/pt10/api.hpp` 与 `include/pt10/tokenizer.hpp`。
+
+## 一、启动与路由
+
+`pt10-serve` 是 v0 的 HTTP 前端。当前唯一可用引擎是 `MockEngine`（`--mock-model`），真实引擎接入由 T-6/T-8 完成；没有 `--gguf` 时服务使用内置字节分词器（每字节一个 token、ChatML 风格模板），仅用于 `--mock-model` 联调。
+
+```bash
+# 起服务（无鉴权，随机端口）
+./build/src/serve/pt10-serve --mock-model --model-id mock-model \
+    --mock-pieces Hello,' world' --port 8080
+
+# 放真实分词器（GGUF metadata 的 BPE + chat template；需要链接 pt10_gguf）
+./build/src/serve/pt10-serve --mock-model --gguf /path/to/model.gguf \
+    --model-id qwen4 --port 8080 --api-key secret
+```
+
+| 路由 | 方法 | 族 | 说明 |
+|---|---|---|---|
+| `/health` | GET | 通用 | 状态、计数（requests/sse_streams/errors/cancelled）、已注册模型名 |
+| `/v1/models` | GET | OpenAI | 模型列表 `{object:"list", data:[{id,object:"model",owned_by:"pt10"}]}` |
+| `/v1/chat/completions` | POST | OpenAI | 对话补全（非流式 / SSE） |
+| `/v1/completions` | POST | OpenAI | 文本补全（非流式 / SSE） |
+| `/v1/messages` | POST | Anthropic | Messages 补全（非流式 / SSE） |
+| `/v1/messages/count_tokens` | POST | Anthropic | 用当前分词器统计 chat template 渲染后的 token 数 |
+
+鉴权：`ServerConfig::api_keys` 为空时不校验；否则读取 `Authorization: Bearer <key>`（也接受裸值）或 `x-api-key: <key>`。Anthropic 路由在 `require_anthropic_version=true`（默认）时要求 `anthropic-version` 头，缺失返回 400。`/health` 不做鉴权。
+
+## 二、curl 示例
+
+### OpenAI chat（非流式）
+
+```bash
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' -H 'Authorization: Bearer secret' \
+  -d '{"model":"mock-model","messages":[{"role":"user","content":"hi"}],"max_tokens":16}'
+```
+
+返回标准 `chat.completion` 对象，含 `choices[0].message{role,content}`、`finish_reason` 与 `usage{prompt_tokens,completion_tokens,total_tokens}`。
+
+### OpenAI chat（流式）
+
+```bash
+curl -sN http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' -H 'Authorization: Bearer secret' \
+  -d '{"model":"mock-model","stream":true,"stream_options":{"include_usage":true},
+       "messages":[{"role":"user","content":"hi"}],"max_tokens":16}'
+```
+
+事件序列（每条仅 `data:` 行，无 `event:` 名）：
+
+1. 首个 chunk：`choices[0].delta = {"role":"assistant","content":""}`；
+2. 每个增量 chunk：`choices[0].delta = {"content":"<piece>"}`；
+3. 终止 chunk：`choices[0].delta = {}`，`finish_reason` 非空；若 `stream_options.include_usage=true`，该 chunk 额外带 `usage`；
+4. `data: [DONE]`。
+
+`/v1/completions` 流式使用 `object:"text_completion"`，增量在 `choices[0].text`，id 前缀 `cmpl-`，同样以 `[DONE]` 结束。
+
+### Anthropic messages（非流式）
+
+```bash
+curl -s http://127.0.0.1:8080/v1/messages \
+  -H 'Content-Type: application/json' \
+  -H 'x-api-key: secret' -H 'anthropic-version: 2023-06-01' \
+  -d '{"model":"mock-model","max_tokens":16,"system":"You are helpful.",
+       "messages":[{"role":"user","content":"hi"}]}'
+```
+
+返回 `type:"message"`、`id:"msg-..."`、`content:[{type:"text",text}]`、`stop_reason`（`end_turn` / `max_tokens`）、`usage{input_tokens,output_tokens}`。
+
+### Anthropic messages（流式）
+
+```bash
+curl -sN http://127.0.0.1:8080/v1/messages \
+  -H 'Content-Type: application/json' \
+  -H 'x-api-key: secret' -H 'anthropic-version: 2023-06-01' \
+  -d '{"model":"mock-model","max_tokens":16,"stream":true,
+       "messages":[{"role":"user","content":"hi"}]}'
+```
+
+严格事件序列（每个事件 `event: <name>` 且 JSON 内 `type` 等于事件名）：
+
+`message_start` → `ping` → `content_block_start`（`content_block:{type:"text",text:""}`）→ `content_block_delta`（0..N 次，`delta:{type:"text_delta",text}`）→ `content_block_stop` → `message_delta`（`delta:{stop_reason,stop_sequence:null}` + `usage:{output_tokens}`）→ `message_stop`。
+
+流空闲超过 15 秒时插入 SSE 注释心跳（`ServerConfig::sse_heartbeat_comment`，默认 `: keepalive`）。
+
+### count_tokens
+
+```bash
+curl -s http://127.0.0.1:8080/v1/messages/count_tokens \
+  -H 'Content-Type: application/json' \
+  -H 'x-api-key: secret' -H 'anthropic-version: 2023-06-01' \
+  -d '{"model":"mock-model","system":"You are helpful.",
+       "messages":[{"role":"user","content":"hi"}]}'
+# {"input_tokens": N}
+```
+
+### 错误体
+
+两族错误形状不兼容，按路由族分别返回：
+
+```json
+// OpenAI 族
+{"error":{"message":"...","type":"not_found_error","code":null,"param":null}}
+// Anthropic 族
+{"type":"error","error":{"type":"not_found_error","message":"..."}}
+```
+
+## 三、参数支持矩阵
+
+| 参数 | OpenAI chat | OpenAI completions | Anthropic messages | 行为 / 备注 |
+|---|---|---|---|---|
+| `model` | 必填 | 必填 | 必填 | 必须已注册，否则 404 `not_found_error` |
+| `messages` | 必填 | — | 必填 | content 可为字符串或 `[{type:"text",text}]` 数组；非 text 块忽略 |
+| `prompt` | — | 必填（字符串或字符串数组拼接） | — | 逐字作为原始 prompt，不套 chat template |
+| `system` | — | — | 可选（字符串或 text block 数组） | 归一化为最前面的 system 消息 |
+| `max_tokens` / `max_completion_tokens` | 可选，默认 1024 | `max_tokens` 可选，默认 1024 | `max_tokens` **必填** | `0` 或超 `max_max_tokens`（若配置）→ 400 |
+| `stream` | 支持 | 支持 | 支持 | 见第二节事件序列 |
+| `stream_options.include_usage` | 支持 | 不生效 | — | 终止 chunk 带 `usage` |
+| `stop`（OpenAI）/ `stop_sequences`（Anthropic） | 支持字符串/数组 | 同左 | 仅数组/字符串 | 引擎按序列截断；流式不可回收已发片段（见降级） |
+| `temperature` | 支持 | 支持 | 支持 | 透传 `SamplingParams`；`<=0` 为 greedy |
+| `top_p` | 支持 | 支持 | 支持 | 透传 |
+| `top_k` | 支持 | — | 支持 | 透传 |
+| `frequency_penalty` | 支持 | — | — | 透传（v0 Mock 忽略；真实引擎按域使用） |
+| `presence_penalty` | 支持 | — | — | 透传 |
+| `repetition_penalty` | 支持 | — | 支持 | 透传 |
+| `seed` | 支持 | 支持 | — | 透传 |
+| `n` | 仅 `1` | — | — | `n != 1` → 400 |
+| `logprobs` | 忽略（返回 `null`） | 忽略 | — | v1 |
+| `tools` / `tool_choice` | 不支持 | — | 不支持 | 模板支持 tools 变量，但 HTTP 层 v0 不解析；见降级 |
+| `reasoning_effort` / `enable_thinking` | 不支持 | — | 不支持 | 模板接受这些变量，v0 HTTP 层不注入 |
+| `anthropic-version` 头 | — | — | 默认必填 | `--no-anthropic-version` 可关闭 |
+
+## 四、不支持项与降级行为
+
+1. **`n > 1`**：返回 400 `invalid_request_error`（v0 单候选）。
+2. **工具调用**：不做 tool call 解析或执行；`messages` 里的 `tool`/`tool_calls` 字段不会注入 chat template 上下文，模板渲染时按普通消息处理。
+3. **多模态**：image/video/audio 内容块在 DTO 解析阶段被忽略，只保留 text 部分；v0 无视觉/音频输入。
+4. **logprobs**：字段占位为 `null`。
+5. **流式 stop 截断**：引擎在命中 stop 序列后会截掉输出尾部，但已经发出的 SSE 增量无法收回；客户端需按 `finish_reason:"stop"` 自行截断已累计文本（与非流式响应保持一致应以最终累计为准）。
+6. **取消语义**：客户端断开连接后，SSE 写失败置 `cancel_flag`，引擎停止生成并计入 `stats.cancelled`。OpenAI 流式中 `cancelled` 降级为 `finish_reason:"stop"`（该族无 cancelled）；Anthropic 非流式 `stop_reason` 仅 `end_turn`/`max_tokens`。
+7. **finish_reason 映射**：引擎 `eos` → `stop`（OpenAI）/ `end_turn`（Anthropic）；`length` → `length` / `max_tokens`；`stop` → `stop` / `end_turn`（`stop_sequence` 暂不回报具体串）。
+8. **请求体传输**：仅按 `Content-Length` 读取；`Transfer-Encoding: chunked` 未解码（curl `-d` 正常）。`Expect: 100-continue` 已支持。请求体超过 `max_body_bytes`（默认 32 MiB）→ 413。
+9. **并发**：`ModelRegistry::lease` 按 `Engine::Info::max_concurrency` 限流，默认单实例串行；排队超过 30 秒返回 503（OpenAI `server_error` / Anthropic `overloaded_error`）。
+10. **Jinja 模板子集**：只实现目标模型模板实际用到的构造（见第六节）；不支持的模板构造不会静默假装成功，而会收集到 `Tokenizer::Status::unsupported_template_constructs`，调用方需检查 `status()`。
+
+## 五、错误码表
+
+| HTTP | type（OpenAI / Anthropic） | 触发条件 |
+|---|---|---|
+| 400 | `invalid_request_error` | JSON 解析失败、缺必填字段、`model` 缺失、`max_tokens<=0`、`n!=1`、缺 `anthropic-version`、`messages`/`content` 形状错误、`stop` 类型错误 |
+| 401 | `authentication_error` | 已配置 `api_keys` 但请求未带或带错 key |
+| 404 | `not_found_error` | 未知模型（消息含已注册模型列表）、未知路由、方法不匹配 |
+| 413 | `invalid_request_error` | 请求体超过 `max_body_bytes` |
+| 500 | `server_error` / `api_error` | 引擎内部错误、Io/Numerics/Contract 等 `Error` 映射、未注入 tokenizer |
+| 503 | `server_error` / `overloaded_error` | 并发租约超时（Capacity）或并行域错误（Parallel） |
+
+`Error` 映射规则（`api::map_error`）：`InvalidArgument`→400，`Unsupported`→400（OpenAI `code:"unsupported"`），`Capacity`/`Parallel`→503，其余→500。
+
+## 六、分词器与 chat template
+
+- **来源**：真实模型的 vocab、merges 与 `tokenizer.chat_template` 都取自 GGUF metadata（`GgufFile::vocab()`），由 `Tokenizer::from_gguf()` 构造 `BpeTokenizer`。v0 的目标模型 Qwen4-35B-A3B 实测 vocab 248,320、merges 247,587、模板 11,670 字节。
+- **模板副本**：完整 Qwen4 模板固定在 `tests/tokenizer/qwen4_chat_template.jinja`（与 `ninfer-t10/tests/fixtures/qwen4/chat_template.jinja` 一致），`pt10_test_tokenizer` 会用它离线验证渲染与 `status()`，不依赖远程 GGUF。
+- **Jinja 子集**（`src/tokenizer/jinja_mini.cpp`）：`{{ }}` / `{% %}` / `{# #}` 与 `-` 空白控制；`if/elif/else/endif`、`for`（含解包、`loop.index0`/`index`/`first`/`last`）、`set`（含 `ns.attr =`）、`namespace()`、`macro`、`generation` 块；表达式（属性/下标/调用、`+ - ~ * / %`、比较、`in` / `not in`、`and/or/not`、三元、列表/字典/元组）；`is` 测试（string/boolean/number/mapping/iterable/none/undefined/sequence）；过滤器 `default(d[,true])`、`trim`、`tojson`、`items`、`sort(attribute=)`、`string`、`join`、`length`；内置 `raise_exception`；方法 `.get(k[,default])`、`.items()`、`.keys()`。
+- **不支持构造的暴露**：解析期遇到未知语句/过滤器/测试名会记入 `status().unsupported_template_constructs`（如 `stmt:include`、`filter:batch`、`test:...`）；`status()` 会触发模板编译并把求值阶段新发现的项一起返回。
+- **编码/解码语义**：GPT-2 正则子集预分词 + merges 合并（整词查表失败时最长前缀递归）+ 256 个 GPT-2 byte-to-unicode 单字节兜底；CONTROL 特殊 token 在 `parse_special` 下最长匹配切出，`decode` 默认跳过、`keep_special=true` 保留；`decode_incremental` 用 `carry` 保存跨 token 的不完整 UTF-8 字节，保证流式首字节不丢、不提前吐出半个字符。
+- **chat template 上下文**：v0 只传 `messages`（`role`/`content`）与 `add_generation_prompt`；`tools`、`reasoning_effort` 等变量不注入，模板中的 `default()` 路径生效（例如 Qwen4 模板默认 `effort = "high"`，并输出 `<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n` 前缀）。
+- **Add BOS**：由 `VocabMeta::add_bos_token` 决定；Qwen4 为 false。
+
+## 七、bundle 形态与模型注册
+
+HTTP 层只通过 `ModelRegistry`（别名 → `Engine`）工作，不直接解析 GGUF/bundle。GGUF 直读与 bundle 形态（单文件、`-of-` 分片目录、普通 gguf 目录、`.gguf-bundle` manifest JSON）由 T-2（`docs/BUNDLE-QWEN4.md`）负责。`pt10-serve` 的 `--gguf` 仅用于加载分词器；真实引擎由 T-6/T-8 接入后，`HttpServer::create` 的同一个 `ModelRegistry` 可直接注册多个别名与拓扑实例。
+
+## 八、测试入口
+
+- `pt10_test_server`（`tests/server/test_server.cpp`）：真 socket 起服务，覆盖 `/health`、`/v1/models`、两族非流式/流式事件序列（含 Anthropic `ping` 与 OpenAI `[DONE]`/`include_usage`）、`/v1/completions` 文本流、`count_tokens`、401/400/404 两族错误体、客户端断开触发 `stats.cancelled`。
+- `pt10_test_tokenizer`（`tests/tokenizer/test_tokenizer.cpp`）：合成词表 BPE/特殊 token/UTF-8 续接/不支持构造收集；Qwen4 模板 fixture 渲染；`PT10_QWEN4_GGUF` 指向真实 GGUF 时执行 20 条中英样本往返（实测 20/20）与真模板渲染断言（无该环境变量时自动跳过真实词表部分）。
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+cmake --build build -j 8 --target pt10_test_server pt10_test_tokenizer pt10-serve
+./build/tests/server/pt10_test_server
+PT10_QWEN4_GGUF=/path/to/Qwen4-text-UD-Q4_K_XL.gguf ./build/tests/tokenizer/pt10_test_tokenizer
+```

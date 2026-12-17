@@ -51,6 +51,9 @@ void gemv_f32(const float* w, const float* x, std::int64_t rows, std::int64_t co
 void gemv_quant(const void* w, DType dtype, std::int64_t rows, std::int64_t cols, const float* x, float* y,
                 void* stream = nullptr);
 
+/// 整块反量化成 fp32（n 个元素，dtype ∈ {Q8_0,Q4_0,Q4_K,Q5_K,Q6_K}），供 CPU/GPU 逐位对拍。
+void dequant_row(const void* w, DType dtype, std::int64_t n, float* out, void* stream = nullptr);
+
 /// 该 dtype 每块字节数（GGUF 原生）；不支持返回 0。
 std::size_t gemv_block_bytes(DType dtype);
 /// 该 dtype 每块元素数；不支持返回 0。

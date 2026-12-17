@@ -25,7 +25,7 @@
 
 namespace {
 
-namespace jm = json_mini;
+namespace jm = pt10::json_mini;
 using jm::Value;
 
 int g_pass = 0;
@@ -188,7 +188,8 @@ Fixture make_fixture() {
   fx.server->start(/*block=*/false);
   fx.port = fx.server->bound_port();
 
-  std::vector<pt10::Message> msgs = {{"user", "hi", ""}};
+  // 与请求体一致的消息集合（OpenAI system 消息 / Anthropic 顶层 system 归一化后相同）。
+  std::vector<pt10::Message> msgs = {{"system", "You are helpful.", ""}, {"user", "hi", ""}};
   const std::string rendered = fx.tok->apply_chat_template(msgs, true);
   fx.prompt_tokens = static_cast<std::uint32_t>(fx.tok->encode(rendered, false, true).size());
   return fx;
@@ -356,9 +357,9 @@ void t_anthropic(Fixture& fx) {
     CHECK(j2.find("type") && j2.find("type")->as_string() == ev.name);  // data.type == event 名
     if (ev.name == "content_block_delta") {
       ++deltas;
-      const auto& d = j2.find("delta");
-      CHECK(d.find("type")->as_string() == "text_delta");
-      full += d.find("text")->as_string();
+      const auto* d = j2.find("delta");
+      CHECK(d && d->find("type")->as_string() == "text_delta");
+      full += d->find("text")->as_string();
     }
     if (ev.name == "message_delta") msg_delta = &ev;
   }

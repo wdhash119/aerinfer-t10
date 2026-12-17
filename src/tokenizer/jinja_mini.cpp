@@ -117,7 +117,8 @@ std::vector<Tok> lex_template(const std::string& s) {
     }
     const std::size_t open_pos = i;
     const bool is_comment = s[i + 1] == '#';
-    const char close2 = is_comment ? '#' : (s[i + 1] == '%' ? '%' : '}');
+    // 三种定界符都是两字节闭合：}} / %} / #}
+    const char close1 = is_comment ? '#' : (s[i + 1] == '%' ? '%' : '}');
     flush_text();
     Tok t;
     t.kind = is_comment ? TagKind::Comment : (s[i + 1] == '%' ? TagKind::Stmt : TagKind::Out);
@@ -128,16 +129,16 @@ std::vector<Tok> lex_template(const std::string& s) {
     bool closed = false;
     std::size_t body_end = body_start;
     while (j < s.size()) {
-      if (s[j] == '-' && j + 1 < s.size() && s[j + 1] == close2) {
+      if (s[j] == '-' && j + 2 < s.size() && s[j + 1] == close1 && s[j + 2] == '}') {
         t.rtrim = true;
         body_end = j;
-        j += 2;
+        j += 3;
         closed = true;
         break;
       }
-      if (s[j] == close2 && (close2 != '}' || (j + 1 < s.size() && s[j + 1] == '}'))) {
+      if (s[j] == close1 && j + 1 < s.size() && s[j + 1] == '}') {
         body_end = j;
-        j += (close2 == '}' ? 2 : 1);
+        j += 2;
         closed = true;
         break;
       }
@@ -243,13 +244,12 @@ struct ExprParser {
   ExprP parse_ternary() {
     ExprP a = parse_or();
     if (at_word("if")) {
-      i += 2;  // 'if'
+      accept_word("if");
       auto e = std::make_shared<Expr>();
       e->kind = EKind::Ternary;
       e->cond = parse_or();
       e->lhs = a;
-      if (at_word("else")) {
-        i += 4;
+      if (accept_word("else")) {
         e->rhs = parse_or();
       } else {
         auto u = std::make_shared<Expr>();
@@ -265,7 +265,7 @@ struct ExprParser {
   ExprP parse_or() {
     ExprP a = parse_and();
     while (at_word("or")) {
-      i += 2;
+      accept_word("or");
       auto e = std::make_shared<Expr>();
       e->kind = EKind::Bin;
       e->op = "or";
@@ -278,7 +278,7 @@ struct ExprParser {
   ExprP parse_and() {
     ExprP a = parse_not();
     while (at_word("and")) {
-      i += 3;
+      accept_word("and");
       auto e = std::make_shared<Expr>();
       e->kind = EKind::Bin;
       e->op = "and";
@@ -289,8 +289,8 @@ struct ExprParser {
     return a;
   }
   ExprP parse_not() {
-    if (at_word("not") && !after_word_is("in")) {
-      i += 3;
+    if (at_word("not") && !at_not_in()) {
+      accept_word("not");
       auto e = std::make_shared<Expr>();
       e->kind = EKind::Not;
       e->obj = parse_comparison();
@@ -298,12 +298,16 @@ struct ExprParser {
     }
     return parse_comparison();
   }
-  bool after_word_is(std::string_view w) {
-    // 当前在 'not' 起点 + 3 之后的位置看是否紧跟 w
-    std::size_t k = i + 3;
+  /// 当前位置（可跳过空白）是否为「not in」两词组合。
+  bool at_not_in() const {
+    std::size_t k = i;
     while (k < s.size() && std::isspace(static_cast<unsigned char>(s[k]))) ++k;
-    if (s.compare(k, w.size(), w) != 0) return false;
-    const std::size_t after = k + w.size();
+    if (s.compare(k, 3, "not") != 0) return false;
+    k += 3;
+    if (k < s.size() && (std::isalnum(static_cast<unsigned char>(s[k])) || s[k] == '_')) return false;
+    while (k < s.size() && std::isspace(static_cast<unsigned char>(s[k]))) ++k;
+    if (s.compare(k, 2, "in") != 0) return false;
+    const std::size_t after = k + 2;
     return after >= s.size() ||
            !(std::isalnum(static_cast<unsigned char>(s[after])) || s[after] == '_');
   }
@@ -312,11 +316,11 @@ struct ExprParser {
     ExprP a = parse_add();
     while (true) {
       if (at_word("is")) {
-        i += 2;
+        accept_word("is");
         auto t = std::make_shared<Expr>();
         t->kind = EKind::Not;
         t->op = "is";
-        if (at_word("not")) { t->negated = true; i += 3; }
+        if (at_word("not")) { t->negated = true; accept_word("not"); }
         t->name = ident();
         auto w = std::make_shared<Expr>();
         w->kind = EKind::Bin;
@@ -333,9 +337,10 @@ struct ExprParser {
       else if (peek_op(">=")) op = ">=";
       else if (peek_op("<")) op = "<";
       else if (peek_op(">")) op = ">";
-      else if (at_word("not") && after_word_is("in")) { op = "not in"; i += 3; }
+      else if (at_not_in()) { accept_word("not"); accept_word("in"); op = "not in"; }
+      else if (at_word("in")) { accept_word("in"); op = "in"; }
       else break;
-      i += (op == "not in" ? 0 : op.size());
+      if (op != "not in" && op != "in") i += op.size();
       auto e = std::make_shared<Expr>();
       e->kind = EKind::Bin;
       e->op = op;
@@ -865,7 +870,14 @@ struct Evaluator {
   }
 
   Value eval_bin(const Expr& e, Scope& scope) {
-    if (e.op == "is") return eval(*e.rhs, scope);  // rhs 是 is-test 节点
+    if (e.op == "is") {
+      // lhs 是被测值，rhs 是 is-test 节点（name + negated）。
+      const Value v = eval(*e.lhs, scope);
+      const Expr& t = *e.rhs;
+      if (!is_test_known(t.name)) note_unsupported("test:" + t.name);
+      const bool r = run_is_test(v, t.name);
+      return Value::boolean(t.negated ? !r : r);
+    }
     if (e.op == "and") {
       const Value a = eval(*e.lhs, scope);
       return truthy(a) ? eval(*e.rhs, scope) : a;
@@ -874,6 +886,7 @@ struct Evaluator {
       const Value a = eval(*e.lhs, scope);
       return truthy(a) ? a : eval(*e.rhs, scope);
     }
+    if (e.op == "neg") return Value::number(-eval(*e.lhs, scope).as_number());
     const Value a = eval(*e.lhs, scope);
     const Value b = eval(*e.rhs, scope);
     if (e.op == "+") {
@@ -1110,6 +1123,7 @@ struct StmtParser {
       if (is_term) {
         if (t.ltrim) pending_text.assign(rstrip_sv(pending_text));
         flush();
+        if (t.rtrim) strip_next = true;
         res.terminator = head;
         res.term_body = t.body;
         ++i;
@@ -1202,6 +1216,7 @@ struct StmtParser {
       note("stmt:" + head);
       ++i;
     }
+    flush();
     return res;
   }
 };
@@ -1236,9 +1251,14 @@ bool Template::has_macro(std::string_view name) const {
   return impl_->macros.count(std::string(name)) > 0;
 }
 
+std::vector<std::string> Template::unsupported_constructs() const {
+  return impl_->unsupported;
+}
+
 std::string Template::render(const json_mini::Value& context) const {
   EvalCtx ctx;
   ctx.macros = &impl_->macros;
+  ctx.unsupported = &impl_->unsupported;
   Scope root;
   if (context.is_object()) {
     for (const auto& kv : context.as_object()) root.set(kv.first, kv.second);

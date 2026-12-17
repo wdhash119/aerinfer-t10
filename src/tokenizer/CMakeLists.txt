@@ -13,4 +13,9 @@ add_library(pt10_tokenizer STATIC
 )
 target_include_directories(pt10_tokenizer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/..)
 target_link_libraries(pt10_tokenizer PUBLIC pt10_api pt10_json)
+# pt10_gguf 由 w-loader 提供；存在时才启用 from_gguf 的真实 vocab 读取。
+if(TARGET pt10_gguf)
+  target_link_libraries(pt10_tokenizer PUBLIC pt10_gguf)
+  target_compile_definitions(pt10_tokenizer PRIVATE PT10_HAS_GGUF=1)
+endif()
 target_compile_options(pt10_tokenizer PRIVATE -Wall -Wextra)

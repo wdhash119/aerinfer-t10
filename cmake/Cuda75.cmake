@@ -16,7 +16,10 @@ endif()
 add_compile_options(
   "$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wshadow;-Wconversion>"
   "$<$<COMPILE_LANGUAGE:CXX>:-Wno-unused-parameter>"
-  "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;-lineinfo;-Xcompiler=-Wall\\,-Wextra>")
+  "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;-lineinfo>"
+  # 每个 host 选项单独一个 -Xcompiler；逗号形式在 shell 引号下会被 gcc 当成一个未知选项。
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall>"
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wextra>")
 
 if(PT10_FAST_MATH)
   add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)

@@ -9,6 +9,7 @@ set(PT10_KERNEL_SOURCES
   mmq_gemv.cu
   fdec_int8tc_sm75.cu
   fattn_q8_sm75.cu
+  fattn_q8_d256.cu
   lmhead_prune_sm75.cu)
 set(PT10_KERNEL_SOURCES_EXISTING "")
 foreach(f IN LISTS PT10_KERNEL_SOURCES)

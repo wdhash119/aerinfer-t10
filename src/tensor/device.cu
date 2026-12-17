@@ -41,13 +41,28 @@ std::vector<DeviceInfo> probe_devices() {
     info.sm_count = p.multiProcessorCount;
     info.total_bytes = p.totalGlobalMem;
     cudaMemGetInfo(&info.free_bytes, &info.total_bytes);
-    info.memory_clock_khz = p.memoryClockRate;
-    info.memory_bus_width_bits = p.memoryBusWidth;
-    // 理论带宽 = clock * 2(DDR) * bus/8。T10 实测应接近 403.3 GB/s。
-    info.theoretical_bw_gbps =
-        static_cast<double>(p.memoryClockRate) * 1e3 * 2.0 * (p.memoryBusWidth / 8.0) / 1e9;
+    // CUDA 13 移除了 cudaDeviceProp 的 memoryClockRate / memoryBusWidth / pciBusID 字段，
+    // 改用 cudaDeviceGetAttribute 查询；属性不可用时字段如实留 0/-1，理论带宽留 0.0
+    // （不填纸面值；v0 验收认的是 pt10-probe 实测的 measured_bw_gbps）。
+    int clock_khz = 0, bus_bits = 0, pci_bus = -1;
+    if (cudaDeviceGetAttribute(&clock_khz, cudaDevAttrMemoryClockRate, i) != cudaSuccess) {
+      clock_khz = 0;
+    }
+    if (cudaDeviceGetAttribute(&bus_bits, cudaDevAttrGlobalMemoryBusWidth, i) != cudaSuccess) {
+      bus_bits = 0;
+    }
+    if (cudaDeviceGetAttribute(&pci_bus, cudaDevAttrPciBusId, i) != cudaSuccess) {
+      pci_bus = -1;
+    }
+    info.memory_clock_khz = clock_khz;
+    info.memory_bus_width_bits = bus_bits;
+    // 理论带宽 = clock * 2(DDR) * bus/8；两个属性任一不可用就留 0.0（不编造）。
+    info.theoretical_bw_gbps = (clock_khz > 0 && bus_bits > 0)
+                                   ? static_cast<double>(clock_khz) * 1e3 * 2.0 *
+                                         (static_cast<double>(bus_bits) / 8.0) / 1e9
+                                   : 0.0;
     info.measured_bw_gbps = 0.0;  // 由 pt10-probe 实测后填入，禁止纸面值冒充
-    info.pci_bus_id = p.pciBusID;
+    info.pci_bus_id = pci_bus >= 0 ? std::to_string(pci_bus) : std::string();
     info.numa_node = -1;  // CUDA 13 之前无标准属性；需要时由 pt10-probe 从 sysfs 补
     std::uint32_t mask = 0;
     for (int j = 0; j < count && j < 16; ++j) {

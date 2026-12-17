@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // DType 元数据：名字映射与块几何表。块几何与 llama.cpp/ggml 的类型表一致
 // （Q4_0 32/18、Q8_0 32/34、Q2_K 256/84、Q4_K 256/144、Q5_K 256/176、
-// Q6_K 256/210、IQ3_XXS 256/98、IQ4_XS 256/136），与 shale dequant.hpp
+// Q6_K 256/210、IQ3_XXS 256/98、IQ4_XS 256/136、IQ4_NL 32/18），与 shale dequant.hpp
 // 的 block 尺寸互相印证。
 #include "pt10/types.hpp"
 
@@ -24,6 +24,7 @@ const BlockGeom& geom_of(DType dt) {
       {DType::BF16, {1, 2}},     {DType::Q4_0, {32, 18}},  {DType::Q8_0, {32, 34}},
       {DType::Q2_K, {256, 84}},  {DType::Q4_K, {256, 144}}, {DType::Q5_K, {256, 176}},
       {DType::Q6_K, {256, 210}}, {DType::IQ3_XXS, {256, 98}}, {DType::IQ4_XS, {256, 136}},
+      {DType::IQ4_NL, {32, 18}},
   };
   static const BlockGeom kUnknown = {0, 0};
   auto it = kTable.find(dt);
@@ -46,6 +47,7 @@ const char* name_of(DType dt) {
     case DType::Q8_0: return "Q8_0";
     case DType::IQ3_XXS: return "IQ3_XXS";
     case DType::IQ4_XS: return "IQ4_XS";
+    case DType::IQ4_NL: return "IQ4_NL";
     case DType::Q2_K: return "Q2_K";
     case DType::Unknown: return "Unknown";
   }
@@ -62,7 +64,8 @@ bool dtype_from_name(std::string_view name, DType& out) {
       {"I64", DType::I64},         {"F32", DType::F32},       {"F16", DType::F16},
       {"BF16", DType::BF16},       {"Q4_0", DType::Q4_0},     {"Q4_K", DType::Q4_K},
       {"Q5_K", DType::Q5_K},       {"Q6_K", DType::Q6_K},     {"Q8_0", DType::Q8_0},
-      {"IQ3_XXS", DType::IQ3_XXS}, {"IQ4_XS", DType::IQ4_XS}, {"Q2_K", DType::Q2_K},
+      {"IQ3_XXS", DType::IQ3_XXS}, {"IQ4_XS", DType::IQ4_XS}, {"IQ4_NL", DType::IQ4_NL},
+     {"Q2_K", DType::Q2_K},
   };
   auto it = kByName.find(std::string(name));
   if (it == kByName.end()) return false;
@@ -80,6 +83,7 @@ bool dtype_is_block_quantized(DType dt) {
     case DType::Q6_K:
     case DType::IQ3_XXS:
     case DType::IQ4_XS:
+    case DType::IQ4_NL:
       return true;
     default:
       return false;

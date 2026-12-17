@@ -28,9 +28,9 @@ class HttpServer final : public Server {
   ~HttpServer();
   HttpServer(HttpServer&&) noexcept;
   HttpServer& operator=(HttpServer&&) noexcept;
+  class Impl;
  private:
   HttpServer();
-  class Impl;
   std::shared_ptr<Impl> impl_;
 };
 

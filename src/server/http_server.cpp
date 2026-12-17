@@ -270,7 +270,7 @@ void ModelRegistry::add(const std::string& alias, std::unique_ptr<Engine> engine
   if (impl_->index.count(alias)) impl_->held[impl_->index[alias]].engine = std::move(engine);
   else {
     impl_->index[alias] = impl_->held.size();
-    impl_->held.push_back(Held{alias, std::move(engine)});
+    impl_->held.push_back(Impl::Held{alias, std::move(engine)});
   }
   impl_->active[alias] = 0;
 }
@@ -346,7 +346,7 @@ struct HttpServer::Impl {
   std::atomic<std::uint64_t> sse_streams{0};
   std::atomic<std::uint64_t> errors{0};
   std::atomic<std::uint64_t> cancelled{0};
-  std::atomic<std::uint64_t> seq{0};
+  mutable std::atomic<std::uint64_t> seq{0};
 
   int listen_fd = -1;
   std::uint16_t port = 0;
@@ -599,8 +599,10 @@ struct HttpServer::Impl {
     const std::uint32_t prompt_tokens_n = static_cast<std::uint32_t>(prompt_tokens.size());
     std::string finish = "stop";
     std::uint32_t completion_tokens = 0;
+    const bool completions_style = !req.raw_prompt.empty();
     // OpenAI 流式：同一条流内所有 chunk 共用一个 id
-    const std::string stream_id = "chatcmpl-" + hex_id(seq.fetch_add(1) + 1);
+    const std::string stream_id = std::string(completions_style ? "cmpl-" : "chatcmpl-") +
+                                  hex_id(seq.fetch_add(1) + 1);
 
     TokenSink sink = [&](std::string_view piece) -> bool {
       if (writer->client_disconnected()) {
@@ -617,6 +619,24 @@ struct HttpServer::Impl {
             })},
         });
         if (!writer->event("content_block_delta", d.dump(-1))) {
+          cancel.store(true);
+          return false;
+        }
+      } else if (completions_style) {
+        Value choice = Value::object({
+            {"index", Value::integer(0)},
+            {"text", Value::string(std::string(piece))},
+            {"logprobs", Value()},
+            {"finish_reason", Value()},
+        });
+        Value chunk = Value::object({
+            {"id", Value::string(stream_id)},
+            {"object", Value::string("text_completion")},
+            {"created", Value::integer(created)},
+            {"model", Value::string(model_out)},
+            {"choices", Value::array({choice})},
+        });
+        if (!writer->event("", chunk.dump(-1))) {
           cancel.store(true);
           return false;
         }
@@ -669,6 +689,21 @@ struct HttpServer::Impl {
                             {"text", Value::string()},
                         })},
                     }).dump(-1));
+    } else if (completions_style) {
+      Value choice = Value::object({
+          {"index", Value::integer(0)},
+          {"text", Value::string()},
+          {"logprobs", Value()},
+          {"finish_reason", Value()},
+      });
+      writer->event("",
+                    Value::object({
+                        {"id", Value::string(stream_id)},
+                        {"object", Value::string("text_completion")},
+                        {"created", Value::integer(created)},
+                        {"model", Value::string(model_out)},
+                        {"choices", Value::array({choice})},
+                    }).dump(-1));
     } else {
       Value delta = Value::object({
           {"role", Value::string("assistant")},
@@ -719,14 +754,21 @@ struct HttpServer::Impl {
       std::string fr = finish;
       if (fr == "eos") fr = "stop";
       if (fr == "cancelled") fr = "stop";  // OpenAI 无 cancelled：降级为 stop（docs/API.md）
-      Value choice = Value::object({
-          {"index", Value::integer(0)},
-          {"delta", Value::object()},
-          {"finish_reason", Value::string(fr)},
-      });
+      Value choice = completions_style
+                        ? Value::object({
+                              {"index", Value::integer(0)},
+                              {"text", Value::string()},
+                              {"logprobs", Value()},
+                              {"finish_reason", Value::string(fr)},
+                          })
+                        : Value::object({
+                              {"index", Value::integer(0)},
+                              {"delta", Value::object()},
+                              {"finish_reason", Value::string(fr)},
+                          });
       Value chunk = Value::object({
           {"id", Value::string(stream_id)},
-          {"object", Value::string("chat.completion.chunk")},
+          {"object", Value::string(completions_style ? "text_completion" : "chat.completion.chunk")},
           {"created", Value::integer(created)},
           {"model", Value::string(model_out)},
           {"choices", Value::array({choice})},
@@ -858,12 +900,20 @@ struct HttpServer::Impl {
         r.content_type = "text/event-stream";
         // SSE 的 stream_fn 在 route() 返回后才执行（handle_conn 写头之后），
         // 故 gr/resp 必须堆上并 shared_ptr 捕获，避免悬垂引用。
+        // GenerationRequest 含 std::atomic 成员，不可拷贝/移动：堆上就地构造后逐字段复制。
         struct GenState {
           GenerationRequest req;
           GenerationResponse resp;
         };
         auto st = std::make_shared<GenState>();
-        st->req = std::move(gr);
+        st->req.family = gr.family;
+        st->req.request_id = gr.request_id;
+        st->req.model = gr.model;
+        st->req.messages = gr.messages;
+        st->req.raw_prompt = gr.raw_prompt;
+        st->req.sampling = gr.sampling;
+        st->req.stream = gr.stream;
+        st->req.include_usage = gr.include_usage;
         r.stream_fn = [this, st](SseWriter* w) { hook(st->req, w, st->resp); };
         ++requests;
       } else {
@@ -1304,7 +1354,8 @@ void HttpServer::start(bool block) {
   });
 
   if (block) {
-    im.join_conns();
+    // 阻塞模式：由 accept 线程持续服务，直到进程被终止或 stop() 被其它线程调用。
+    if (im.accept_thread.joinable()) im.accept_thread.join();
   }
 }
 

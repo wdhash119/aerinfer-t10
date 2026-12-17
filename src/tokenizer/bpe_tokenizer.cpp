@@ -15,6 +15,7 @@
 #include <cstring>
 #include <unordered_map>
 #include <unordered_set>
+#include <functional>
 
 #include "tokenizer/jinja_mini.hpp"
 
@@ -183,8 +184,17 @@ BpeTokenizer::BpeTokenizer(VocabMeta meta) : meta_(std::move(meta)) {
   if (eos_tokens_.empty() && meta_.eos_token_id >= 0) eos_tokens_.push_back(meta_.eos_token_id);
 }
 
+Tokenizer::Tokenizer() = default;
+Tokenizer::~Tokenizer() = default;
+
 std::unique_ptr<Tokenizer> Tokenizer::from_gguf(const GgufFile& file) {
+#ifdef PT10_HAS_GGUF
   return std::unique_ptr<Tokenizer>(new BpeTokenizer(file.vocab()));
+#else
+  (void)file;
+  throw Error(Error::Code::Contract,
+              "Tokenizer::from_gguf requires pt10_gguf (GgufFile::vocab not linked)");
+#endif
 }
 
 // ---------------------------------------------------------------- 特殊 token 切分
@@ -340,20 +350,17 @@ std::vector<std::string> BpeTokenizer::pretokenize(std::string_view text) const 
 // ---------------------------------------------------------------- BPE 单段
 
 std::vector<int> BpeTokenizer::bpe_segment(std::string_view text) const {
-  std::vector<int> ids;
-  if (text.empty()) return ids;
-
-  // UTF-8 → byte-to-unicode 符号串
+  if (text.empty()) return {};
+  // UTF-8 → byte-to-unicode 符号串（每个符号是一个字节的 GPT-2 表示）。
   std::string su;
   su.reserve(text.size());
   for (const char c : text) su += byte_to_unicode_char(static_cast<unsigned char>(c));
 
-  // 符号 = 码点
-  std::vector<std::string> syms;
+  std::vector<std::string> initial;
   for (std::size_t k = 0; k < su.size();) {
     std::size_t l = 1;
     utf8_decode_at(su, k, l);
-    syms.push_back(su.substr(k, l));
+    initial.push_back(su.substr(k, l));
     k += l;
   }
 
@@ -362,81 +369,74 @@ std::vector<int> BpeTokenizer::bpe_segment(std::string_view text) const {
     return it == token_to_id_.end() ? -1 : it->second;
   };
 
-  // 合并循环
-  while (syms.size() > 1) {
-    int best_rank = INT32_MAX;
-    std::size_t best_i = 0;
-    bool found = false;
-    for (std::size_t k = 0; k + 1 < syms.size(); ++k) {
-      const int ia = id_of(syms[k]);
-      const int ib = id_of(syms[k + 1]);
-      if (ia < 0 || ib < 0) continue;
-      auto it = merge_rank_.find({ia, ib});
-      if (it == merge_rank_.end()) continue;
-      if (it->second < best_rank) { best_rank = it->second; best_i = k; found = true; }
-    }
-    if (!found) break;
-    const std::string a = syms[best_i];
-    const std::string b = syms[best_i + 1];
-    const std::string merged = a + b;
-    std::vector<std::string> next;
-    next.reserve(syms.size());
-    for (std::size_t k = 0; k < syms.size();) {
-      if (k + 1 < syms.size() && syms[k] == a && syms[k + 1] == b) {
-        next.push_back(merged);
-        k += 2;
-      } else {
-        next.push_back(syms[k]);
-        ++k;
+  // 以「符号串」为单位递归（不再把符号串当原始字节二次编码），避免多字节符号膨胀。
+  std::function<std::vector<int>(const std::vector<std::string>&, bool)> solve;
+  solve = [&](const std::vector<std::string>& input, bool do_merge) -> std::vector<int> {
+    std::vector<std::string> syms = input;
+    if (syms.empty()) return {};
+    if (do_merge) {
+      while (syms.size() > 1) {
+        int best_rank = INT32_MAX;
+        std::size_t best_i = 0;
+        bool found = false;
+        for (std::size_t k = 0; k + 1 < syms.size(); ++k) {
+          const int ia = id_of(syms[k]);
+          const int ib = id_of(syms[k + 1]);
+          if (ia < 0 || ib < 0) continue;
+          auto it = merge_rank_.find({ia, ib});
+          if (it == merge_rank_.end()) continue;
+          if (it->second < best_rank) { best_rank = it->second; best_i = k; found = true; }
+        }
+        if (!found) break;
+        const std::string a = syms[best_i];
+        const std::string b = syms[best_i + 1];
+        const std::string merged = a + b;
+        std::vector<std::string> next;
+        next.reserve(syms.size());
+        for (std::size_t k = 0; k < syms.size();) {
+          if (k + 1 < syms.size() && syms[k] == a && syms[k + 1] == b) {
+            next.push_back(merged);
+            k += 2;
+          } else {
+            next.push_back(syms[k]);
+            ++k;
+          }
+        }
+        syms.swap(next);
       }
     }
-    syms.swap(next);
-  }
-
-  // 整词查表；否则最长前缀递归
-  std::string word;
-  for (const auto& sym : syms) word += sym;
-  auto it = token_to_id_.find(word);
-  if (it != token_to_id_.end()) {
-    ids.push_back(it->second);
-    return ids;
-  }
-  // 最长词表前缀
-  std::vector<std::string> cps;
-  for (std::size_t k = 0; k < word.size();) {
-    std::size_t l = 1;
-    utf8_decode_at(word, k, l);
-    cps.push_back(word.substr(k, l));
-    k += l;
-  }
-  std::string rest;
-  bool advanced = false;
-  for (std::size_t len = cps.size() - 1; len >= 1; --len) {
-    std::string prefix;
-    for (std::size_t k = 0; k < len; ++k) prefix += cps[k];
-    auto pit = token_to_id_.find(prefix);
-    if (pit != token_to_id_.end()) {
-      ids.push_back(pit->second);
-      for (std::size_t k = len; k < cps.size(); ++k) rest += cps[k];
-      advanced = true;
-      break;
+    std::vector<int> ids;
+    std::string word;
+    for (const auto& sym : syms) word += sym;
+    auto it = token_to_id_.find(word);
+    if (it != token_to_id_.end()) {
+      ids.push_back(it->second);
+      return ids;
     }
-  }
-  if (!advanced) {
-    // 字节兜底（理论上单字节字符全在词表，走不到）
-    for (const char c : word) {
-      const std::string bc = byte_to_unicode_char(static_cast<unsigned char>(c));
-      auto bit = token_to_id_.find(bc);
+    // 最长词表前缀（按符号数）。
+    for (std::size_t len = syms.size() - 1; len >= 1; --len) {
+      std::string prefix;
+      for (std::size_t k = 0; k < len; ++k) prefix += syms[k];
+      auto pit = token_to_id_.find(prefix);
+      if (pit != token_to_id_.end()) {
+        ids.push_back(pit->second);
+        std::vector<std::string> rest(syms.begin() + static_cast<std::ptrdiff_t>(len), syms.end());
+        // 剩余部分先尝试 BPE 合并（若剩余符号可再合并），再递归。
+        auto tail = solve(rest, true);
+        ids.insert(ids.end(), tail.begin(), tail.end());
+        return ids;
+      }
+    }
+    // 字节兜底：syms 已经是 byte-to-unicode 单字符符号，直接逐个查表。
+    for (const auto& sym : syms) {
+      auto bit = token_to_id_.find(sym);
       if (bit == token_to_id_.end())
-        throw Error(Error::Code::Unsupported, "byte fallback token missing", bc);
+        throw Error(Error::Code::Unsupported, "byte fallback token missing", sym);
       ids.push_back(bit->second);
     }
     return ids;
-  }
-  // 递归编剩余部分
-  auto tail = bpe_segment(rest);
-  ids.insert(ids.end(), tail.begin(), tail.end());
-  return ids;
+  };
+  return solve(initial, true);
 }
 
 // ---------------------------------------------------------------- encode / decode
@@ -601,6 +601,13 @@ bool BpeTokenizer::supports(std::string_view feature) const {
 std::vector<std::int32_t> BpeTokenizer::eos_tokens() const { return eos_tokens_; }
 
 Tokenizer::Status BpeTokenizer::status() const {
+  ensure_template();  // 解析期收集不支持的构造（status 需反映模板编译结果）
+  if (template_cache_) {
+    for (const auto& u : template_cache_->unsupported_constructs()) {
+      if (std::find(unsupported_.begin(), unsupported_.end(), u) == unsupported_.end())
+        unsupported_.push_back(u);
+    }
+  }
   Status st;
   st.tokenizer_type = meta_.tokenizer_type.empty() ? std::string("bpe") : meta_.tokenizer_type;
   st.vocab_size = meta_.tokens.size();

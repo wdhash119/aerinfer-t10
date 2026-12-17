@@ -35,6 +35,9 @@ class Template {
 
   bool has_macro(std::string_view name) const;
 
+  /// 模板解析与求值阶段收集到的不支持构造（供 Tokenizer::status 透出）。
+  std::vector<std::string> unsupported_constructs() const;
+
  private:
   struct Impl;
   std::shared_ptr<Impl> impl_;

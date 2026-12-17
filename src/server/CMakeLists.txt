@@ -6,4 +6,7 @@ add_library(pt10_server STATIC
 )
 target_include_directories(pt10_server PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/..)
 target_link_libraries(pt10_server PUBLIC pt10_api pt10_tokenizer pt10_json)
+if(NOT TARGET pt10_engine)
+  target_sources(pt10_server PRIVATE engine_stub.cpp)
+endif()
 target_compile_options(pt10_server PRIVATE -Wall -Wextra)

@@ -1,6 +1,7 @@
 # pt10_test_tokenizer — BPE + Jinja 子集 + 真实词表往返（w-api）
 add_executable(pt10_test_tokenizer test_tokenizer.cpp)
 target_include_directories(pt10_test_tokenizer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+target_compile_definitions(pt10_test_tokenizer PRIVATE PT10_TEST_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(pt10_test_tokenizer PRIVATE pt10_tokenizer)
 if(TARGET pt10_gguf)
   target_link_libraries(pt10_test_tokenizer PRIVATE pt10_gguf)

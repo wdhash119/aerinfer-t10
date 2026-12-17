@@ -1,25 +1,49 @@
 # scripts/
 
-本地 Windows **没有 CUDA 工具链**，编译、CUDA 测试、基准、困惑度全部在远程主机 **WS-DEVGUET**（`192.168.71.50`，用户 `devixtreme`，密钥 `~/.ssh/id_rsa`）上跑，源码目录 `/public/src/prototype-t10`。
+本地 Windows **没有 CUDA 工具链**，编译、CUDA 测试、基准、困惑度全部在远程主机 **WS-DEVGUET**（`192.168.71.50`，用户 `devixtreme`，密钥 `~/.ssh/id_rsa`）上跑。远程操作按 `remote-ssh-ops` skill 的 Paramiko 写法（不要拼裸 `ssh`/`scp`），别名与密钥从 `%APPDATA%\remote-ssh-ops\config.json` 读取。
 
-远程操作按 `remote-ssh-ops` skill 的 Paramiko 写法（不要拼裸 `ssh`/`scp`），并把别名从 `%APPDATA%\remote-ssh-ops\config.json` 读取。
-
-## 标准构建与测试门
-
-同步的只是 `prototype-t10/` 这棵小树（不要把 `ninfer-t10/build*` 带过去，远程约 52 GB）：
-
-```text
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=75 -DBUILD_TESTING=ON
-cmake --build build -j
-ctest --test-dir build --output-on-failure
-```
-
-任何任务标记完成之前必须这三步全绿。
-
-## 需要的脚本（owner: w-infra）
+## 脚本（owner: w-infra）
 
 | 脚本 | 作用 |
 |---|---|
-| `sync_remote.py` | 只上传 `prototype-t10/` 源码（排除 `build/`），原子写、可 dry-run |
-| `remote_build.py` | 流式执行 configure/build/ctest，超时与 UTF-8 解码按 skill 约定 |
-| `remote_probe.py` | 跑 `pt10-probe` 并把每内核 GB/s、设备标定、P2P 拓扑落成 JSON 报告 |
+| `sync_remote.py` | 打包并上传 `prototype-t10/` 源码（排除 `build*`、`.git`、缓存/临时产物），SFTP 原子替换 tgz，同一条 SSH 会话解压到 `/public/src/pt10-<name>`（或 `--remote-dir`），支持 `--dry-run` |
+| `remote_build.py` | 单次 SSH 会话完成资源门槛 + (含 nvcc 时)构建锁 + configure + 限并行编译指定 target + 跑自己的 ctest |
+| `remote_probe.py` | （w-kernel）跑 `pt10-probe` 并把每内核 GB/s、设备标定、P2P 拓扑落成 JSON 报告 |
+
+## 用法
+
+每个人的远程根目录是 `/public/src/pt10-<name>`（`name` 取 `w-infra` / `w-loader` / `w-kernel` / `w-api` / `w-tp` / `w-model` / `w-kvple` / `w-integrate`；`prototype-t10` 映射到 `/public/src/prototype-t10`）。
+
+```text
+# 1. 同步源码（先 --dry-run 看文件清单）
+python scripts/sync_remote.py --name w-infra --dry-run
+python scripts/sync_remote.py --name w-infra
+
+# 2. 一条命令 configure + 编译自己的 target + 跑自己的 ctest
+python scripts/remote_build.py --name w-infra \
+  --target pt10_test_arch --target pt10_test_gate_headers \
+  --target pt10_test_gate_headers_nvcc \
+  --ctest-regex "arch_profile|gate_headers" --cuda yes --lock-name w-infra
+
+# 纯主机侧目标（不抢锁，-j 8）
+python scripts/remote_build.py --name w-infra --target pt10_test_arch \
+  --ctest-regex "arch_profile" --cuda no
+```
+
+`remote_build.py` 内置的纪律（docs/CONTRACTS.md 二·三）：
+
+1. 编译前 `free -g` 查 available，**< 10 GiB 不编译**，sleep 60 重试，连续 3 轮不足以退出码 3 失败。
+2. `--cuda yes` 或 `--cuda auto` 判定含 nvcc 的目标（名字含 kernel/tensor/cuda/nvcc）时，用
+   `/public/src/pt10-build.lock` 互斥（`mkdir` 原子锁，>20 分钟陈旧锁可抢占，trap 在退出时释放），
+   并行度自动降到 `-j 4`；纯主机侧用 `-j 8`。
+3. configure 固定 `-G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=75 -DBUILD_TESTING=ON`。
+4. 只编译 `--target` 列出的目标，ctest 只跑 `--ctest-regex` 匹配的用例（不跑全量 ctest）。
+5. SSH 连接 banner 失败按 20/40/60 s 退避重试（`--connect-retries 3`）。
+6. 想先看将要执行的远程脚本：加 `--dry-run`。
+
+## 测试标签约定
+
+- `tests/arch`：`arch_profile`（离线，用合成 `MetadataSource`，不依赖真实 GGUF / CUDA）。
+- `tests/gate`：`gate_headers`（主机 g++ 必跑，label `gate;host`）；
+  `gate_headers_nvcc`（nvcc `-arch=sm_75` 编译同一份头，label `gate;cuda`，资源紧张时用
+  `ctest -LE cuda` 跳过）。

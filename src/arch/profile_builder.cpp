@@ -137,23 +137,24 @@ Profile build_profile_from(const MetadataSource& src) {
     ple.conv_kernel = u32(opt_i64(src, "ple.conv_kernel", 0));
     ple.eos_token_id = static_cast<std::int32_t>(opt_i64(src, "ple.eos_token_id", -1));
     const auto ple_layers = src.get_i64_array(std::string(kPrefix) + "ple.layers");
-    // 索引基：bundle 实测前按「列表含 0 => 0-based，否则 1-based」判定
-    // （ninfer-t10 文档记载 config 的 ple_layer_ids 是 1-based）。
-    const bool zero_based =
-        !ple_layers.empty() && *std::min_element(ple_layers.begin(), ple_layers.end()) == 0;
+    // 索引基：0-based block 索引。依据 ninfer-t10 tools/convert/qwen4_exp_gguf.py
+    //（L314 `ple = g["ple_layers"]`，L388 `if layer in ple:` 且 layer 从 0 起）与
+    // gguf_native.cpp L100/L153 原样透传；真实 text bundle 的 [1] 正对应 blk.1.*。
+    for (std::int64_t v : ple_layers) {
+      if (v < 0 || v >= static_cast<std::int64_t>(p.n_layers)) {
+        throw Error(Error::Code::Contract, "profile: ple.layers index out of range",
+                    std::to_string(v) + " (n_layers=" + std::to_string(p.n_layers) + ")");
+      }
+    }
     for (std::uint32_t layer = 0; layer < p.n_layers; ++layer) {
-      const std::int64_t probe = zero_based ? static_cast<std::int64_t>(layer)
-                                            : static_cast<std::int64_t>(layer) + 1;
-      ple_has:;
+      const std::int64_t probe = static_cast<std::int64_t>(layer);
       const bool hit =
           std::find(ple_layers.begin(), ple_layers.end(), probe) != ple_layers.end();
       p.layer_has_ple.push_back(hit);
     }
     if (!ple_layers.empty()) {
-      ple.start_layer = u32(*std::min_element(ple_layers.begin(), ple_layers.end()) -
-                            (zero_based ? 0 : 1));
-      ple.end_layer =
-          u32(*std::max_element(ple_layers.begin(), ple_layers.end()) - (zero_based ? 0 : 1));
+      ple.start_layer = u32(*std::min_element(ple_layers.begin(), ple_layers.end()));
+      ple.end_layer = u32(*std::max_element(ple_layers.begin(), ple_layers.end()));
     }
     ple.table_rows = static_cast<std::uint64_t>(opt_i64(src, "ple.table_rows", 0));
     ple.table_cols = static_cast<std::uint64_t>(opt_i64(src, "ple.table_cols", 0));

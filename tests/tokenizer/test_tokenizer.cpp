@@ -227,13 +227,20 @@ void test_synthetic() {
       {"user", "hello", ""},
       {"assistant", "hi", ""},
   };
-  CHECK(tok.apply_chat_template(msgs, true) == "user: hello\nassistant: hi\nassistant: ");
-  CHECK(tok.apply_chat_template(msgs, false) == "user: hello\nassistant: hi\n");
+  const std::string syn_gen = tok.apply_chat_template(msgs, true);
+  const std::string syn_nogen = tok.apply_chat_template(msgs, false);
+  if (syn_gen != "user: hello\nassistant: hi\nassistant: ")
+    std::fprintf(stderr, "[syn] template gen got: [%s]\n", syn_gen.c_str());
+  if (syn_nogen != "user: hello\nassistant: hi\n")
+    std::fprintf(stderr, "[syn] template nogen got: [%s]\n", syn_nogen.c_str());
+  CHECK(syn_gen == "user: hello\nassistant: hi\nassistant: ");
+  CHECK(syn_nogen == "user: hello\nassistant: hi\n");
 
   // status / supports
   const auto st = tok.status();
   CHECK(st.tokenizer_type == "synthetic-bpe");
-  CHECK(st.vocab_size == 22);
+  CHECK(st.vocab_size == pt10::test::make_synthetic_meta().tokens.size());
+  CHECK(st.vocab_size >= 256);
   CHECK(st.byte_fallback);
   CHECK(st.chat_template_present);
   CHECK(st.unsupported_template_constructs.empty());
@@ -242,7 +249,59 @@ void test_synthetic() {
   CHECK(tok.bos_token() == -1);
   CHECK(tok.eos_token() == 13);
   CHECK(tok.eos_tokens().size() == 1 && tok.eos_tokens()[0] == 13);
-  CHECK(tok.vocab_size() == 22);
+  CHECK(tok.vocab_size() == st.vocab_size);
+}
+
+// ---------------------------------------------------------------- Qwen4 chat template fixture
+
+void test_qwen4_template_fixture() {
+  // tests/tokenizer/qwen4_chat_template.jinja 是 ninfer-t10/tests/fixtures/qwen4/ 的完整副本。
+  const std::string path = std::string(PT10_TEST_DIR) + "/qwen4_chat_template.jinja";
+  std::ifstream f(path, std::ios::binary);
+  CHECK(static_cast<bool>(f));
+  const std::string tmpl((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  CHECK(tmpl.size() > 10000);
+  CHECK(tmpl.find("<|im_start|>system") != std::string::npos);
+
+  pt10::VocabMeta meta = pt10::test::make_synthetic_meta();
+  meta.chat_template = tmpl;
+  meta.tokenizer_type = "fixture-bpe";
+  pt10::BpeTokenizer tok(meta);
+
+  std::vector<pt10::Message> msgs = {
+      {"system", "You are helpful.", ""},
+      {"user", "\xe4\xbd\xa0\xe5\xa5\xbd", ""},  // 你好
+      {"assistant", "hi", ""},
+      {"user", "again", ""},
+  };
+  const std::string rendered = tok.apply_chat_template(msgs, true);
+  CHECK(rendered.rfind("<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n", 0) == 0);
+  CHECK(rendered.find("<|im_start|>system\nYou are helpful.<|im_end|>\n") != std::string::npos);
+  CHECK(rendered.find("<|im_start|>user\n\xe4\xbd\xa0\xe5\xa5\xbd<|im_end|>\n") != std::string::npos);
+  CHECK(rendered.find("<|im_start|>assistant\n<think>") != std::string::npos);
+  if (rendered.find("</think>hi<|im_end|>") == std::string::npos)
+    std::fprintf(stderr, "[fixture] rendered:\n%s\n", rendered.c_str());
+  CHECK(rendered.find("</think>hi<|im_end|>") != std::string::npos);
+  const std::string tail = "<|im_start|>assistant\n<think>";
+  CHECK(rendered.size() >= tail.size() &&
+        rendered.compare(rendered.size() - tail.size(), tail.size(), tail) == 0);
+  auto st = tok.status();
+  CHECK(st.chat_template_present);
+  CHECK(st.unsupported_template_constructs.empty());
+
+  // 不支持的构造必须能从 status() 列出来（解析期 stmt + 求值期 filter）。
+  pt10::VocabMeta bad = meta;
+  bad.chat_template = "{% include 'x' %}{{ x | batch(2) }}";
+  pt10::BpeTokenizer bad_tok(bad);
+  (void)bad_tok.apply_chat_template({{"user", "hi", ""}}, true);
+  auto bst = bad_tok.status();
+  bool saw_stmt = false, saw_filter = false;
+  for (const auto& u : bst.unsupported_template_constructs) {
+    if (u == "stmt:include") saw_stmt = true;
+    if (u == "filter:batch") saw_filter = true;
+  }
+  CHECK(saw_stmt);
+  CHECK(saw_filter);
 }
 
 // ---------------------------------------------------------------- 真实词表测试
@@ -314,16 +373,34 @@ void test_real_bundle(const std::string& path) {
 
   // decode_incremental：真实词表下 3 字节汉字逐字节续接
   {
+    // 任意文本逐 token 流式解码：拼接结果必须等于原文，末尾 carry 为空。
     std::vector<int> carry;
-    const auto ids = tok.encode("\xe6\xa8\xa1", false, false);  // 模
-    CHECK(ids.size() >= 2);
+    const std::string s = "\xe6\xa8\xa1\xe5\x9e\x8b river 123";
+    const auto ids = tok.encode(s, false, false);
     std::string acc;
-    for (std::size_t k = 0; k < ids.size(); ++k) {
-      acc += tok.decode_incremental({ids[k]}, &carry);
-    }
+    for (std::size_t k = 0; k < ids.size(); ++k) acc += tok.decode_incremental({ids[k]}, &carry);
     acc += tok.decode_incremental({}, &carry);
-    CHECK(acc == "\xe6\xa8\xa1");
+    CHECK(acc == s);
     CHECK(carry.empty());
+    // 词表含字节兜底 token；用 æ ¨ ¡ 三个字节 token 验证 3 字节汉字的跨 token 续接。
+    const auto& vt = tok.vocab_meta().tokens;
+    auto find_sym = [&](const std::string& sym) -> int {
+      for (std::size_t k = 0; k < vt.size(); ++k)
+        if (vt[k] == sym) return static_cast<int>(k);
+      return -1;
+    };
+    const int i_ae = find_sym("\xc3\xa6");  // æ = byte 0xE6
+    const int i_dia = find_sym("\xc2\xa8"); // ¨ = byte 0xA8
+    const int i_iexcl = find_sym("\xc2\xa1"); // ¡ = byte 0xA1
+    if (i_ae >= 0 && i_dia >= 0 && i_iexcl >= 0) {
+      std::vector<int> car;
+      CHECK(tok.decode_incremental({i_ae}, &car).empty());
+      CHECK(tok.decode_incremental({i_dia}, &car).empty());
+      CHECK(tok.decode_incremental({i_iexcl}, &car) == "\xe6\xa8\xa1");
+      CHECK(car.empty());
+    } else {
+      std::fprintf(stderr, "[skip] real byte-token symbols not found\n");
+    }
   }
 
   // chat template 渲染（Qwen4 真模板）
@@ -344,8 +421,9 @@ void test_real_bundle(const std::string& path) {
   CHECK(rendered.rfind(sys_head, 0) == 0);
   CHECK(rendered.find("<|im_start|>user\n\xe4\xbd\xa0\xe5\xa5\xbd\xef\xbc\x8c\xe4\xb8\x96\xe7\x95\x8c<|im_end|>\n") !=
         std::string::npos);
-  CHECK(rendered.find("<|im_start|>assistant\n<think>") != std::string::npos);
-  CHECK(rendered.find("<|im_start|>assistant\n<think>") + 25 >= rendered.size());
+  const std::string tail = "<|im_start|>assistant\n<think>";
+  CHECK(rendered.size() >= tail.size() &&
+        rendered.compare(rendered.size() - tail.size(), tail.size(), tail) == 0);
   const std::string rendered_nogen = tok.apply_chat_template(msgs, false);
   CHECK(rendered_nogen.find("<|im_start|>assistant\n<think>") == std::string::npos);
   CHECK(rendered.size() > rendered_nogen.size());
@@ -355,6 +433,7 @@ void test_real_bundle(const std::string& path) {
 
 int main() {
   test_synthetic();
+  test_qwen4_template_fixture();
 
   const char* env = std::getenv("PT10_QWEN4_GGUF");
   if (env && *env) {
