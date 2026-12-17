@@ -1,17 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
-// TP 通信实测（2-rank 默认 CUDA_VISIBLE_DEVICES=1,2；4-rank 用 0,1,2,3）：
-//   phase 1: ipc rendezvous + Auto(one-shot ≤16KiB / push+reduce >16KiB)，带 event 计时
-//   phase 2: ipc + Auto，**关掉计时** → 背靠背流水时延 + GPU 侧 event 括测（主要对外对照数字）
-//   phase 3: ipc + 显式 HostStaging（POSIX shm），含 broadcast/allgather/barrier
+// TP 通信实测。进程模型：父进程 fork 出 nranks 个子进程，每个子进程是一个 rank（同生产 launcher）。
+// rank 数与设备：rank 数取 PT10_TEST_NRANKS（默认 2）；未设 CUDA_VISIBLE_DEVICES 时本文件自己
+//   把它设成 "1,2"，可见设备数 < nranks 直接退出。4-rank 会占满四卡，要显式
+//   CUDA_VISIBLE_DEVICES=0,1,2,3 + PT10_TEST_NRANKS=4，并按看板约定先协调再跑。
+//   详细行只由 rank 0 打印（PhaseCtx::verbose() == (rank == 0)，没有 verbose 开关 env）。
+//   每个 phase 由 run_phase() 在 bootstrap 前设好 PT10_RDZV_KEY / PT10_TP_TIMING /
+//   PT10_FORCE_HOST_STAGING，并把 Options::exchange_pool_bytes 固定为 32 MiB。
+// 八个 phase（描述与实现逐条对齐；实现见 main() 里的 run_phase 调用点）：
+//   phase 1: ipc rendezvous + Auto（one-shot ≤ kOneShotMaxBytes=16 KiB，>16 KiB 走 push+reduce），
+//            带 runtime 内建 event 计时；body 末尾调 RankRuntime::probe_p2p() 逐对报
+//            canAccessPeer 与 memcpyPeer 带宽（2-rank 1 对，4-rank 6 对）
+//   phase 2: ipc + Auto，**关掉计时**（PT10_TP_TIMING=0）→ 先量 barrier-only floor，再量
+//            背靠背流水时延与 GPU 侧 event 括测（对外对照数字主要用后两个）
+//   phase 3: ipc + 显式 Collectives::HostStaging（POSIX shm），含 broadcast/allgather/barrier
 //   phase 4: tcp rendezvous + 强制 PeerWriteOneShot
 //   phase 5: file rendezvous + 强制 PushReduce
 //   phase 6: ipc + 强制 PushReduce（小消息也走两趟，验证正确性）
-//   phase 7: PT10_FORCE_HOST_STAGING=1（模拟 capability=false）+ 强制 PeerWriteOneShot
-//            → bootstrap 必须抛错，证明降级判定来自 capability而不是只能手写枚举
-//   phase 8: 同上环境 + Auto → 真降级到 host-staging，量时延，并测降级后的 16 KiB 上限
-//
-// 父进程 fork 出 nranks 个子进程，每个子进程是一个 rank（进程模型同生产 launcher）。
-// 4-rank 会占满四卡，按看板约定必须先用 PT10_TEST_NRANKS=4 并在看板协调后再跑。
+//   phase 7: PT10_FORCE_HOST_STAGING=1（模拟 P2P capability=false）+ 强制 PeerWriteOneShot
+//            → **实测 bootstrap 不抛错**：请求被**静默降级**成 HostStaging。原因是走 host 模式时
+//              want_host 早退，"P2P IPC handles unavailable" 守卫（rank_runtime.cpp:671）在这条
+//              路上不可达，本机无法注入该错误（本 phase 只证伪「强制 peer-write 会被无声覆盖」，
+//              不证伪那个守卫）。phase 7 与 phase 8 共用 staging_evidence()。
+//   phase 8: 同环境 + Auto → 真降级到 HostStaging：量各尺寸时延 + broadcast/allgather/barrier，
+//            并用 staging_evidence() 的两条硬证据判定降级：① PT10_TP_TIMING=1 下
+//            last_allreduce_us 仍为 0（host_allreduce 不 launch kernel）；② 请求 **32 MiB** 被拒，
+//            文本是 "HostStaging allreduce message too large: 33554432 B > slot 16777216 B"。
+//            上限 = host_slot_bytes = exchange_pool_bytes/2（本测试 pool=32 MiB → slot 16 **MiB**；
+//            冻结头默认 pool=8 MiB → slot 只有 4 MiB），**不是 16 KiB**。
+//            再记一条实现事实：这条降级没有任何 stderr/日志标记，调用方只能靠上面两条事后推断。
 //
 // 五个时延口径（必须分开报，混起来就没法和 NInfer 的 8 KiB peer-write 4.83 µs 对照）：
 //   event_us    —— cuda_exchange.cu 预建的一对 cudaEvent 夹住单次 kernel launch，
@@ -206,8 +222,10 @@ double bench_barrier_floor(RankRuntime& rt, int iters) {
 // HostStaging 降级的可观察证据集（phase 7/8 共用）：
 //   1) 各尺寸 allreduce 数值精确 + isolated 墙钟时延；
 //   2) 计时插桩开着但 last_allreduce_us 仍为 0 → 本次调用没 launch kernel → 真的走了 host 路径；
-//   3) 32 MiB 被 staging 自己的上限拒（host slot = pool/2 = 16 MiB），报错文本必须指向
-//      HostStaging；P2P 路径同尺寸报的是 exceeds exchange pool，两者可区分。
+//   3) 32 MiB 被 staging 自己的上限拒（host slot = exchange_pool_bytes/2；本测试 pool=32 MiB
+//      → slot 16 MiB），报错文本必须指向 HostStaging。P2P 路径同尺寸报的是另一句文本
+//      （rank_runtime.cpp:769 的 allreduce message exceeds exchange pool），两者可区分；
+//      但本测试只实测了 HostStaging 那一条，P2P 那一条属代码事实，未在此验证。
 bool staging_evidence(RankRuntime& rt, DeviceArena& arena, int rank, int nranks,
                       const std::vector<std::size_t>& bytes_list, const char* tag) {
   const bool verbose = (rank == 0);
