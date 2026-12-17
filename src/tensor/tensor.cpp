@@ -16,17 +16,31 @@ std::uint64_t Shape::nelement() const noexcept {
 
 namespace {
 
-// 首维行数；1D/0D 张量视为 1 行。
+// 行轴约定（与 GGUF 目录、TensorInfo::n_bytes、docs/CONTRACTS.md 同一口径）：
+//   dims[0] = ne[0] = 一行的连续元素数（GGUF 最快变化维）
+//   dims[1] = ne[1] = 行数
+//   行跨距 = dtype_row_bytes(dtype, dims[0])（块量化按整块向上取整）
+// 依据：src/gguf/gguf_file.cpp 算 TensorInfo::n_bytes 用 cols=dims[0]、rows=nelem/dims[0]、
+// rb=ggml_row_bytes(type, cols)，两者不一致就会静默切错轴（非方阵张量如 token_embd.weight
+// IQ4_NL [2048,248320]：行跨距 1152 B，不是 64 B）。
+// 1D/0D：整个张量视为 1 行（行跨距 = 全字节），行号只允许 0/1。
+// ≥ 3D：只沿线性行轴（宽 ne[0]）切，行数上界取 dims[1]，结果形状也只改写 dims[1]；
+// 高维的展开不在本 API 里表达。
 std::uint64_t row_count(const Shape& shape) {
-  if (shape.dims.empty()) return 1;
-  return shape.dims.front();
+  return shape.dims.size() < 2 ? 1 : shape.dims[1];
 }
 
 // slice_rows 需要 dtype 的行跨距，但 TensorRef 不带 TensorInfo；这里用
-// shape 的最后一维 + dtype 几何重算，与 GgufFile 写 n_bytes 时同一函数。
+// shape.dims[0]（=ne[0]）+ dtype 几何重算，与 GgufFile 写 n_bytes 时同一函数、同一轴。
 std::size_t ref_row_bytes(const TensorRef& src) {
-  const std::uint64_t cols = src.shape.dims.empty() ? src.shape.nelement() : src.shape.dims.back();
+  const std::uint64_t cols = src.shape.dims.empty() ? src.shape.nelement() : src.shape.dims[0];
   return dtype_row_bytes(src.dtype, cols);
+}
+
+// 把结果形状的行轴改成本次切出的行数。1D/0D 没有行轴那一维可改（行数只能为 0 或 1，
+// 空切片保留原形状但字节数为 0）。
+void set_row_count(Shape& shape, std::uint64_t rows) {
+  if (shape.dims.size() >= 2) shape.dims[1] = rows;
 }
 
 }  // namespace
@@ -51,7 +65,7 @@ TensorRef slice_rows(const TensorRef& src, std::uint64_t row_begin, std::uint64_
   TensorRef out;
   out.dtype = src.dtype;
   out.shape = src.shape;
-  out.shape.dims.empty() ? static_cast<void>(0) : static_cast<void>((out.shape.dims.front() = row_end - row_begin));
+  set_row_count(out.shape, row_end - row_begin);
   out.layout = src.layout;
   out.name = src.name;
   char* base = static_cast<char*>(src.buf.data());
@@ -67,7 +81,9 @@ CpuTensor slice_rows_cpu(const CpuTensor& src, std::uint64_t row_begin, std::uin
                 "rows=" + std::to_string(rows) + " begin=" + std::to_string(row_begin) +
                     " end=" + std::to_string(row_end));
   }
-  const std::uint64_t cols = src.shape.dims.empty() ? src.shape.nelement() : src.shape.dims.back();
+  // 行宽 = dims[0]（=ne[0]）。decode_to_cpu 的输出按 GGUF 线性顺序排元素（块量化解码后
+  // 是 F32 流，每元素 4 B），所以行跨距 = dims[0] * 元素字节数。
+  const std::uint64_t cols = src.shape.dims.empty() ? src.shape.nelement() : src.shape.dims[0];
   const std::size_t elem = dtype_is_block_quantized(src.dtype)
                               ? 4  // decode_to_cpu 对块量化输出 F32
                               : dtype_block_bytes(src.dtype);
@@ -76,8 +92,7 @@ CpuTensor slice_rows_cpu(const CpuTensor& src, std::uint64_t row_begin, std::uin
   CpuTensor out;
   out.dtype = src.dtype;
   out.shape = src.shape;
-  out.shape.dims.empty() ? static_cast<void>(0)
-                         : static_cast<void>((out.shape.dims.front() = row_end - row_begin));
+  set_row_count(out.shape, row_end - row_begin);
   out.name = src.name;
   const std::byte* base = src.bytes.data();
   out.bytes.assign(base + static_cast<std::size_t>(row_begin) * stride,

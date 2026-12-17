@@ -1,21 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
-// CUDA 数据面：CAS 1 行 peers 的 IPC pool、单边 peer-write allreduce 内核（one-shot / push+reduce）、
+// CUDA 数据面：1 行 peers 的 IPC pool、单边 peer-write allreduce（one-shot / push+reduce 两趟）、
 // broadcast / allgather / barrier、以及 P2P 自检。owner: w-tp。
 //
-// 协议要点（v0）：
+// 协议要点（v0，2-rank 实测 8 KiB 与 NInfer 4.83 µs 对照，见 tests/parallel）：
 //   * 每个 rank 一块 device exchange pool（DeviceArena 首块，经 cudaIpcGetMemHandle 共享）。
-//     pool = [PeerFlags 4096B][data region]。data region 按操作动态划分：
-//     - inbox slot[source i]   @ i*chunk
-//     - result slice[owner s]  @ (R+s)*chunk   （push+reduce 第二趟与 allreduce 输出中转）
-//   * 严格轮次锁步（lockstep）：每个 rank 的 pool flags 里有 done_ready[rank]。
-//     每次集合通信 seq 递增；内核开头等所有 rank 的 done_ready >= seq-1，结尾写 done_ready=seq。
-//     因此任意时刻只有一个 collective 的 pool 数据在飞，不存在跨轮缓冲复用竞争。
-//   * 小消息（<= 16 KiB 元素字节）one-shot：每 rank 把 local 直接写进每个 peer 的 inbox[自己]，
-//     置 inbox_ready[自己]=ar_seq；等所有 peer 的 inbox_ready，再就地求和。
-//   * 大消息 push+reduce 两趟：把 N 切成 R 份（owner = group 内第 s 个 rank），
-//     第一趟每 rank 把各份 push 到 owner 的 inbox[自己]；owner 归约自己的那份，第二趟把归约结果
-//     push 回所有 peer 的 result[owner]；各 rank 收齐 R 份后拷贝进 local。
-//   * 全部跨 rank 可见性用 PTX .sys scope acquire/release + __threadfence_system()。
+//     pool = [PeerFlags 4096B][data region]。data region 按 parity = ar_seq&1 双缓冲：
+//       每 parity 区大小 = 2*R*c 个 float（R = TP group 大小，c = 本层每份 chunk 元素数：
+//       one-shot 时 c = n，push+reduce 时 c = align4(ceil(n/R))）。
+//       - inbox slot[source i]   @ parity_base + i*c
+//       - result slice[owner s]  @ parity_base + (R+s)*c   （push+reduce 第二趟）
+//     双缓冲的作用：相邻两轮（e 与 e+1）写不同 parity；任一对端要写到 parity(e) 只能发生在
+//     它完成第 e+1 轮全部 inbox 交换之后——而对端只有跑完第 e 轮 kernel 才会进入 e+1，
+//     故不存在「e+1 覆盖 e 还在读的数据」的竞争（无需逐轮全局 lockstep，省 2 个跨卡往返）。
+//   * 小消息（字节 <= 16 KiB）one-shot：每 rank 把 local 直接写进每个 peer 的 inbox[自己]，
+//     置本 rank 计数到 target 后由最后一个 block 给 peers 置 inbox_ready[自己]=ar_seq；
+//     等所有 peer 的 inbox_ready，再就地求和。
+//   * 大消息 push+reduce 两趟：把 N 切成 R 份（owner = group 内序号 s），第一趟把各份 push 到
+//     owner 的 inbox[自己]；owner 归约自己那份后第二趟把结果 push 回所有 peer 的 result[owner]；
+//     各 rank 收齐 R 份后拷贝进 local。
+//   * 跨 rank 可见性：PTX .sys scope acquire/release + __threadfence_system()。
+//   * broadcast/allgather 走 data region 起始处并仍带 push_done 逐轮 lockstep（非热路径）；
+//     barrier 用独立的 barrier_ready 单调标志。
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -33,19 +38,20 @@ namespace pt10::parallel {
 namespace detail {
 namespace {
 
-constexpr int kGridBlocks = 8;
+constexpr int kMaxBlocks = 8;
 constexpr int kBlockThreads = 256;
 
 struct alignas(128) PeerFlags {
-  unsigned long long inbox_ready[kMaxRanks];   // [source group/slot index]
-  alignas(128) unsigned long long result_ready[kMaxRanks];  // [slice owner index]
-  alignas(128) unsigned long long push_ready[kMaxRanks];    // [source index]
-  alignas(128) unsigned long long done_ready[kMaxRanks];    // [global rank] 轮次锁步
+  unsigned long long inbox_ready[kMaxRanks];               // [source group index] = ar_seq
+  alignas(128) unsigned long long result_ready[kMaxRanks]; // [slice owner index] = ar_seq
+  alignas(128) unsigned long long push_ready[kMaxRanks];   // [source index] = push_seq
+  alignas(128) unsigned long long push_done[kMaxRanks];    // [global rank] = push_seq（push 轮次锁步）
+  alignas(128) unsigned long long barrier_ready[kMaxRanks];// [global rank] = barrier_seq
   alignas(128) unsigned long long counters[4];  // 0=ar_inbox 1=ar_result 2=push 3=free
 };
 static_assert(sizeof(PeerFlags) <= kFlagRegionBytes, "PeerFlags must fit the flag region");
 
-// ---- PTX 系统域原子/顺序原语（sm_75 支持 .sys scope 的 ld/st acquire/release）----
+// ---- PTX 系统域原子/顺序原语（sm_75 支持 .sys scope）----
 __device__ __forceinline__ unsigned long long ptr_u64(const void* p) {
   return reinterpret_cast<unsigned long long>(p);
 }
@@ -79,39 +85,43 @@ struct CommArgs {
   int my_group_index;
   int n_ranks;
   int my_rank;
-  unsigned long long seq;
-  unsigned long long ar_seq;
-  unsigned long long push_seq;
+  unsigned long long ar_seq;        // allreduce 标志值
+  unsigned long long inbox_target;  // counters[0] 目标（累计 block 数）
+  unsigned long long result_target; // counters[1] 目标
+  unsigned long long push_seq;      // push 标志值与 push_done 轮次
+  unsigned long long push_target;   // counters[2] 目标
+  unsigned long long barrier_seq;   // barrier 标志值
   int n;
   int chunk;
   float* local;
   float* out;
 };
 
-__device__ __forceinline__ void lockstep_begin(const CommArgs& a) {
+// push（broadcast/allgather）轮次锁步：等所有 rank 上一轮 push 完成，结尾回报本轮完成。
+__device__ __forceinline__ void push_lockstep_begin(const CommArgs& a) {
   if (threadIdx.x == 0) {
     const PeerFlags* self = a.all[a.my_rank].flags;
-    const unsigned long long want = a.seq - 1;  // seq>=1
+    const unsigned long long want = a.push_seq - 1;
     for (int j = 0; j < a.n_ranks; ++j) {
       if (j == a.my_rank) continue;
-      while (ld_acquire_sys(&self->done_ready[j]) < want) poll_pause();
+      while (ld_acquire_sys(&self->push_done[j]) < want) poll_pause();
     }
   }
   __syncthreads();
 }
 
-__device__ __forceinline__ void lockstep_end(const CommArgs& a) {
+__device__ __forceinline__ void push_lockstep_end(const CommArgs& a) {
   __threadfence_system();
   __syncthreads();
   if (threadIdx.x == 0) {
     for (int j = 0; j < a.n_ranks; ++j) {
       if (j == a.my_rank) continue;
-      st_release_sys(&a.all[j].flags->done_ready[a.my_rank], a.seq);
+      st_release_sys(&a.all[j].flags->push_done[a.my_rank], a.push_seq);
     }
   }
 }
 
-// 本 block 到达后：最后一个 block 负责给 peers 置 signal 标志，然后所有 block 等本地计数到 target。
+// 本 block 到达后：最后一个 block 给 peers 置 signal 标志，然后所有 block 等本地计数到 target。
 // kind: 0 = inbox_ready, 1 = result_ready（都按 group 内序号索引）。
 __device__ __forceinline__ void block_complete(unsigned long long* counter, unsigned long long target,
                                                unsigned long long flag_value, const CommArgs& a,
@@ -142,24 +152,22 @@ __global__ void oneshot_kernel(CommArgs a) {
   const int tid = blockIdx.x * blockDim.x + threadIdx.x;
   const int stride = gridDim.x * blockDim.x;
   PeerFlags* self_flags = a.group[me].flags;
-  float* self_data = a.group[me].data;
+  const std::size_t region = static_cast<std::size_t>(2 * R) * static_cast<std::size_t>(n);
+  float* self_base = a.group[me].data + static_cast<std::size_t>(a.ar_seq & 1ULL) * region;
 
-  lockstep_begin(a);
-
-  // 1) push local 到每个 peer 的 inbox[me]
+  // 1) push local 到每个 peer 的 inbox[me]（parity 区）
   for (int p = 0; p < R; ++p) {
     if (p == me) continue;
-    float* dst = a.group[p].data + static_cast<std::size_t>(me) * n;
+    float* dst = a.group[p].data + static_cast<std::size_t>(a.ar_seq & 1ULL) * region +
+                 static_cast<std::size_t>(me) * n;
     for (int i = tid; i < n; i += stride) dst[i] = a.local[i];
   }
   __threadfence_system();
   __syncthreads();
 
   // 2) 本 rank 全部 block 写完 → 通知 peers inbox_ready[me] = ar_seq
-  const unsigned long long target = static_cast<unsigned long long>(gridDim.x) * a.ar_seq;
-  block_complete(&self_flags->counters[0], target, a.ar_seq, a, 0);
-  // 保持 counters[1] 与 ar_seq 同步（one-shot 不用，但 pushreduce 的 target 基于 ar_seq）
-  if (threadIdx.x == 0) atomicAdd(&self_flags->counters[1], 1ULL);
+  block_complete(&self_flags->counters[0], a.inbox_target, a.ar_seq, a, 0);
+  if (threadIdx.x == 0) atomicAdd(&self_flags->counters[1], 1ULL);  // 与 result_target 同步
 
   // 3) 等所有 peer 的贡献到达
   if (threadIdx.x == 0) {
@@ -176,12 +184,10 @@ __global__ void oneshot_kernel(CommArgs a) {
     float s = a.local[i];
     for (int p = 0; p < R; ++p) {
       if (p == me) continue;
-      s += self_data[static_cast<std::size_t>(p) * n + i];
+      s += self_base[static_cast<std::size_t>(p) * n + i];
     }
     a.local[i] = s;
   }
-
-  lockstep_end(a);
 }
 
 // ---------------- push + reduce 两趟 ----------------
@@ -193,23 +199,22 @@ __global__ void pushreduce_kernel(CommArgs a) {
   const int tid = blockIdx.x * blockDim.x + threadIdx.x;
   const int stride = gridDim.x * blockDim.x;
   PeerFlags* self_flags = a.group[me].flags;
-  float* self_data = a.group[me].data;
-
-  lockstep_begin(a);
+  const std::size_t region = static_cast<std::size_t>(2 * R) * static_cast<std::size_t>(c);
+  const std::size_t pbase = static_cast<std::size_t>(a.ar_seq & 1ULL) * region;
+  float* self_base = a.group[me].data + pbase;
 
   // pass 1：对每个 slice owner s，把 local 的 [s*c, min(n,(s+1)*c)) 写进 owner s 的 inbox[me]
   for (int s = 0; s < R; ++s) {
     const int begin = s * c;
     const int len = begin < n ? ((n - begin) < c ? (n - begin) : c) : 0;
     if (len <= 0) continue;
-    float* dst = a.group[s].data + static_cast<std::size_t>(me) * c;
+    float* dst = a.group[s].data + pbase + static_cast<std::size_t>(me) * c;
     for (int i = tid; i < len; i += stride) dst[i] = a.local[begin + i];
   }
   __threadfence_system();
   __syncthreads();
 
-  const unsigned long long target = static_cast<unsigned long long>(gridDim.x) * a.ar_seq;
-  block_complete(&self_flags->counters[0], target, a.ar_seq, a, 0);
+  block_complete(&self_flags->counters[0], a.inbox_target, a.ar_seq, a, 0);
 
   // 等 peers 对"我的 slice"的贡献全部到达
   if (threadIdx.x == 0) {
@@ -227,18 +232,18 @@ __global__ void pushreduce_kernel(CommArgs a) {
     const int len = begin < n ? ((n - begin) < c ? (n - begin) : c) : 0;
     for (int i = tid; i < len; i += stride) {
       float s = 0.0f;
-      for (int src = 0; src < R; ++src) s += self_data[static_cast<std::size_t>(src) * c + i];
-      self_data[static_cast<std::size_t>(R + me) * c + i] = s;
+      for (int src = 0; src < R; ++src) s += self_base[static_cast<std::size_t>(src) * c + i];
+      self_base[static_cast<std::size_t>(R + me) * c + i] = s;
       for (int p = 0; p < R; ++p) {
         if (p == me) continue;
-        a.group[p].data[static_cast<std::size_t>(R + me) * c + i] = s;
+        a.group[p].data[pbase + static_cast<std::size_t>(R + me) * c + i] = s;
       }
     }
   }
   __threadfence_system();
   __syncthreads();
 
-  block_complete(&self_flags->counters[1], target, a.ar_seq, a, 1);
+  block_complete(&self_flags->counters[1], a.result_target, a.ar_seq, a, 1);
 
   // 等所有 slice owner 的归约结果到达
   if (threadIdx.x == 0) {
@@ -253,10 +258,8 @@ __global__ void pushreduce_kernel(CommArgs a) {
   // 从本地 result 区把完整结果拷贝到 local
   for (int i = tid; i < n; i += stride) {
     const int s = i / c;
-    a.local[i] = self_data[static_cast<std::size_t>(R + s) * c + (i - s * c)];
+    a.local[i] = self_base[static_cast<std::size_t>(R + s) * c + (i - s * c)];
   }
-
-  lockstep_end(a);
 }
 
 // ---------------- broadcast（全 rank）----------------
@@ -265,9 +268,8 @@ __global__ void broadcast_kernel(CommArgs a, int root) {
   const int tid = blockIdx.x * blockDim.x + threadIdx.x;
   const int stride = gridDim.x * blockDim.x;
   PeerFlags* self_flags = a.all[a.my_rank].flags;
-  const unsigned long long target = static_cast<unsigned long long>(gridDim.x) * a.push_seq;
 
-  lockstep_begin(a);
+  push_lockstep_begin(a);
 
   if (a.my_rank == root) {
     for (int j = 0; j < a.n_ranks; ++j) {
@@ -279,18 +281,18 @@ __global__ void broadcast_kernel(CommArgs a, int root) {
     __syncthreads();
     if (threadIdx.x == 0) {
       const unsigned long long done = atomicAdd(&self_flags->counters[2], 1ULL) + 1ULL;
-      if (done == target) {
+      if (done == a.push_target) {
         for (int j = 0; j < a.n_ranks; ++j) {
           if (j == root) continue;
           st_release_sys(&a.all[j].flags->push_ready[root], a.push_seq);
         }
       }
-      while (ld_acquire_gpu(&self_flags->counters[2]) < target) poll_pause();
+      while (ld_acquire_gpu(&self_flags->counters[2]) < a.push_target) poll_pause();
     }
     __syncthreads();
   } else {
     if (threadIdx.x == 0) {
-      atomicAdd(&self_flags->counters[2], 1ULL);  // 保持 counters[2] 与 push_seq 同步
+      atomicAdd(&self_flags->counters[2], 1ULL);  // 保持 counters[2] 与 push 调用次数同步
       while (ld_acquire_sys(&self_flags->push_ready[root]) < a.push_seq) poll_pause();
     }
     __syncthreads();
@@ -299,7 +301,7 @@ __global__ void broadcast_kernel(CommArgs a, int root) {
     for (int i = tid; i < n; i += stride) a.local[i] = src[i];
   }
 
-  lockstep_end(a);
+  push_lockstep_end(a);
 }
 
 // ---------------- allgather（TP group 内）----------------
@@ -311,11 +313,9 @@ __global__ void allgather_kernel(CommArgs a) {
   const int stride = gridDim.x * blockDim.x;
   PeerFlags* self_flags = a.group[me].flags;
   float* self_data = a.group[me].data;
-  const unsigned long long target = static_cast<unsigned long long>(gridDim.x) * a.push_seq;
 
-  lockstep_begin(a);
+  push_lockstep_begin(a);
 
-  // 每 rank 把自己的 local 写进所有 group peer 的 data[me*nl ..]（含自己）
   for (int p = 0; p < R; ++p) {
     float* dst = a.group[p].data + static_cast<std::size_t>(me) * nl;
     for (int i = tid; i < nl; i += stride) dst[i] = a.local[i];
@@ -324,13 +324,13 @@ __global__ void allgather_kernel(CommArgs a) {
   __syncthreads();
   if (threadIdx.x == 0) {
     const unsigned long long done = atomicAdd(&self_flags->counters[2], 1ULL) + 1ULL;
-    if (done == target) {
+    if (done == a.push_target) {
       for (int p = 0; p < R; ++p) {
         if (p == me) continue;
         st_release_sys(&a.group[p].flags->push_ready[me], a.push_seq);
       }
     }
-    while (ld_acquire_gpu(&self_flags->counters[2]) < target) poll_pause();
+    while (ld_acquire_gpu(&self_flags->counters[2]) < a.push_target) poll_pause();
   }
   __syncthreads();
 
@@ -346,21 +346,22 @@ __global__ void allgather_kernel(CommArgs a) {
   const int total = R * nl;
   for (int i = tid; i < total; i += stride) a.out[i] = self_data[i];
 
-  lockstep_end(a);
+  push_lockstep_end(a);
 }
 
 // ---------------- barrier ----------------
 __global__ void barrier_kernel(CommArgs a) {
   if (threadIdx.x != 0) return;
   PeerFlags* self_flags = a.all[a.my_rank].flags;
-  const unsigned long long want = a.seq - 1;
+  // 先向 peers 宣告自己已到达（本 kernel 排在先前集合通信之后，故此刻先前工作已完成），
+  // 再等所有 peer 的到达标志——顺序反了会在第一轮互等死锁。
   for (int j = 0; j < a.n_ranks; ++j) {
     if (j == a.my_rank) continue;
-    while (ld_acquire_sys(&self_flags->done_ready[j]) < want) poll_pause();
+    st_release_sys(&a.all[j].flags->barrier_ready[a.my_rank], a.barrier_seq);
   }
   for (int j = 0; j < a.n_ranks; ++j) {
     if (j == a.my_rank) continue;
-    st_release_sys(&a.all[j].flags->done_ready[a.my_rank], a.seq);
+    while (ld_acquire_sys(&self_flags->barrier_ready[j]) < a.barrier_seq) poll_pause();
   }
 }
 
@@ -378,17 +379,26 @@ void check_cuda(cudaError_t err, const char* what) {
   }
 }
 
+// 进程内计数器累计（每个 runtime 的 pool 是新的，bootstrap 时由 cuda_reset_comm_state 归零）
+unsigned long long g_inbox_total = 0;
+unsigned long long g_result_total = 0;
+unsigned long long g_push_total = 0;
+
+int blocks_for(int n_floats) {
+  const int bytes = n_floats * 4;
+  int b = (bytes + 65535) / 65536;
+  if (b < 1) b = 1;
+  if (b > kMaxBlocks) b = kMaxBlocks;
+  return b;
+}
+
 CommArgs make_args(const OpenedPeers& peers, int my_rank, int n_ranks, int tp, int tp_rank,
-                   unsigned long long seq, unsigned long long ar_seq, unsigned long long push_seq,
                    float* local, float* out, int n, int chunk) {
   CommArgs a{};
   a.n_ranks = n_ranks;
   a.my_rank = my_rank;
   a.group_size = tp;
   a.my_group_index = tp_rank;
-  a.seq = seq;
-  a.ar_seq = ar_seq;
-  a.push_seq = push_seq;
   a.n = n;
   a.chunk = chunk;
   a.local = local;
@@ -422,6 +432,17 @@ void ensure_events() {
 }
 
 }  // namespace
+
+void cuda_zero_pool_flags(void* pool_base) {
+  if (pool_base == nullptr) return;
+  check_cuda(cudaMemset(pool_base, 0, kFlagRegionBytes), "cudaMemset(pool flags)");
+}
+
+void cuda_reset_comm_state() {
+  g_inbox_total = 0;
+  g_result_total = 0;
+  g_push_total = 0;
+}
 
 bool cuda_export_pool(void* pool_base, int device_id, bool want_ipc,
                       unsigned char blob[kRdzvBlobBytes]) {
@@ -469,8 +490,7 @@ OpenedPeers cuda_open_peers(int my_rank, int n_ranks, int my_device, void* my_po
     std::memcpy(&h, b + 16, sizeof(h));
     void* ptr = nullptr;
     check_cuda(cudaSetDevice(my_device), "cudaSetDevice");
-    const cudaError_t err =
-        cudaIpcOpenMemHandle(&ptr, h, cudaIpcMemLazyEnablePeerAccess);
+    const cudaError_t err = cudaIpcOpenMemHandle(&ptr, h, cudaIpcMemLazyEnablePeerAccess);
     if (err != cudaSuccess) {
       cudaGetLastError();
       all_ok = false;
@@ -524,39 +544,61 @@ void cuda_sync_device() { check_cuda(cudaDeviceSynchronize(), "cudaDeviceSynchro
 
 void launch_oneshot(const OpenedPeers& peers, int my_rank, int n_ranks, int tp, int tp_rank,
                     std::uint64_t seq, std::uint64_t ar_seq, float* local, int n) {
-  const CommArgs a =
-      make_args(peers, my_rank, n_ranks, tp, tp_rank, seq, ar_seq, 0, local, nullptr, n, 0);
-  oneshot_kernel<<<kGridBlocks, kBlockThreads>>>(a);
+  (void)seq;
+  CommArgs a = make_args(peers, my_rank, n_ranks, tp, tp_rank, local, nullptr, n, n);
+  const int blocks = blocks_for(n);
+  a.ar_seq = ar_seq;
+  g_inbox_total += static_cast<unsigned long long>(blocks);
+  g_result_total += static_cast<unsigned long long>(blocks);
+  a.inbox_target = g_inbox_total;
+  a.result_target = g_result_total;
+  oneshot_kernel<<<blocks, kBlockThreads>>>(a);
   check_launch("oneshot_kernel");
 }
 
 void launch_pushreduce(const OpenedPeers& peers, int my_rank, int n_ranks, int tp, int tp_rank,
                        std::uint64_t seq, std::uint64_t ar_seq, float* local, int n, int chunk) {
-  const CommArgs a =
-      make_args(peers, my_rank, n_ranks, tp, tp_rank, seq, ar_seq, 0, local, nullptr, n, chunk);
-  pushreduce_kernel<<<kGridBlocks, kBlockThreads>>>(a);
+  (void)seq;
+  CommArgs a = make_args(peers, my_rank, n_ranks, tp, tp_rank, local, nullptr, n, chunk);
+  const int blocks = blocks_for(n);
+  a.ar_seq = ar_seq;
+  g_inbox_total += static_cast<unsigned long long>(blocks);
+  g_result_total += static_cast<unsigned long long>(blocks);
+  a.inbox_target = g_inbox_total;
+  a.result_target = g_result_total;
+  pushreduce_kernel<<<blocks, kBlockThreads>>>(a);
   check_launch("pushreduce_kernel");
 }
 
 void launch_broadcast(const OpenedPeers& peers, int my_rank, int n_ranks, int root,
                       std::uint64_t seq, std::uint64_t push_seq, float* buf, int n) {
-  const CommArgs a =
-      make_args(peers, my_rank, n_ranks, 1, 0, seq, 0, push_seq, buf, nullptr, n, 0);
-  broadcast_kernel<<<kGridBlocks, kBlockThreads>>>(a, root);
+  (void)seq;
+  CommArgs a = make_args(peers, my_rank, n_ranks, 1, 0, buf, nullptr, n, 0);
+  const int blocks = blocks_for(n);
+  a.push_seq = push_seq;
+  g_push_total += static_cast<unsigned long long>(blocks);
+  a.push_target = g_push_total;
+  broadcast_kernel<<<blocks, kBlockThreads>>>(a, root);
   check_launch("broadcast_kernel");
 }
 
 void launch_allgather(const OpenedPeers& peers, int my_rank, int n_ranks, int tp, int tp_rank,
                       std::uint64_t seq, std::uint64_t push_seq, const float* local, float* out,
                       int n_local) {
-  CommArgs a = make_args(peers, my_rank, n_ranks, tp, tp_rank, seq, 0, push_seq,
-                         const_cast<float*>(local), out, n_local, 0);
-  allgather_kernel<<<kGridBlocks, kBlockThreads>>>(a);
+  (void)seq;
+  CommArgs a = make_args(peers, my_rank, n_ranks, tp, tp_rank, const_cast<float*>(local), out,
+                         n_local, 0);
+  const int blocks = blocks_for(n_local * tp);
+  a.push_seq = push_seq;
+  g_push_total += static_cast<unsigned long long>(blocks);
+  a.push_target = g_push_total;
+  allgather_kernel<<<blocks, kBlockThreads>>>(a);
   check_launch("allgather_kernel");
 }
 
 void launch_barrier(const OpenedPeers& peers, int my_rank, int n_ranks, std::uint64_t seq) {
-  const CommArgs a = make_args(peers, my_rank, n_ranks, 1, 0, seq, 0, 0, nullptr, nullptr, 0, 0);
+  CommArgs a = make_args(peers, my_rank, n_ranks, 1, 0, nullptr, nullptr, 0, 0);
+  a.barrier_seq = seq;
   barrier_kernel<<<1, 32>>>(a);
   check_launch("barrier_kernel");
 }
@@ -584,6 +626,10 @@ double timing_end_us() {
 
 // ---------------- P2P 自检 ----------------
 std::string RankRuntime::probe_p2p(const std::vector<DeviceInfo>& devices) {
+  // 探测过程会 cudaSetDevice 切换设备，结束时必须还原，否则调用方后续在本进程原设备上
+  // 的集合通信 kernel 会在错误的 CUDA 上下文里访问 IPC 映射而 illegal memory access。
+  int orig_device = -1;
+  cudaGetDevice(&orig_device);
   std::string out;
   char buf[256];
   out += "p2p probe: " + std::to_string(devices.size()) + " device(s)\n";
@@ -602,9 +648,9 @@ std::string RankRuntime::probe_p2p(const std::vector<DeviceInfo>& devices) {
         float* dst = nullptr;
         cudaSetDevice(a);
         if (cudaMalloc(&src, kBytes) == cudaSuccess) {
+          cudaMemset(src, 1, kBytes);  // 必须在 dev a 上操作自己的分配
           cudaSetDevice(b);
           if (cudaMalloc(&dst, kBytes) == cudaSuccess) {
-            cudaMemset(src, 1, kBytes);
             cudaMemcpyPeer(dst, b, src, a, kBytes);  // warmup
             cudaDeviceSynchronize();
             cudaEvent_t e0{}, e1{};
@@ -623,8 +669,10 @@ std::string RankRuntime::probe_p2p(const std::vector<DeviceInfo>& devices) {
             }
             cudaEventDestroy(e0);
             cudaEventDestroy(e1);
+            cudaSetDevice(b);
             cudaFree(dst);
           }
+          cudaSetDevice(a);
           cudaFree(src);
         }
         cudaGetLastError();
@@ -632,6 +680,8 @@ std::string RankRuntime::probe_p2p(const std::vector<DeviceInfo>& devices) {
       out += "\n";
     }
   }
+  if (orig_device >= 0) cudaSetDevice(orig_device);
+  cudaGetLastError();
   return out;
 }
 

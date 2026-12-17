@@ -1,0 +1,569 @@
+// SPDX-License-Identifier: Apache-2.0
+// tests/engine：Engine::generate decode 循环与采样器单测（纯主机侧，合成 Profile/权重/分词器）。
+// 覆盖：Engine::create(synthetic:*)、prefill+单步、贪心与参考循环一致、采样边界（temp=0、min_p、
+// top_k、top_p、repetition/frequency/presence 惩罚）、stop 序列（非流式与流式 holdback）、
+// 取消（sink 返回 false / 预置 flag / 解码中 flag）、eos、Usage 与 RequestTelemetry 字段。
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <random>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "cpu_reference_engine.hpp"
+#include "model.hpp"
+#include "pt10/arch.hpp"
+#include "pt10/engine.hpp"
+#include "sampler.hpp"
+#include "synthetic_tokenizer.hpp"
+
+// 测试专用：w-api 的 pt10_tokenizer 持有 Tokenizer 基类 ctor/dtor 的正式定义；
+// 本测试目标纯主机侧（不链接 pt10_tokenizer / pt10_gguf），在可执行文件内提供同名定义。
+namespace pt10 {
+Tokenizer::Tokenizer() = default;
+Tokenizer::~Tokenizer() = default;
+}  // namespace pt10
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+#define CHECK(cond)                                                              \
+  do {                                                                           \
+    if (!(cond)) {                                                               \
+      std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);       \
+      ++g_failures;                                                              \
+    } else {                                                                     \
+      ++g_checks;                                                                \
+    }                                                                            \
+  } while (0)
+
+using namespace pt10;
+using namespace pt10::engine;
+using pt10::test::SyntheticTokenizer;
+
+std::unique_ptr<Engine> make_engine(const SyntheticTokenizer& tok, arch::ModelKind kind,
+                                    std::uint64_t weight_seed, std::uint32_t sampling_seed = 0) {
+  SyntheticEngineOptions opts;
+  opts.profile = model::default_synthetic_profile(kind);
+  opts.weight_seed = weight_seed;
+  opts.sampling_seed = sampling_seed;
+  opts.tokenizer = &tok;
+  return create_cpu_reference_engine(std::move(opts));
+}
+
+/// 用 CpuReferenceModel 独立跑贪心参考序列（与 Engine 的采样循环解耦，只共享模型前向）。
+std::vector<std::uint32_t> reference_greedy(const arch::Profile& p, std::uint64_t weight_seed,
+                                            const std::vector<int>& prompt, std::uint32_t n,
+                                            std::int32_t eos) {
+  auto adapter = arch::create_adapter(p.kind);
+  model::SyntheticWeights w(weight_seed, p, *adapter);
+  model::CpuReferenceModel m(p, *adapter, w);
+  model::Session s;
+  m.reset(s);
+  std::vector<float> logits;
+  m.forward(prompt, 0, s, nullptr, &logits);
+  std::vector<std::uint32_t> out;
+  for (std::uint32_t i = 0; i < n; ++i) {
+    std::uint32_t best = 0;
+    for (std::size_t j = 1; j < logits.size(); ++j) {
+      if (logits[j] > logits[best]) best = static_cast<std::uint32_t>(j);
+    }
+    if (eos >= 0 && static_cast<std::int32_t>(best) == eos) break;
+    out.push_back(best);
+    m.forward({static_cast<int>(best)}, s.position, s, nullptr, &logits);
+  }
+  return out;
+}
+
+std::string pieces_of(const SyntheticTokenizer& tok, const std::vector<std::uint32_t>& tokens) {
+  std::string out;
+  for (std::uint32_t t : tokens) out += tok.piece(static_cast<std::int32_t>(t));
+  return out;
+}
+
+SamplingParams greedy_params(std::uint32_t max_tokens) {
+  SamplingParams p;
+  p.temperature = 0.0f;
+  p.max_tokens = max_tokens;
+  return p;
+}
+
+// -------------------- Engine::create / info --------------------
+void test_engine_create_and_info() {
+  SyntheticTokenizer tok;
+  {
+    EngineConfig cfg;
+    cfg.model_path = "synthetic:moe";
+    cfg.seed = 7;
+    auto eng = Engine::create(cfg, TopologyHandle{}, tok);
+    CHECK(eng != nullptr);
+    const auto info = eng->info();
+    CHECK(info.kind == arch::ModelKind::Qwen4ExpMoE);
+    CHECK(info.architecture == "qwen4exp");
+    CHECK(info.model == "synthetic-moe");
+    CHECK(info.vocab == 64);
+    CHECK(info.context == 128);
+    CHECK(info.kv_capacity_tokens == 128);
+    CHECK(info.kv_format == kv::KvFormat::F16);
+    CHECK(info.devices.empty());
+    CHECK(info.max_concurrency == 1);
+    CHECK(info.topology == "cpu-reference");
+  }
+  {
+    EngineConfig cfg;
+    cfg.model_path = "synthetic:dense";
+    auto eng = Engine::create(cfg, TopologyHandle{}, tok);
+    CHECK(eng->info().kind == arch::ModelKind::Qwen4Dense);
+    CHECK(eng->info().model == "synthetic-dense");
+  }
+  {
+    EngineConfig cfg;
+    cfg.model_path = "synthetic:foo";
+    bool threw = false;
+    try {
+      (void)Engine::create(cfg, TopologyHandle{}, tok);
+    } catch (const Error& e) {
+      threw = e.code() == Error::Code::InvalidArgument;
+    }
+    CHECK(threw);
+  }
+  {
+    EngineConfig cfg;
+    cfg.model_path = "models/qwen4.gguf";
+    bool threw = false;
+    std::string message;
+    try {
+      (void)Engine::create(cfg, TopologyHandle{}, tok);
+    } catch (const Error& e) {
+      threw = e.code() == Error::Code::Unsupported;
+      message = e.what();
+    }
+    CHECK(threw);
+    CHECK(message.find("pt10_gguf") != std::string::npos);
+  }
+}
+
+// -------------------- 贪心 decode 循环 + Usage/Telemetry --------------------
+void test_greedy_decode_and_usage() {
+  SyntheticTokenizer tok(-1);
+  const arch::ModelKind kind = arch::ModelKind::Qwen4ExpMoE;
+  const std::uint64_t weight_seed = 7;
+  auto eng = make_engine(tok, kind, weight_seed);
+
+  const std::vector<int> prompt = {3, 5, 8};
+  const std::uint32_t max_tokens = 6;
+  const auto expected_tokens =
+      reference_greedy(model::default_synthetic_profile(kind), weight_seed, prompt, max_tokens, -1);
+  CHECK(expected_tokens.size() == max_tokens);
+  const std::string expected_text = pieces_of(tok, expected_tokens);
+
+  SamplingParams params = greedy_params(max_tokens);
+  const std::string text = eng->generate(prompt, params, nullptr, nullptr);
+  CHECK(text == expected_text);
+  CHECK(!text.empty());
+
+  const Usage usage = eng->last_usage();
+  CHECK(usage.prompt_tokens == 3);
+  CHECK(usage.completion_tokens == max_tokens);
+  CHECK(usage.finish_reason == "length");
+  CHECK(usage.prefill_ms > 0.0);
+  CHECK(usage.ttft_ms > 0.0);
+  CHECK(usage.prefill_tok_per_s > 0.0);
+  CHECK(usage.peak_device_bytes == 0);
+  CHECK(usage.tp_exchange_bytes == 0);
+  CHECK(usage.kv_tokens_committed >= prompt.size());
+  CHECK(usage.kv_tokens_committed <= prompt.size() + max_tokens);
+
+  const RequestTelemetry tel = eng->last_telemetry();
+  CHECK(tel.prompt_tokens == 3);
+  CHECK(tel.completion_tokens == max_tokens);
+  CHECK(tel.finish_reason == "length");
+  CHECK(tel.total_ms > 0.0);
+  CHECK(tel.ttft_ms > 0.0);
+  CHECK(tel.kv_bytes > 0);
+  CHECK(tel.peak_device_bytes == 0);
+  CHECK(tel.tp_exchange_bytes == 0);
+  CHECK(tel.request_id.empty());   // generate() 签名无 request_id，由 HTTP 层盖章
+  CHECK(tel.endpoint.empty());
+
+  // 确定性：同参数再跑一次文本与计数完全一致
+  const std::string text2 = eng->generate(prompt, params, nullptr, nullptr);
+  CHECK(text2 == text);
+  CHECK(eng->last_usage().completion_tokens == max_tokens);
+
+  // count_tokens：合成 tokenizer 按字节编码
+  CHECK(eng->count_tokens("hello") == 5);
+  CHECK(eng->count_tokens("") == 0);
+
+  // 空 prompt / 超长 prompt 错误
+  bool threw = false;
+  try {
+    eng->generate({}, params, nullptr, nullptr);
+  } catch (const Error& e) {
+    threw = e.code() == Error::Code::InvalidArgument;
+  }
+  CHECK(threw);
+  threw = false;
+  try {
+    std::vector<int> huge(129, 1);
+    eng->generate(huge, params, nullptr, nullptr);
+  } catch (const Error& e) {
+    threw = e.code() == Error::Code::Capacity;
+  }
+  CHECK(threw);
+}
+
+// -------------------- dense kind 也走同一 decode 循环 --------------------
+void test_dense_decode() {
+  SyntheticTokenizer tok(-1);
+  const arch::ModelKind kind = arch::ModelKind::Qwen4Dense;
+  const std::uint64_t weight_seed = 7;
+  auto eng = make_engine(tok, kind, weight_seed);
+  const std::vector<int> prompt = {3, 5, 8};
+  const auto expected_tokens =
+      reference_greedy(model::default_synthetic_profile(kind), weight_seed, prompt, 5, -1);
+  const std::string expected_text = pieces_of(tok, expected_tokens);
+  const std::string text = eng->generate(prompt, greedy_params(5), nullptr, nullptr);
+  CHECK(text == expected_text);
+  CHECK(eng->last_usage().completion_tokens == 5);
+  CHECK(eng->last_usage().finish_reason == "length");
+}
+
+// -------------------- 流式输出一致性 --------------------
+void test_streaming_pieces() {
+  SyntheticTokenizer tok(-1);
+  const std::uint64_t weight_seed = 7;
+  const arch::ModelKind kind = arch::ModelKind::Qwen4ExpMoE;
+  auto eng = make_engine(tok, kind, weight_seed);
+  const std::vector<int> prompt = {3, 5, 8};
+  const std::uint32_t max_tokens = 6;
+
+  std::string streamed;
+  int chunks = 0;
+  bool all_nonempty = true;
+  TokenSink sink = [&](std::string_view piece) {
+    ++chunks;
+    if (piece.empty()) all_nonempty = false;
+    streamed.append(piece.data(), piece.size());
+    return true;
+  };
+  const std::string text = eng->generate(prompt, greedy_params(max_tokens), sink, nullptr);
+  CHECK(text == streamed);
+  CHECK(chunks >= 1);
+  CHECK(all_nonempty);
+  CHECK(eng->last_usage().finish_reason == "length");
+  CHECK(eng->last_telemetry().ttft_ms > 0.0);
+}
+
+// -------------------- stop 序列 --------------------
+void test_stop_sequence() {
+  SyntheticTokenizer tok(-1);
+  const std::uint64_t weight_seed = 7;
+  const arch::ModelKind kind = arch::ModelKind::Qwen4ExpMoE;
+  auto eng = make_engine(tok, kind, weight_seed);
+  const std::vector<int> prompt = {3, 5, 8};
+
+  // 先拿到 10 token 的贪心输出作为基串
+  const auto base_tokens = reference_greedy(model::default_synthetic_profile(kind), weight_seed,
+                                            prompt, 10, -1);
+  const std::string base_text = pieces_of(tok, base_tokens);
+  CHECK(base_text.size() >= 4);
+  const std::string stop = base_text.substr(1, 2);
+  const std::size_t expected_pos = base_text.find(stop);
+  CHECK(expected_pos != std::string::npos);
+  const std::string expected_cut = base_text.substr(0, expected_pos);
+
+  // 非流式
+  SamplingParams params = greedy_params(10);
+  params.stop = {stop};
+  const std::string out = eng->generate(prompt, params, nullptr, nullptr);
+  CHECK(out == expected_cut);
+  const Usage usage = eng->last_usage();
+  CHECK(usage.finish_reason == "stop");
+  CHECK(usage.completion_tokens <= 10);
+  CHECK(eng->last_telemetry().finish_reason == "stop");
+
+  // 流式：不得泄漏 stop 序列文本，拼接后仍等于截断结果
+  std::string streamed;
+  TokenSink sink = [&](std::string_view piece) {
+    streamed.append(piece.data(), piece.size());
+    return true;
+  };
+  const std::string out_stream = eng->generate(prompt, params, sink, nullptr);
+  CHECK(out_stream == expected_cut);
+  CHECK(streamed == expected_cut);
+  CHECK(streamed.find(stop) == std::string::npos);
+  CHECK(eng->last_usage().finish_reason == "stop");
+}
+
+// -------------------- 取消 --------------------
+void test_cancel() {
+  SyntheticTokenizer tok(-1);
+  const std::uint64_t weight_seed = 7;
+  const arch::ModelKind kind = arch::ModelKind::Qwen4ExpMoE;
+  const std::vector<int> prompt = {3, 5, 8};
+  const auto full_tokens = reference_greedy(model::default_synthetic_profile(kind), weight_seed,
+                                            prompt, 20, -1);
+  const std::string full_text = pieces_of(tok, full_tokens);
+  CHECK(full_tokens.size() == 20);
+
+  // 1) sink 返回 false：停止并标 cancelled
+  {
+    auto eng = make_engine(tok, kind, weight_seed);
+    std::string streamed;
+    int calls = 0;
+    TokenSink sink = [&](std::string_view piece) {
+      ++calls;
+      streamed.append(piece.data(), piece.size());
+      return false;  // 客户端断开
+    };
+    const std::string out = eng->generate(prompt, greedy_params(20), sink, nullptr);
+    const Usage usage = eng->last_usage();
+    CHECK(usage.finish_reason == "cancelled");
+    CHECK(usage.completion_tokens >= 1);
+    CHECK(usage.completion_tokens < 20);
+    CHECK(eng->last_telemetry().finish_reason == "cancelled");
+    CHECK(calls == 1);
+    CHECK(out == streamed);
+    CHECK(out.size() < full_text.size());
+    CHECK(full_text.rfind(out, 0) == 0);  // 被取消的输出是完整输出的前缀
+  }
+
+  // 2) 预置 cancel flag：不做 prefill、不产 token
+  {
+    auto eng = make_engine(tok, kind, weight_seed);
+    std::atomic<bool> flag{true};
+    const std::string out = eng->generate(prompt, greedy_params(20), nullptr, &flag);
+    CHECK(out.empty());
+    const Usage usage = eng->last_usage();
+    CHECK(usage.finish_reason == "cancelled");
+    CHECK(usage.completion_tokens == 0);
+    CHECK(usage.prompt_tokens == 3);
+    CHECK(usage.kv_tokens_committed == 0);
+  }
+
+  // 3) 解码中途由 sink 置 flag：下一轮迭代顶检到后停止
+  {
+    auto eng = make_engine(tok, kind, weight_seed);
+    std::atomic<bool> flag{false};
+    std::string streamed;
+    int calls = 0;
+    TokenSink sink = [&](std::string_view piece) {
+      ++calls;
+      streamed.append(piece.data(), piece.size());
+      flag.store(true);
+      return true;
+    };
+    const std::string out = eng->generate(prompt, greedy_params(20), sink, &flag);
+    const Usage usage = eng->last_usage();
+    CHECK(usage.finish_reason == "cancelled");
+    CHECK(usage.completion_tokens >= 1);
+    CHECK(usage.completion_tokens < 20);
+    CHECK(out == streamed);
+    CHECK(full_text.rfind(out, 0) == 0);
+  }
+}
+
+// -------------------- eos --------------------
+void test_eos() {
+  const std::uint64_t weight_seed = 7;
+  const arch::ModelKind kind = arch::ModelKind::Qwen4ExpMoE;
+  const std::vector<int> prompt = {3, 5, 8};
+  // 先算第一步的贪心 token，把合成 tokenizer 的 eos 设成它
+  const auto first = reference_greedy(model::default_synthetic_profile(kind), weight_seed, prompt, 1, -1);
+  CHECK(first.size() == 1);
+  SyntheticTokenizer tok(static_cast<std::int32_t>(first[0]));
+  auto eng = make_engine(tok, kind, weight_seed);
+  const std::string out = eng->generate(prompt, greedy_params(5), nullptr, nullptr);
+  CHECK(out.empty());
+  const Usage usage = eng->last_usage();
+  CHECK(usage.finish_reason == "eos");
+  CHECK(usage.completion_tokens == 0);
+  CHECK(usage.prompt_tokens == 3);
+  CHECK(eng->last_telemetry().finish_reason == "eos");
+}
+
+// -------------------- 采样器边界 --------------------
+void test_sampler_boundaries() {
+  std::mt19937_64 rng(42);
+  SamplerBuffer empty;
+
+  // temp=0 贪心
+  {
+    std::vector<float> logits = {0.1f, 3.0f, 2.0f};
+    SamplingParams p;
+    p.temperature = 0.0f;
+    CHECK(sample_token(logits, p, empty, rng) == 1);
+    CHECK(p.greedy());
+  }
+  // repetition_penalty 改变贪心结果
+  {
+    std::vector<float> logits = {2.0f, 1.0f, 0.0f};
+    SamplingParams p;
+    p.temperature = 0.0f;
+    CHECK(sample_token(logits, p, empty, rng) == 0);
+    SamplerBuffer buf;
+    buf.ensure(3);
+    buf.observe(0);
+    buf.observe(0);
+    p.repetition_penalty = 4.0f;  // 2.0 / 4 = 0.5 < 1.0
+    CHECK(sample_token(logits, p, buf, rng) == 1);
+  }
+  // frequency_penalty 改变贪心结果
+  {
+    std::vector<float> logits = {2.0f, 1.5f, 0.0f};
+    SamplerBuffer buf;
+    buf.ensure(3);
+    buf.observe(0);
+    buf.observe(0);
+    buf.observe(0);
+    SamplingParams p;
+    p.temperature = 0.0f;
+    p.frequency_penalty = 0.5f;  // 2.0 - 1.5 = 0.5 < 1.5
+    CHECK(sample_token(logits, p, buf, rng) == 1);
+  }
+  // presence_penalty 改变贪心结果
+  {
+    std::vector<float> logits = {2.0f, 1.0f};
+    SamplerBuffer buf;
+    buf.ensure(2);
+    buf.observe(0);
+    SamplingParams p;
+    p.temperature = 0.0f;
+    p.presence_penalty = 1.5f;  // 2.0 - 1.5 = 0.5 < 1.0
+    CHECK(sample_token(logits, p, buf, rng) == 1);
+  }
+  // min_p 截断：只保留 >= min_p * max_prob 的候选
+  {
+    std::vector<float> logits = {static_cast<float>(std::log(0.7)),
+                                 static_cast<float>(std::log(0.2)),
+                                 static_cast<float>(std::log(0.1))};
+    SamplingParams p;
+    p.temperature = 1.0f;
+    p.min_p = 0.5f;  // 0.7*0.5=0.35 -> 只剩 index 0
+    std::mt19937_64 r2(7);
+    for (int i = 0; i < 200; ++i) CHECK(sample_token(logits, p, empty, r2) == 0);
+  }
+  // top_k=1 等价贪心
+  {
+    std::vector<float> logits = {0.2f, 1.7f, 0.9f, -1.0f};
+    SamplingParams p;
+    p.temperature = 1.0f;
+    p.top_k = 1;
+    std::mt19937_64 r2(11);
+    for (int i = 0; i < 50; ++i) CHECK(sample_token(logits, p, empty, r2) == 1);
+  }
+  // top_p 截断：probs [0.5,0.3,0.15,0.05]，top_p=0.75 保留前 2 个
+  {
+    std::vector<float> logits = {static_cast<float>(std::log(0.5)),
+                                 static_cast<float>(std::log(0.3)),
+                                 static_cast<float>(std::log(0.15)),
+                                 static_cast<float>(std::log(0.05))};
+    SamplingParams p;
+    p.temperature = 1.0f;
+    p.top_p = 0.75f;
+    std::mt19937_64 r2(13);
+    bool seen[2] = {false, false};
+    for (int i = 0; i < 300; ++i) {
+      const std::uint32_t t = sample_token(logits, p, empty, r2);
+      CHECK(t == 0 || t == 1);
+      if (t < 2) seen[t] = true;
+    }
+    CHECK(seen[0] && seen[1]);
+  }
+  // top_p=0.45：第一个累积 0.5 >= 0.45 -> 只保留 index 0
+  {
+    std::vector<float> logits = {static_cast<float>(std::log(0.5)),
+                                 static_cast<float>(std::log(0.3)),
+                                 static_cast<float>(std::log(0.2))};
+    SamplingParams p;
+    p.temperature = 1.0f;
+    p.top_p = 0.45f;
+    std::mt19937_64 r2(17);
+    for (int i = 0; i < 50; ++i) CHECK(sample_token(logits, p, empty, r2) == 0);
+  }
+  // 无截断（min_p=0, top_p=1, top_k=-1）时 4 个等概率 token 都可能被采到
+  {
+    std::vector<float> logits = {0.0f, 0.0f, 0.0f, 0.0f};
+    SamplingParams p;
+    p.temperature = 1.0f;
+    std::mt19937_64 r2(19);
+    bool seen[4] = {false, false, false, false};
+    for (int i = 0; i < 400; ++i) {
+      const std::uint32_t t = sample_token(logits, p, empty, r2);
+      CHECK(t < 4);
+      seen[t] = true;
+    }
+    CHECK(seen[0] && seen[1] && seen[2] && seen[3]);
+  }
+  // 固定 seed 的采样确定性：同 rng 初态 -> 同序列
+  {
+    std::vector<float> logits = {1.0f, 0.5f, 0.25f, -0.5f};
+    SamplingParams p;
+    p.temperature = 0.8f;
+    p.top_p = 0.9f;
+    std::mt19937_64 a(123), b(123);
+    std::vector<std::uint32_t> sa, sb;
+    for (int i = 0; i < 12; ++i) {
+      sa.push_back(sample_token(logits, p, empty, a));
+      sb.push_back(sample_token(logits, p, empty, b));
+    }
+    CHECK(sa == sb);
+  }
+  // 自定义均匀数：rng 固定时 min_p=0 的采样结果可复现
+  {
+    std::vector<float> logits = {0.0f, 0.0f};
+    SamplingParams p;
+    p.temperature = 1.0f;
+    std::mt19937_64 a(5), b(5);
+    const std::uint32_t t1 = sample_token(logits, p, empty, a);
+    const std::uint32_t t2 = sample_token(logits, p, empty, b);
+    CHECK(t1 == t2);
+  }
+  // 采样引擎侧不同 seed 会产生不同序列（20 token，温度 0.8）
+  {
+    SyntheticTokenizer tok(-1);
+    const arch::ModelKind kind = arch::ModelKind::Qwen4ExpMoE;
+    auto eng_a = make_engine(tok, kind, 7, 100);
+    auto eng_b = make_engine(tok, kind, 7, 200);
+    SamplingParams p;
+    p.temperature = 0.8f;
+    p.top_p = 0.95f;
+    p.max_tokens = 20;
+    const std::string ta = eng_a->generate({3, 5, 8}, p, nullptr, nullptr);
+    const std::string tb = eng_b->generate({3, 5, 8}, p, nullptr, nullptr);
+    CHECK(!ta.empty() && !tb.empty());
+    CHECK(ta != tb);
+    // 同 seed 复现
+    const std::string ta2 = eng_a->generate({3, 5, 8}, p, nullptr, nullptr);
+    CHECK(ta2 == ta);
+  }
+}
+
+}  // namespace
+
+int main() {
+  std::fprintf(stderr, "[engine] create_and_info\n");
+  test_engine_create_and_info();
+  std::fprintf(stderr, "[engine] greedy_decode_and_usage\n");
+  test_greedy_decode_and_usage();
+  std::fprintf(stderr, "[engine] dense_decode\n");
+  test_dense_decode();
+  std::fprintf(stderr, "[engine] streaming_pieces\n");
+  test_streaming_pieces();
+  std::fprintf(stderr, "[engine] stop_sequence\n");
+  test_stop_sequence();
+  std::fprintf(stderr, "[engine] cancel\n");
+  test_cancel();
+  std::fprintf(stderr, "[engine] eos\n");
+  test_eos();
+  std::fprintf(stderr, "[engine] sampler_boundaries\n");
+  test_sampler_boundaries();
+  std::printf("test_engine: %d passed, %d failed\n", g_checks, g_failures);
+  return g_failures == 0 ? 0 : 1;
+}

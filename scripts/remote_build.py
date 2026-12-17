@@ -8,7 +8,11 @@
      超过 20 分钟的陈旧锁可抢占，退出时由 trap 释放；纯主机侧构建不抢锁；
   3. 并行度：主机 g++ `-j 8`，含 nvcc `-j 4`（禁止 -j$(nproc)）；
   4. configure 固定 `-DCMAKE_CUDA_ARCHITECTURES=75 -DBUILD_TESTING=ON`；
-  5. 只编译 --target 指定的目标，ctest 只跑 --ctest-regex 匹配的用例。
+  5. 只编译 --target 指定的目标，ctest 只跑 --ctest-regex 匹配的用例；
+  6. **增量构建的 ABI 兜底（看板 M-68）**：记录上次成功构建的头文件签名，本次签名不同（或首次
+     构建）就 `rm -rf build` 后完整重编；configure/build 失败、或 ctest 输出里出现 OOM/SIGSEGV/
+     `Subprocess killed` 迹象时，自动 `rm -rf build` 重编重跑一次。日志会显式提醒「公共头变更必须
+     rm -rf build 后重编」。`--clean-first` 手动强清，`--no-auto-clean` 关闭兜底。
 
 示例（w-infra 自己的 arch + gate 门）：
   python scripts/remote_build.py --name w-infra \
@@ -126,6 +130,9 @@ def build_remote_script(args, remote_dir: str, build_dir: str, cuda: bool, jobs:
     lines = [
         "set -euo pipefail",
         "export PATH=/usr/local/cuda/bin:$PATH",
+        "SRC_ROOT=" + q(remote_dir),
+        "BUILD=" + q(build_dir),
+        "SIGFILE=\"$BUILD/.pt10-header-sig\"",
         "# 1) 资源门槛：available >= 10 GiB，否则 sleep 60 重试（最多 3 轮）",
         "avail=$(free -g | awk '/^Mem:/{print $7}')",
         "ok=0",
@@ -166,23 +173,108 @@ def build_remote_script(args, remote_dir: str, build_dir: str, cuda: bool, jobs:
     else:
         lines.append("echo '[remote_build] host-only build: no lock required'")
 
+    # M-68：sync 后的 mtime 归一只能保证「头比对象新」；若旧 build 目录里已经混链了旧布局，
+    # 光靠 mtime 不够。用头文件内容签名当开关：签名一变就整树重来。
+    lines += [
+        "# 3) 增量构建的 ABI 兜底（M-68）：头文件（include/** 与 src/** 的 .hpp/.h/.cuh）变化",
+        "#    就必须 rm -rf build——混链旧/新结构布局会造假失败、越界读、SIGSEGV、异常 RSS。",
+        "hdr_sig() {",
+        "  find \"$SRC_ROOT/include\" \"$SRC_ROOT/src\" -type f "
+        "\\( -name '*.hpp' -o -name '*.h' -o -name '*.cuh' -o -name '*.inl' \\) -print0 2>/dev/null "
+        "| sort -z | xargs -0 -r sha256sum 2>/dev/null | sha256sum | cut -c1-16",
+        "}",
+        "HDRSIG=\"$(hdr_sig)\"",
+        "if [ -z \"$HDRSIG\" ]; then",
+        "  echo '[remote_build] 头签名算不出来（find/sha256sum 不可用）→ 保守当作变化，强制 clean 重编'",
+        "  HDRSIG=UNKNOWN",
+        "fi",
+        "echo \"[remote_build] header signature: ${HDRSIG}\"",
+    ]
+    if args.clean_first:
+        lines += [
+            "echo '[remote_build] --clean-first → 公共头变更必须 rm -rf build 后重编（M-68）'",
+            "rm -rf \"$BUILD\"",
+        ]
+    if args.no_auto_clean:
+        lines.append("echo '[remote_build] --no-auto-clean: 跳过头签名门与 OOM/SIGSEGV 自动重编'")
+    else:
+        lines += [
+            "if [ -d \"$BUILD\" ]; then",
+            "  if [ ! -f \"$SIGFILE\" ] || [ \"$(cat \"$SIGFILE\" 2>/dev/null)\" != \"$HDRSIG\" ]; then",
+            "    echo '[remote_build] 头文件签名与上次成功构建不同（或首次构建）'",
+            "    echo '[remote_build] 公共头变更必须 rm -rf build 后重编（M-68）'",
+            "    rm -rf \"$BUILD\"",
+            "  else",
+            "    echo '[remote_build] 头文件签名未变 → 允许增量构建'",
+            "  fi",
+            "fi",
+        ]
+
     if not args.no_configure:
         lines += [
-            "# 3) configure（固定 sm_75 + BUILD_TESTING）",
-            f"cmake -S {q(remote_dir)} -B {q(build_dir)} -G Ninja "
-            f"-DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=75 -DBUILD_TESTING=ON",
+            "# 4) configure（固定 sm_75 + BUILD_TESTING）与编译/测试函数",
+            "do_configure() { cmake -S \"$SRC_ROOT\" -B \"$BUILD\" -G Ninja "
+            "-DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=75 -DBUILD_TESTING=ON; }",
         ]
+    else:
+        lines += ["do_configure() { echo '[remote_build] --no-configure: 跳过 configure'; }"]
+    lines.append(f"do_build() {{ cmake --build \"$BUILD\" --target {targets} -j {jobs}; }}")
+    if args.ctest_regex:
+        lines.append(
+            f"do_ctest() {{ ctest --test-dir \"$BUILD\" --output-on-failure -R {q(args.ctest_regex)}; }}"
+        )
+    else:
+        lines.append("do_ctest() { echo '[remote_build] no --ctest-regex: 跳过 ctest'; return 0; }")
+
+    retry = not args.no_auto_clean
     if args.target:
         lines += [
-            f"# 4) 只编译自己的 target（-j {jobs}）",
-            f"cmake --build {q(build_dir)} --target {targets} -j {jobs}",
+            f"# 5) 只编译自己的 target（-j {jobs}）",
+            "if ! { do_configure && do_build; }; then",
         ]
+        if retry:
+            lines += [
+                "  echo '[remote_build] configure/build 失败 → 按 M-68 rm -rf build 后完整重编一次'",
+                "  avail=$(free -g | awk '/^Mem:/{print $7}')",
+                "  echo \"[remote_build] available=${avail}GiB, before clean rebuild\"",
+                "  rm -rf \"$BUILD\"",
+                "  do_configure && do_build",
+            ]
+        else:
+            lines += ["  echo '[remote_build] configure/build 失败（--no-auto-clean，不重试）'", "  false"]
+        lines.append("fi")
+    else:
+        lines += ["# 5) 无 --target：只 configure", "do_configure"]
+
     if args.ctest_regex:
         lines += [
-            f"# 5) 只跑自己的 ctest（-R '{args.ctest_regex}'）",
-            f"ctest --test-dir {q(build_dir)} --output-on-failure -R {q(args.ctest_regex)}",
+            f"# 6) 只跑自己的 ctest（-R {q(args.ctest_regex)}）",
+            "ctest_log=$(mktemp)",
+            "set +e",
+            "do_ctest 2>&1 | tee \"$ctest_log\"",
+            "rc=${PIPESTATUS[0]}",
+            "set -e",
         ]
-    lines.append("echo '[remote_build] ALL OK'")
+        if retry:
+            lines += [
+                "if [ \"$rc\" != 0 ] && grep -qE 'Killed|SIGSEGV|Segmentation fault|Subprocess killed|out of memory|Cannot allocate|bad_alloc|OOM' \"$ctest_log\"; then",
+                "  echo \"[remote_build] ctest 失败且有 OOM/SIGSEGV 迹象（rc=${rc}）→ 按 M-68 rm -rf build 后重编重跑一次\"",
+                "  avail=$(free -g | awk '/^Mem:/{print $7}')",
+                "  echo \"[remote_build] available=${avail}GiB, before clean rerun\"",
+                "  rm -rf \"$BUILD\"",
+                "  do_configure && do_build",
+                "  do_ctest; rc=$?",
+                "fi",
+            ]
+        lines += [
+            "rm -f \"$ctest_log\"",
+            "if [ \"$rc\" != 0 ]; then echo \"[remote_build] ctest failed rc=${rc}\"; exit \"$rc\"; fi",
+        ]
+    lines += [
+        "# 7) 记录本次成功构建的头签名，供下次增量门判定",
+        "mkdir -p \"$BUILD\" && printf '%s\\n' \"$HDRSIG\" > \"$SIGFILE\"",
+        "echo '[remote_build] ALL OK'",
+    ]
     return "\n".join(lines) + "\n"
 
 
@@ -200,6 +292,9 @@ def main() -> int:
     parser.add_argument("--lock-dir", default="/public/src/pt10-build.lock")
     parser.add_argument("--lock-name", default="pt10")
     parser.add_argument("--no-configure", action="store_true")
+    parser.add_argument("--clean-first", action="store_true", help="无条件 rm -rf build 后完整重编（M-68）")
+    parser.add_argument("--no-auto-clean", action="store_true",
+                        help="关闭头签名增量门与 OOM/SIGSEGV 自动重编（仅调试用）")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--connect-retries", type=int, default=3, help="SSH banner 失败退避 20/40/60s，最多 3 次")
     parser.add_argument("--timeout", type=int, default=1800, help="命令总时长上限（秒）")

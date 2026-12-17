@@ -255,7 +255,9 @@ void test_synthetic() {
 // ---------------------------------------------------------------- Qwen4 chat template fixture
 
 void test_qwen4_template_fixture() {
-  // tests/tokenizer/qwen4_chat_template.jinja 是 ninfer-t10/tests/fixtures/qwen4/ 的完整副本。
+  // tests/tokenizer/qwen4_chat_template.jinja 是上游 fixture（ninfer-t10/tests/fixtures/qwen4/）与
+  // 真实 GGUF tokenizer.chat_template 键的逐字节副本（md5 658d7d9733f04b5e8fb1a75bf69bbeab），
+  // 只多了文件首部的来源/许可注释块；那对注释带空白控制，不影响下面任何渲染断言。
   const std::string path = std::string(PT10_TEST_DIR) + "/qwen4_chat_template.jinja";
   std::ifstream f(path, std::ios::binary);
   CHECK(static_cast<bool>(f));
@@ -347,7 +349,7 @@ void test_real_bundle(const std::string& path) {
       "\xc3\xa9moji-caf\xc3\xa9 na\xc3\xafve",
       " punctuation!!! ??? ... ",
       "\xe6\x95\xb0\xe5\xad\x97 0123456789 \xe4\xb8\x8e 3.14159",
-      "\xe5\x85\xa8\xe8\xa7\x92\uff23\uff21\uff26\xc3\x89\xe4\xb8\x8e\xe5\x8d\x8a\xe8\xa7\x92CAFE",
+      "\xe5\x85\xa8\xe8\xa7\x92\uff23\uff21\uff26\xc3\x89\xe4\xb8\x8e\xe5\x8d\x8a\xe8\xa7\x92" "CAFE",
       "emoji: \xf0\x9f\x8e\x89\xf0\x9f\x9a\x80\xf0\x9f\x8c\x8d test",
       "repeated re re re rec recur recursive",
       "\xe9\x95\xbf\xe6\x96\x87\xe6\x9c\xac" +

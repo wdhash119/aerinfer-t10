@@ -100,9 +100,17 @@ struct Profile {
   std::uint32_t vocab = 0;
   std::uint32_t context_train = 0;
   std::uint32_t n_mtp_layers = 0;
-  /// Hyper-connection（HC）几何。来自 GGUF 的 `hc_count` / `hc_lowrank`；
-  /// NInfer 侧校验 hc_lowrank == hidden/8、hc_count == 4。HC 矩阵宽度 = hc_count * hidden。
-  /// **v0 前向不建模 HC**：has_hc() 为真时前向必须抛 Error{Unsupported}，不允许静默按单流残差算。
+  /// Hyper-connection（HC）几何。真实 GGUF 键名是 `qwen4exp.hyper_connection.count` /
+  /// `qwen4exp.hyper_connection.low_rank`（**不是** `hc_count` / `hc_lowrank`——后者是 NInfer
+  /// `qwen4_exp/config.cpp:175-176` 的 JSON 内部名）。键缺失时留 0。
+  /// NInfer 侧校验 hc_lowrank == hidden/8、hc_count == 4，但本层**不校验、不抛错**，如实填入。
+  ///
+  /// **v0 前向必须建模 HC**（2026-12-17 改判，取代此前「抛 Unsupported」的裁决）：真实 text
+  /// 权重里 plain `attn_norm`/`ffn_norm` 数量为 0，全部是 `hc_attn_norm`/`hc_ffn_norm`
+  /// （41 层×2，宽度 hc_count*hidden = 8192），`output_hc_norm` 同样是 8192 宽的 HC norm，
+  /// 不是 hidden=2048 的普通 final norm。残差流本身就是 hc_count*hidden 宽的多流状态。
+  /// 若实现尚未覆盖 HC，必须抛 Error{Contract/Unsupported} 显式拒绝，
+  /// **不允许静默按单流残差计算**——那会算错而不是报错。
   std::uint32_t hc_count = 0;
   std::uint32_t hc_lowrank = 0;
   AttentionDesc attn;

@@ -49,4 +49,4 @@ __device__ __forceinline__ half2 q8_1_ds(const float d, const float sum) {
     return make_half2(__float2half(q8_1_finite(d)), __float2half(q8_1_finite(sum)));
 }
 
-}  // namespace strata::kernels
+}  // namespace pt10::kernels

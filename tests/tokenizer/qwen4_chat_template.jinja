@@ -1,3 +1,25 @@
+{#- Provenance and licence note for this non-code fixture.
+    Annotation rule: board M-82 (coordinator) -- a non-code file taken whole from an
+    external source must state source + verification + licence, and never leave them blank.
+
+    Source: the tokenizer.chat_template key of
+      /public/llm/models/qwen/qwen4-35b-a3b-gguf/openuncensored/Qwen4-35B-A3B-OpenUncensored-text-UD-Q4_K_XL.gguf
+    on WS-DEVGUET -- the same file tests/tokenizer/CMakeLists.txt exports as PT10_QWEN4_GGUF.
+    It is also byte-identical to the upstream fixture
+    ninfer-t10/tests/fixtures/qwen4/chat_template.jinja. Taken verbatim; every byte below
+    this comment block is unedited.
+
+    Verification: md5 658d7d9733f04b5e8fb1a75bf69bbeab over 11670 bytes, which is the byte
+    string of the GGUF key itself. The range after this comment block still hashes to that
+    value, so this fixture still equals tokenizer.chat_template byte for byte.
+
+    Licence: to be confirmed. Neither prototype-t10 nor ninfer-t10 declares a licence for
+    this model's chat template, so it is not claimed as Apache-2.0 here.
+
+    Both delimiters of this block carry whitespace control, so apply_chat_template renders
+    exactly the same bytes as it would without the block. If you edit anything after this
+    block, recheck the md5 above.
+-#}
 {#- Qwen4 Jinja chat template for compatibility only. Deliberate omissions:
     - tool-result ordering is limited to text-only runs with explicit tool_call_id.
       Media runs keep input order: HF collects media before rendering this template.

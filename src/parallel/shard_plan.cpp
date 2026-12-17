@@ -15,6 +15,39 @@
 // （src/models/qwen4_exp/load/gguf_plan.cpp），层内加 "blk.<layer>." 前缀，全局张量无前缀。
 // 专家张量在真实 GGUF 里是按 ne2 维融合的单个张量，这里按 ArchAdapter::expert_tensor_names
 // 的约定展开成 "<base>#e<expert_id>"，调用方直接遍历 slices 即可，不必依赖命名细节。
+//
+// Hyper-connection（profile.has_hc()；真实 bundle hc_count=4, hc_lowrank=256, hidden=2048）：
+//   含 'hc_' 命名的张量在真实 text 分片里实测共 252 个（40 层×6 + blk.40 的 6 个 +
+//   blk.40.nextn.hc_head_* 3 个 + 全局 3 个）；本文件只登记 6×n_layers+3 个（n_layers=40 → 243，
+//   nextn 随 MTP 整组不入表），一律按「整份复制」(replicated=true)，残差流跨 rank 复制，
+//   不引入新的 allreduce；形状全部由 Profile 字段算出，不猜：
+//     W  = hc_count * hidden                  （残差流宽，真实值 8192）
+//     INJ = hc_lowrank + hc_count             （down_inject 输出行，真实值 260）
+//   每层 6 个：blk.<l>.hc_{attn,ffn}_{down_inject[rows=INJ], up[rows=W], norm[rows=1]}
+//   全局 3 个：output_hc_{down[rows=hc_lowrank], up[rows=W], norm[rows=1]}
+//   （w-arch T-12 普查：output_hc_norm 宽 W=8192，不是 hidden=2048 的普通 final norm。）
+//
+//   T-8 用 tests/parallel/oracle/gguf_dims_probe.py 直接解析真实 text 分片（911 张量，
+//   max(offset+n_bytes)+data_start == 文件大小已自洽），按 GGUF 原始 ne 顺序实测得到：
+//     blk.N.hc_{attn,ffn}_down_inject.weight  Q8_0  ne=[8192, 260]   （收缩维=ne0=宽 8192）
+//     blk.N.hc_{attn,ffn}_up.weight           Q8_0  ne=[256, 8192]   （收缩维=ne0=lowrank 256）
+//     blk.N.hc_{attn,ffn}_norm.weight         F32   ne=[8192]        （1-D：GGUF 行语义下 rows=1）
+//     output_hc_{down,up,norm}.weight         Q8_0  ne=[8192,256] / [256,8192] / [8192]
+//   切分维度结论（M2 才动手，本轮不改行为）：
+//     · 能切的只有 ne1：down_inject 沿 ne1=260 切（收缩维 ne0=8192 保持整份）→ 输出是 partial，
+//       要 allreduce 一个 260 元素（1 KiB f32）向量；up 沿 ne1=8192 切 → 列并行无 allreduce，
+//       但必须按**流边界**（2048 的整数倍）切，配套 norm 沿 ne0 同切，且要求残差流也按流分区。
+//     · 不得按 hidden=2048 猜：8192 是 hc_count(4) × hidden(2048) 的「流×隐」复合维，
+//       与 qkv/out/expert 沿 ne0 切的 hidden 分区不同轴；up 的收缩维也不是 2048 而是 256。
+//     · down_inject 的 260 也不能按 256 切：260 = lowrank(256) + streams(4)，按 256 切会漏 4 行。
+//     · v0 保持整份复制的理由：残差流跨 rank 复制（CONTRACTS 二），HC 不在 allreduce 边界上；
+//       实测代价 = 每卡复制 blk.0..39 的 240 个 HC 张量共 361,922,560 B = 0.337 GiB
+//       （+ 全局 output_hc_* 4,489,216 B）；blk.40 的 6 个 HC 与 3 个 nextn.hc_head_* 属 MTP，
+//       n_layers=40 时不登记。required_tensors=639 不含 HC，所以必须走本文件的 HC 专分支。
+//
+// 调用方注意：shard_rows(name) == 0 的语义是「该张量不在本 rank 的 ShardPlan 表里」
+// （例如 PLE 表、MTP nextn 张量等未覆盖张量），**不等于「不归本 rank 所有」**；
+// 需要整份加载但未入表的张量由调用方自行决定加载策略。
 #include "pt10/parallel.hpp"
 
 #include <algorithm>
@@ -308,6 +341,41 @@ ShardPlan build_shard_plan(const arch::Profile& p, const Topology& t, std::uint3
           plan.slices.push_back(std::move(s));
         }
       }
+    }
+  }
+
+  // ---- Hyper-connection：v0 整份复制（形状由 Profile.has_hc() 字段算出，不猜）----
+  if (p.has_hc()) {
+    const std::uint64_t W = static_cast<std::uint64_t>(p.hc_count) * p.hidden;
+    const std::uint64_t INJ = static_cast<std::uint64_t>(p.hc_lowrank) + p.hc_count;
+    struct HcSpec { const char* name; std::uint64_t rows; };
+    const HcSpec per_layer[] = {
+        {"hc_attn_down_inject.weight", INJ}, {"hc_attn_up.weight", W}, {"hc_attn_norm.weight", 1},
+        {"hc_ffn_down_inject.weight", INJ},  {"hc_ffn_up.weight", W},  {"hc_ffn_norm.weight", 1},
+    };
+    for (std::uint32_t l : plan.layers) {
+      const std::string prefix = prefix_for(l, true);
+      for (const HcSpec& h : per_layer) {
+        ShardPlan::Slice s;
+        s.tensor_name = prefix + h.name;
+        s.begin = 0;
+        s.end = h.rows;
+        s.replicated = true;
+        plan.slices.push_back(std::move(s));
+      }
+    }
+    const HcSpec global[] = {
+        {"output_hc_down.weight", p.hc_lowrank},
+        {"output_hc_up.weight", W},
+        {"output_hc_norm.weight", 1},
+    };
+    for (const HcSpec& h : global) {
+      ShardPlan::Slice s;
+      s.tensor_name = h.name;
+      s.begin = 0;
+      s.end = h.rows;
+      s.replicated = true;
+      plan.slices.push_back(std::move(s));
     }
   }
   return plan;

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // tests/kernels：内核 vs CPU 参考实现对拍。
-//   - 块量化解码：GPU dequant_row 与 CPU 参考逐位一致（+ 手写期望值防自证）
-//   - gemv_f32 / gemv_quant / mmvq：相对误差 + 误差分布
+//   - 块量化解码：Q8_0/Q4_0/Q4_K/Q5_K/Q6_K/IQ4_NL，GPU dequant_row 与 CPU 参考逐位一致
+//     （+ 手写期望值，以及 tests/kernels/oracle 的独立 Python 锚点防同源自证）
+//   - gemv_f32 / gemv_quant / mmvq：相对误差 + 误差分布（6 种量化 dtype）
 //   - F16 计算路径（权重 round-to-f16）：相对误差 ≤ 1e-2 且打印误差分布
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -17,6 +18,7 @@
 
 #include "block_decode.hpp"
 #include "kernels.hpp"
+#include "oracle/anchor_vectors.hpp"
 #include "probe_support.hpp"
 
 using namespace pt10;
@@ -42,6 +44,7 @@ const char* dt_name(DType dt) {
     case DType::Q4_K: return "Q4_K";
     case DType::Q5_K: return "Q5_K";
     case DType::Q6_K: return "Q6_K";
+    case DType::IQ4_NL: return "IQ4_NL";
     default: return "?";
   }
 }
@@ -105,6 +108,11 @@ std::vector<uint8_t> make_weight_bytes(DType dt, std::int64_t nblocks, std::mt19
       for (int i = 0; i < 16; ++i) blk.scales[i] = (int8_t)((int)(rng() % 33) - 16);
       blk.d = rscale();
       std::memcpy(p, &blk, sizeof(blk));
+    } else if (dt == DType::IQ4_NL) {
+      BlockIQ4_NL blk{};
+      blk.d = rscale();
+      for (int i = 0; i < 16; ++i) blk.qs[i] = rbyte();
+      std::memcpy(p, &blk, sizeof(blk));
     }
   }
   return out;
@@ -139,7 +147,7 @@ void print_stats(const char* label, const ErrorStats& s) {
 void test_block_dequant_bitwise() {
   std::printf("[test] block dequant bitwise parity\n");
   std::mt19937 rng(1234);
-  const DType dts[] = {DType::Q8_0, DType::Q4_0, DType::Q4_K, DType::Q5_K, DType::Q6_K};
+  const DType dts[] = {DType::Q8_0, DType::Q4_0, DType::Q4_K, DType::Q5_K, DType::Q6_K, DType::IQ4_NL};
   for (DType dt : dts) {
     const std::int64_t nb = 16;
     const std::int64_t be = block_elems(dt);
@@ -209,7 +217,83 @@ void test_block_dequant_bitwise() {
     cudaFree(dw);
     cudaFree(dout);
   }
+  // IQ4_NL d=1.0, qs[0]=0x10 -> low nibble 0 => kvalues[0]=-127 (elem 0), high nibble 1 => kvalues[1]=-104 (elem 16)
+  {
+    BlockIQ4_NL b{};
+    b.d = 0x3C00;
+    std::memset(b.qs, 0, sizeof(b.qs));
+    b.qs[0] = 0x10;
+    std::vector<uint8_t> bytes(sizeof(b));
+    std::memcpy(bytes.data(), &b, sizeof(b));
+    uint8_t* dw = dalloc_and_copy(bytes);
+    float* dout = nullptr;
+    cuda_check(cudaMalloc(&dout, 32 * sizeof(float)), "alloc");
+    dequant_row(dw, DType::IQ4_NL, 32, dout);
+    std::vector<float> gpu(32);
+    cuda_check(cudaMemcpy(gpu.data(), dout, 32 * sizeof(float), cudaMemcpyDeviceToHost), "D2H");
+    CHECK(gpu[0] == -127.0f && gpu[16] == -104.0f && gpu[1] == -127.0f, "IQ4_NL expected -127/-104, got %g/%g",
+          gpu[0], gpu[16]);
+    cudaFree(dw);
+    cudaFree(dout);
+  }
   std::printf("  hand-written expectations checked\n");
+}
+
+// ---------------------------------------------------------------------------
+// 1b) 独立锚点：Q4_K/Q5_K/Q6_K/IQ4_NL 块解码的期望值来自独立 Python/numpy 实现
+//     （tests/kernels/oracle/kquant_oracle.py，公式取自 llama.cpp @ d3178706 的
+//      ggml-common.h + ggml-quants.c，**不是** block_decode.hpp 同源），
+//     把期望值按 IEEE-754 binary32 位型嵌入 anchor_vectors.hpp，逐位对拍 GPU 与 CPU 两侧。
+// ---------------------------------------------------------------------------
+void test_independent_anchors() {
+  std::printf("[test] independent K-quant/IQ4_NL anchors (llama.cpp @ d3178706 oracle; not block_decode.hpp)\n");
+  using namespace pt10::kernels::oracle;
+  std::size_t total_elems = 0, gpu_mismatch = 0, cpu_mismatch = 0;
+  for (std::size_t v = 0; v < kAnchorCount; ++v) {
+    const AnchorVector& a = kAnchors[v];
+    uint8_t* dw = nullptr;
+    cuda_check(cudaMalloc(&dw, a.block_bytes), "alloc anchor w");
+    cuda_check(cudaMemcpy(dw, a.bytes, a.block_bytes, cudaMemcpyHostToDevice), "H2D anchor w");
+    float* dout = nullptr;
+    cuda_check(cudaMalloc(&dout, a.n_elems * sizeof(float)), "alloc anchor out");
+    dequant_row(dw, a.dtype, (std::int64_t)a.n_elems, dout);
+    cuda_check(cudaDeviceSynchronize(), "sync anchor");
+    std::vector<float> gpu(a.n_elems), cpu(a.n_elems);
+    cuda_check(cudaMemcpy(gpu.data(), dout, a.n_elems * sizeof(float), cudaMemcpyDeviceToHost), "D2H anchor");
+    const bool cpu_ok = dequant_block(a.dtype, a.bytes, cpu.data());
+    CHECK(cpu_ok, "anchor %s/%s: dequant_block returned false", dt_name(a.dtype), a.name);
+    std::size_t gm = 0, cm = 0;
+    for (std::size_t i = 0; i < a.n_elems; ++i) {
+      uint32_t gb = 0, cb = 0;
+      std::memcpy(&gb, &gpu[i], 4);
+      std::memcpy(&cb, &cpu[i], 4);
+      if (gb != a.expected_bits[i]) {
+        if (gm == 0) {
+          std::printf("  first GPU mismatch %s/%s idx=%zu got=0x%08X want=0x%08X\n", dt_name(a.dtype), a.name,
+                      i, gb, a.expected_bits[i]);
+        }
+        ++gm;
+      }
+      if (cb != a.expected_bits[i]) {
+        if (cm == 0) {
+          std::printf("  first CPU mismatch %s/%s idx=%zu got=0x%08X want=0x%08X\n", dt_name(a.dtype), a.name,
+                      i, cb, a.expected_bits[i]);
+        }
+        ++cm;
+      }
+    }
+    gpu_mismatch += gm;
+    cpu_mismatch += cm;
+    total_elems += a.n_elems;
+    CHECK(gm == 0, "independent anchor %s/%s: GPU bitwise mismatch=%zu", dt_name(a.dtype), a.name, gm);
+    CHECK(cm == 0, "independent anchor %s/%s: CPU bitwise mismatch=%zu", dt_name(a.dtype), a.name, cm);
+    std::printf("  %-5s %-24s elems=%3zu gpu_mismatch=%zu cpu_mismatch=%zu\n", dt_name(a.dtype), a.name,
+                a.n_elems, gm, cm);
+    cudaFree(dw);
+    cudaFree(dout);
+  }
+  std::printf("  anchors=%zu total_elems=%zu gpu_mismatch=%zu cpu_mismatch=%zu\n", kAnchorCount, total_elems,
+              gpu_mismatch, cpu_mismatch);
 }
 
 // ---------------------------------------------------------------------------
@@ -265,7 +349,7 @@ void test_gemv_quant() {
   std::printf("[test] gemv_quant vs CPU reference\n");
   std::mt19937 rng(77);
   std::uniform_real_distribution<float> uni(-1.f, 1.f);
-  const DType dts[] = {DType::Q8_0, DType::Q4_0, DType::Q4_K, DType::Q5_K, DType::Q6_K};
+  const DType dts[] = {DType::Q8_0, DType::Q4_0, DType::Q4_K, DType::Q5_K, DType::Q6_K, DType::IQ4_NL};
   for (DType dt : dts) {
     const std::int64_t rows = 16, cols = 512;
     const std::int64_t be = block_elems(dt);
@@ -371,7 +455,7 @@ void test_mmq() {
   std::printf("[test] mmq quantize_q8_1 + mmvq vs CPU\n");
   std::mt19937 rng(909);
   std::uniform_real_distribution<float> uni(-1.f, 1.f);
-  const DType dts[] = {DType::Q8_0, DType::Q4_0, DType::Q4_K, DType::Q5_K, DType::Q6_K};
+  const DType dts[] = {DType::Q8_0, DType::Q4_0, DType::Q4_K, DType::Q5_K, DType::Q6_K, DType::IQ4_NL};
   for (int m = 1; m <= 4; ++m) {
     for (DType dt : dts) {
       const std::int64_t rows = 16, cols = 512;
@@ -657,17 +741,74 @@ void test_fattn() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 8) lmhead_prune_sm75（shale MIT 移植）：裁剪贪心 argmax vs CPU 参考（0-ULP 对准）
+// ---------------------------------------------------------------------------
+void test_lmhead_prune() {
+  std::printf("[test] lmhead_prune_sm75 vs CPU exact argmax\n");
+  std::mt19937 rng(8080);
+  std::uniform_real_distribution<float> uni(-1.f, 1.f);
+  const int n_out = 64;
+  const int n_in = 2048;
+  const int n_sb = n_in / 256;
+  auto wbytes = make_weight_bytes(DType::Q6_K, (std::int64_t)n_out * n_sb, rng);
+  uint8_t* dw = dalloc_and_copy(wbytes);
+  LmHeadPruneSm75State st{};
+  const bool inited = lmhead_prune_sm75_init(&st, dw, n_out, n_in, nullptr);
+  CHECK(inited, "lmhead_prune init failed");
+  if (inited) {
+    for (int T : {1, 4}) {
+      std::vector<float> h((size_t)T * n_in);
+      for (auto& v : h) v = uni(rng);
+      float* dh = dalloc_and_copy(h);
+      Likeliest* dp = nullptr;
+      cuda_check(cudaMalloc(&dp, (size_t)T * sizeof(Likeliest)), "picks");
+      const bool ok = lmhead_prune_sm75_picks(&st, dh, dp, T, nullptr);
+      cuda_check(cudaDeviceSynchronize(), "sync lmhead");
+      CHECK(ok, "lmhead_prune picks returned false for T=%d", T);
+      std::vector<Likeliest> picks((size_t)T);
+      cuda_check(cudaMemcpy(picks.data(), dp, (size_t)T * sizeof(Likeliest), cudaMemcpyDeviceToHost), "D2H picks");
+      int matches = 0;
+      for (int tk = 0; tk < T; ++tk) {
+        int best_row = -1;
+        double best = -1e300;
+        for (int r = 0; r < n_out; ++r) {
+          double dot = 0;
+          for (int b = 0; b < n_sb; ++b) {
+            float tmp[256];
+            dequant_block(DType::Q6_K, wbytes.data() + ((size_t)r * n_sb + b) * block_bytes(DType::Q6_K), tmp);
+            for (int i = 0; i < 256; ++i) dot += (double)tmp[i] * (double)h[(size_t)tk * n_in + b * 256 + i];
+          }
+          if (dot > best) { best = dot; best_row = r; }
+        }
+        const bool m = picks[(size_t)tk].token == best_row;
+        if (m) ++matches;
+        std::printf("  lmhead T=%d tk=%d picks.token=%d ref=%d prob=%.3f %s\n", T, tk, picks[(size_t)tk].token,
+                    best_row, picks[(size_t)tk].prob, m ? "match" : "MISMATCH");
+        CHECK(m, "lmhead T=%d tk=%d argmax mismatch: got %d want %d", T, tk, picks[(size_t)tk].token, best_row);
+      }
+      (void)matches;
+      cudaFree(dh);
+      cudaFree(dp);
+    }
+    lmhead_prune_sm75_destroy(&st);
+  }
+  cudaFree(dw);
+}
+
 }  // namespace
 
 int main() {
   std::printf("pt10_test_kernels start\n");
   test_block_dequant_bitwise();
+  test_independent_anchors();
   test_dot_gemv_f32();
   test_gemv_quant();
   test_f16_path_error_distribution();
   test_mmq();
   test_fdec_int8tc();
   test_fattn();
+  test_lmhead_prune();
   std::printf("pt10_test_kernels done: %s (%d failures)\n", g_fail == 0 ? "PASS" : "FAIL", g_fail);
   return g_fail == 0 ? 0 : 1;
 }

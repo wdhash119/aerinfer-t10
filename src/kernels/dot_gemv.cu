@@ -210,6 +210,25 @@ __device__ __forceinline__ float quant_row_dot<DType::Q6_K>(const void* __restri
   return warp_reduce_sum(acc);
 }
 
+template <>
+__device__ __forceinline__ float quant_row_dot<DType::IQ4_NL>(const void* __restrict__ wrow,
+                                                              const float* __restrict__ x, long long cols,
+                                                              int lane) {
+  const long long nb = cols / 32;
+  const BlockIQ4_NL* blk = reinterpret_cast<const BlockIQ4_NL*>(wrow);
+  float acc = 0.0f;
+  const int byte = lane & 15;
+  const int high = lane >> 4;
+  for (long long b = 0; b < nb; ++b) {
+    const float d = pt10_half_to_float(blk[b].d);
+    const uint8_t qb = blk[b].qs[byte];
+    const int nib = high ? (int)(qb >> 4) : (int)(qb & 0x0Fu);
+    const long long e = b * 32 + lane;
+    acc = fmaf(d * (float)iq4nl_value(nib), x[e], acc);
+  }
+  return warp_reduce_sum(acc);
+}
+
 template <DType DT>
 __global__ void gemv_quant_kernel(const void* __restrict__ w, const float* __restrict__ x, long long rows,
                                   long long cols, float* __restrict__ y) {
@@ -246,7 +265,8 @@ __global__ void dequant_row_kernel(const void* __restrict__ w, long long nblocks
 }
 
 bool supported_dtype(DType dt) {
-  return dt == DType::Q8_0 || dt == DType::Q4_0 || dt == DType::Q4_K || dt == DType::Q5_K || dt == DType::Q6_K;
+  return dt == DType::Q8_0 || dt == DType::Q4_0 || dt == DType::Q4_K || dt == DType::Q5_K ||
+         dt == DType::Q6_K || dt == DType::IQ4_NL;
 }
 
 }  // namespace
@@ -304,6 +324,9 @@ void gemv_quant(const void* w, DType dtype, std::int64_t rows, std::int64_t cols
     case DType::Q6_K:
       gemv_quant_kernel<DType::Q6_K><<<grid, kThreads, 0, s>>>(w, x, (long long)rows, (long long)cols, y);
       break;
+    case DType::IQ4_NL:
+      gemv_quant_kernel<DType::IQ4_NL><<<grid, kThreads, 0, s>>>(w, x, (long long)rows, (long long)cols, y);
+      break;
     default:
       break;
   }
@@ -336,6 +359,9 @@ void dequant_row(const void* w, DType dtype, std::int64_t n, float* out, void* s
       break;
     case DType::Q6_K:
       dequant_row_kernel<DType::Q6_K><<<grid, 128, 0, s>>>(w, nblocks, out, n);
+      break;
+    case DType::IQ4_NL:
+      dequant_row_kernel<DType::IQ4_NL><<<grid, 128, 0, s>>>(w, nblocks, out, n);
       break;
     default:
       break;

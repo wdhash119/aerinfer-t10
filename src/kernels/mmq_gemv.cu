@@ -223,6 +223,27 @@ __device__ __forceinline__ void mmvq_row_q6_k(const void* __restrict__ wrow, con
   }
 }
 
+template <int M>
+__device__ __forceinline__ void mmvq_row_iq4_nl(const void* __restrict__ wrow, const BlockQ8_1* __restrict__ xq,
+                                                long long cols, int lane, float (&acc)[M]) {
+  const long long nblocks = cols / 32;
+  const BlockIQ4_NL* wr = reinterpret_cast<const BlockIQ4_NL*>(wrow);
+  const int byte = lane & 15;
+  const int high = lane >> 4;
+  for (long long b = 0; b < nblocks; ++b) {
+    const BlockIQ4_NL* blk = wr + b;
+    const float wd = pt10_half_to_float(blk->d);
+    const uint8_t qb = blk->qs[byte];
+    const int nib = high ? (int)(qb >> 4) : (int)(qb & 0x0Fu);
+    const float wv = wd * (float)iq4nl_value(nib);
+#pragma unroll
+    for (int t = 0; t < M; ++t) {
+      const BlockQ8_1* xb = xq + (long long)t * nblocks + b;
+      acc[t] += wv * ((float)xb->qs[lane] * pt10_half_to_float(xb->d));
+    }
+  }
+}
+
 template <DType DT, int M>
 __global__ void mmvq_kernel(const void* __restrict__ w, long long w_rows, long long w_cols,
                             const BlockQ8_1* __restrict__ xq, float* __restrict__ y) {
@@ -245,6 +266,8 @@ __global__ void mmvq_kernel(const void* __restrict__ w, long long w_rows, long l
     mmvq_row_q4_k<M>(wrow, xq, w_cols, lane, acc);
   } else if (DT == DType::Q5_K) {
     mmvq_row_q5_k<M>(wrow, xq, w_cols, lane, acc);
+  } else if (DT == DType::IQ4_NL) {
+    mmvq_row_iq4_nl<M>(wrow, xq, w_cols, lane, acc);
   } else {
     mmvq_row_q6_k<M>(wrow, xq, w_cols, lane, acc);
   }
@@ -274,6 +297,9 @@ void launch_mmvq_m(const void* w, DType dtype, long long w_rows, long long w_col
       break;
     case DType::Q6_K:
       mmvq_kernel<DType::Q6_K, M><<<grid, kThreads, 0, s>>>(w, w_rows, w_cols, xq, y);
+      break;
+    case DType::IQ4_NL:
+      mmvq_kernel<DType::IQ4_NL, M><<<grid, kThreads, 0, s>>>(w, w_rows, w_cols, xq, y);
       break;
     default:
       break;

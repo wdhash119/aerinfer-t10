@@ -25,7 +25,7 @@
 | `/v1/messages` | POST | Anthropic | Messages 补全（非流式 / SSE） |
 | `/v1/messages/count_tokens` | POST | Anthropic | 用当前分词器统计 chat template 渲染后的 token 数 |
 
-鉴权：`ServerConfig::api_keys` 为空时不校验；否则读取 `Authorization: Bearer <key>`（也接受裸值）或 `x-api-key: <key>`。Anthropic 路由在 `require_anthropic_version=true`（默认）时要求 `anthropic-version` 头，缺失返回 400。`/health` 不做鉴权。
+鉴权：`ServerConfig::api_keys` 为空时不校验；否则读取 `Authorization: Bearer <key>`（也接受裸值）或 `x-api-key: <key>`。鉴权只挂在 POST 路由上：两个只读 GET 路由 `/health` 与 `/v1/models` 在鉴权检查之前返回，未带 key 或带错 key 都是 200（实测 2026-12-17：`/v1/models` 无 key / 错 key 均 200，`/v1/chat/completions` 无 key / 错 key 均 401）。Anthropic 路由在 `require_anthropic_version=true`（默认）时要求 `anthropic-version` 头，缺失返回 400。
 
 ## 二、curl 示例
 
@@ -84,6 +84,10 @@ curl -sN http://127.0.0.1:8080/v1/messages \
 `message_start` → `ping` → `content_block_start`（`content_block:{type:"text",text:""}`）→ `content_block_delta`（0..N 次，`delta:{type:"text_delta",text}`）→ `content_block_stop` → `message_delta`（`delta:{stop_reason,stop_sequence:null}` + `usage:{output_tokens}`）→ `message_stop`。
 
 流空闲超过 15 秒时插入 SSE 注释心跳（`ServerConfig::sse_heartbeat_comment`，默认 `: keepalive`）。
+间隔本身不在冻结头的 `ServerConfig` 里，15 秒是服务端默认值；需要非默认间隔时走具体类
+`HttpServer::set_sse_heartbeat_interval_seconds(int)`（`<=0` 关闭心跳，默认 15）。服务端测试用它注入
+短间隔跑慢流用例（`pt10_test_server`），而「15 秒默认间隔 + 16 秒空闲 → 恰好 1 条 keepalive」
+的完整复刻只在 `PT10_SERVER_SLOW_SSE=1` 时跑，以免拖慢常规 ctest。
 
 ### count_tokens
 
@@ -161,7 +165,7 @@ curl -s http://127.0.0.1:8080/v1/messages/count_tokens \
 ## 六、分词器与 chat template
 
 - **来源**：真实模型的 vocab、merges 与 `tokenizer.chat_template` 都取自 GGUF metadata（`GgufFile::vocab()`），由 `Tokenizer::from_gguf()` 构造 `BpeTokenizer`。v0 的目标模型 Qwen4-35B-A3B 实测 vocab 248,320、merges 247,587、模板 11,670 字节。
-- **模板副本**：完整 Qwen4 模板固定在 `tests/tokenizer/qwen4_chat_template.jinja`（与 `ninfer-t10/tests/fixtures/qwen4/chat_template.jinja` 一致），`pt10_test_tokenizer` 会用它离线验证渲染与 `status()`，不依赖远程 GGUF。
+- **模板副本**：完整 Qwen4 模板固定在 `tests/tokenizer/qwen4_chat_template.jinja`（与 `ninfer-t10/tests/fixtures/qwen4/chat_template.jinja` 一致），`pt10_test_tokenizer` 会用它离线验证渲染与 `status()`，不依赖远程 GGUF。文件首部有一个 `{#- … -#}` 来源/校验/许可注释块（看板 M-82 口径）：来源是上述 GGUF 的 `tokenizer.chat_template` 键，校验 md5 `658d7d9733f04b5e8fb1a75bf69bbeab` / 11670 字节（= 注释块之外那段原始字节的 md5 与长度，与真实 GGUF 逐字节一致），许可标注为“待确认”。该注释块两端都带空白控制，`apply_chat_template` 的渲染结果与不加注释块时逐字节相同，不影响本节其他数字。
 - **Jinja 子集**（`src/tokenizer/jinja_mini.cpp`）：`{{ }}` / `{% %}` / `{# #}` 与 `-` 空白控制；`if/elif/else/endif`、`for`（含解包、`loop.index0`/`index`/`first`/`last`）、`set`（含 `ns.attr =`）、`namespace()`、`macro`、`generation` 块；表达式（属性/下标/调用、`+ - ~ * / %`、比较、`in` / `not in`、`and/or/not`、三元、列表/字典/元组）；`is` 测试（string/boolean/number/mapping/iterable/none/undefined/sequence）；过滤器 `default(d[,true])`、`trim`、`tojson`、`items`、`sort(attribute=)`、`string`、`join`、`length`；内置 `raise_exception`；方法 `.get(k[,default])`、`.items()`、`.keys()`。
 - **不支持构造的暴露**：解析期遇到未知语句/过滤器/测试名会记入 `status().unsupported_template_constructs`（如 `stmt:include`、`filter:batch`、`test:...`）；`status()` 会触发模板编译并把求值阶段新发现的项一起返回。
 - **编码/解码语义**：GPT-2 正则子集预分词 + merges 合并（整词查表失败时最长前缀递归）+ 256 个 GPT-2 byte-to-unicode 单字节兜底；CONTROL 特殊 token 在 `parse_special` 下最长匹配切出，`decode` 默认跳过、`keep_special=true` 保留；`decode_incremental` 用 `carry` 保存跨 token 的不完整 UTF-8 字节，保证流式首字节不丢、不提前吐出半个字符。

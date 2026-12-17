@@ -1,9 +1,15 @@
-# tests/parallel — T-5 离线单测 + 2-rank 通信实测（owner: w-tp）
+# tests/parallel — 离线单测 + 多 rank 通信实测（owner: w-tp）
 #
-# parallel_offline：纯主机单测（拓扑解析、shard plan 三维度 × MoE/Dense），不碰 GPU。
-# parallel_comm：父进程 fork 2 个子 rank，在 CUDA_VISIBLE_DEVICES=1,2 上实测
-#                P2P peer-write allreduce（one-shot / push+reduce）、HostStaging 降级、
+# parallel_offline：纯主机单测（拓扑解析、shard plan 三维度 × MoE/Dense、HC 复制形状），不碰 GPU。
+# parallel_comm：父进程 fork nranks 个子 rank（PT10_TEST_NRANKS=2|4，默认 2），8 个 phase 实测
+#                P2P peer-write allreduce（one-shot ≤16KiB / push+reduce）、四个时延口径
+#                （event / isolated / pipe / gpu，定义见 test_comm.cpp 文件头）、
+#                显式 HostStaging、PT10_FORCE_HOST_STAGING=1 模拟 capability=false 的真降级、
 #                tcp/file rendezvous、broadcast/allgather/barrier。
+#                2-rank 用可见卡前两张（下面 ENVIRONMENT 给的是 1,2）；4-rank 需四卡空闲，
+#                由调用方显式给 CUDA_VISIBLE_DEVICES=0,1,2,3 + PT10_TEST_NRANKS=4（看板协调后再跑）。
+# oracle/gguf_dims_probe.py：独立解析真实 GGUF 的 ne 数组，给 shard_plan 的切分维度结论做证据，
+#                不在 ctest 里（要读 23 GiB 权重的头部，只在需要时手动跑）。
 
 add_executable(pt10_test_parallel_offline test_topology_shard.cpp)
 target_link_libraries(pt10_test_parallel_offline PRIVATE pt10_parallel)

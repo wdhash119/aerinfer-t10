@@ -105,9 +105,14 @@ class SseWriterImpl final : public SseWriter {
 
   bool event(std::string_view name, std::string_view data_json) override {
     std::string out;
-    if (!name.empty()) out += "event: ";
-    out += name;
-    out += "\ndata: ";
+    // 空事件名（OpenAI 只约定 data 行）必须整行不写：
+    // 以前会写成“先一个空行 + data:”即每个事件前多一个 <LF>，SSE 语义上无害但不规范。
+    if (!name.empty()) {
+      out += "event: ";
+      out += name;
+      out += "\n";
+    }
+    out += "data: ";
     out += data_json;
     out += "\n\n";
     return write_raw(out);
@@ -122,22 +127,39 @@ class SseWriterImpl final : public SseWriter {
     out += "\n";
     return write_raw(out);
   }
-  bool client_disconnected() const override { return disconnected_; }
+  /// 客户端断开是单向闩锁（false→true，从不复位）。它有两个**不在 wmu_ 之下**的读点：
+  ///   - HeartbeatWriter::loop() 里心跳线程的提前退出检查；
+  ///   - default_generate() 的 TokenSink 里 writer->client_disconnected()（请求线程，
+  ///     经 HeartbeatWriter::client_disconnected() 转发到这里，同样不带锁）。
+  /// 而写点在 wmu_ 之下（write_raw 里 send_all 失败时置位）。裸 bool 的这种
+  /// 「一线程锁内写、另一线程锁外读」是数据竞争（UB），故改为 atomic。
+  /// 内存序两侧都取 relaxed：这个标志不经自身发布任何其他内存——SSE 字节流的写入
+  /// 全部由 wmu_ 串行化，读到稍旧的 false 只会让本次多试一次 send（随即再次失败并被
+  /// 同一闩锁拦下），没有依赖该标志的后续内存访问需要被同步，因此 acquire/release 买不到
+  /// 任何东西；seq_cst 则会在弱序目标（aarch64）上白白多一条 store 屏障。
+  bool client_disconnected() const override {
+    return disconnected_.load(std::memory_order_relaxed);
+  }
 
   void touch() { last_activity_ = std::chrono::steady_clock::now(); }
 
  private:
   bool write_raw(const std::string& out) {
     touch();
-    if (disconnected_) return false;
+    if (disconnected_.load(std::memory_order_relaxed)) return false;
     if (!send_all(fd_, out.data(), out.size())) {
-      disconnected_ = true;
+      disconnected_.store(true, std::memory_order_relaxed);
       return false;
     }
     return true;
   }
   int fd_;
-  bool disconnected_ = false;
+  /// relaxed 的理由见 client_disconnected()。写入只发生在 wmu_ 之下（write_raw 的两条来路
+  /// ——请求线程 event()/comment() 与心跳线程 loop()——都持有 wmu_，无心跳时则是单线程），
+  /// 所以**锁内**这次 load 必然见到另一线程在锁内置的 true（mutex 提供 happens-before）；
+  /// 只有上面两个锁外读点允许读到旧值，而它们的后果有界（多发一帧）。
+  /// last_activity_ 不需要原子化：它的读写只在 wmu_ 下发生（touch 只被 write_raw/包装层调用）。
+  std::atomic<bool> disconnected_{false};
   std::chrono::steady_clock::time_point last_activity_ = std::chrono::steady_clock::now();
 };
 
@@ -158,10 +180,12 @@ class HeartbeatWriter final : public SseWriter {
   }
   bool event(std::string_view name, std::string_view data_json) override {
     touch();
+    std::lock_guard<std::mutex> wlk(wmu_);
     return inner_->event(name, data_json);
   }
   bool comment(std::string_view text) override {
     touch();
+    std::lock_guard<std::mutex> wlk(wmu_);
     return inner_->comment(text);
   }
   bool client_disconnected() const override { return inner_->client_disconnected(); }
@@ -178,6 +202,10 @@ class HeartbeatWriter final : public SseWriter {
       if (stop_.load()) return;
       const auto idle = std::chrono::steady_clock::now() - last_;
       if (idle >= interval_ && !inner_->client_disconnected() && !comment_.empty()) {
+        // 心跳线程与请求线程共用同一个 socket fd：写入必须在 wmu_ 下串行，
+        // 否则两个线程交错 write_raw 会把一个事件的字节流插到另一个事件中间。
+        // 用独立的 wmu_ 而不是 mu_：mu_ 是时间戳锁，event() 里先 touch() 再写，套同一把会自锁。
+        std::lock_guard<std::mutex> wlk(wmu_);
         inner_->comment(comment_);
         last_ = std::chrono::steady_clock::now();
       }
@@ -188,6 +216,7 @@ class HeartbeatWriter final : public SseWriter {
   std::chrono::seconds interval_;
   std::thread th_;
   std::mutex mu_;
+  std::mutex wmu_;  ///< 串行化对 inner_ 的写入（心跳线程 vs 请求线程）
   std::condition_variable cv_;
   std::atomic<bool> stop_{false};
   std::chrono::steady_clock::time_point last_ = std::chrono::steady_clock::now();
@@ -338,6 +367,12 @@ struct RouteCtx {
 
 struct HttpServer::Impl {
   ServerConfig cfg;
+  /// SSE 心跳空闲间隔（秒）。生产默认 15 秒（docs/API.md 对外的口径）；冻结头里的
+  /// ServerConfig 没有这个字段，所以和 set_tokenizer 一样走具体类的注入口。
+  /// <=0 表示关闭心跳（不建 HeartbeatWriter）；不能让 <=0 进到 wait_for，
+  /// 否则条件变量立即超时会变成忙等刷 comment。
+  /// 测试注入短间隔只影响测试进程自身，不改变默认值。
+  int sse_heartbeat_interval_seconds = 15;
   ModelRegistry* models = nullptr;
   GenerateFn hook;
   std::shared_ptr<const Tokenizer> tok;
@@ -403,8 +438,8 @@ struct HttpServer::Impl {
       const std::string prefix = "Bearer ";
       if (v.size() > prefix.size() && v.compare(0, prefix.size(), prefix) == 0) given = v.substr(prefix.size());
       else given = v;
-    } else if (const std::string* h = req.headers.get("x-api-key")) {
-      given = *h;
+    } else if (const std::string* key_hdr = req.headers.get("x-api-key")) {
+      given = *key_hdr;
     }
     for (const auto& k : cfg.api_keys) {
       if (k == given) return true;
@@ -591,8 +626,9 @@ struct HttpServer::Impl {
     // ---- 流式
     ++sse_streams;
     std::shared_ptr<HeartbeatWriter> hb;
-    if (!cfg.sse_heartbeat_comment.empty()) {
-      hb = std::make_shared<HeartbeatWriter>(writer, cfg.sse_heartbeat_comment, std::chrono::seconds(15));
+    if (!cfg.sse_heartbeat_comment.empty() && sse_heartbeat_interval_seconds > 0) {
+      hb = std::make_shared<HeartbeatWriter>(writer, cfg.sse_heartbeat_comment,
+                                             std::chrono::seconds(sse_heartbeat_interval_seconds));
       writer = hb.get();
     }
 
@@ -1298,6 +1334,11 @@ void HttpServer::set_generate_hook(GenerateFn hook) { impl_->hook = std::move(ho
 
 void HttpServer::set_tokenizer(std::shared_ptr<const Tokenizer> tok) { impl_->tok = std::move(tok); }
 std::shared_ptr<const Tokenizer> HttpServer::tokenizer() const { return impl_->tok; }
+
+void HttpServer::set_sse_heartbeat_interval_seconds(int seconds) {
+  impl_->sse_heartbeat_interval_seconds = seconds;
+}
+int HttpServer::sse_heartbeat_interval_seconds() const { return impl_->sse_heartbeat_interval_seconds; }
 
 void HttpServer::start(bool block) {
   Impl& im = *impl_;

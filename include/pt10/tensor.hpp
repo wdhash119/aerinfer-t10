@@ -22,6 +22,10 @@ enum class Layout : std::uint8_t {
 };
 
 struct Shape {
+  /// 维度顺序与 GGUF 一致：`dims[0]` 恒等于 GGUF 的 `ne[0]`（每行元素数），`dims[1]` 是行数。
+  /// `src/gguf/gguf_file.cpp` 计算 `TensorInfo::n_bytes` 时用的就是 `cols = dims.front()`、
+  /// `rows = nelem / cols`、行跨距 `ggml_row_bytes(type, cols)`；行切片与块量化行跨距都以此为准，
+  /// 不要按 `dims.back()` 反推。
   std::vector<std::uint64_t> dims;
 
   Shape() = default;
@@ -58,6 +62,9 @@ struct CpuTensor {
 };
 
 /// 行切片（对 BlockPacked 要求 begin/end 是块边界，否则 Error{Contract}）。
+///
+/// 行轴是 `shape.dims[1]`（1D 张量视为 1 行），行跨距 = `dtype_row_bytes(dtype, shape.dims[0])`，
+/// 与 `TensorInfo::n_bytes` 同口径（见 `src/gguf/gguf_file.cpp`）。
 TensorRef slice_rows(const TensorRef& src, std::uint64_t row_begin, std::uint64_t row_end);
 CpuTensor slice_rows_cpu(const CpuTensor& src, std::uint64_t row_begin, std::uint64_t row_end);
 

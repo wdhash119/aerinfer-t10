@@ -42,28 +42,6 @@ std::uint64_t rd_u64(const std::uint8_t* p) {
   return std::uint64_t(rd_u32(p)) | (std::uint64_t(rd_u32(p + 4)) << 32);
 }
 
-std::size_t scalar_size(std::uint32_t t) {
-  switch (t) {
-    case kGGUFU8:
-    case kGGUFI8:
-    case kGGUFBool:
-      return 1;
-    case kGGUFU16:
-    case kGGUFI16:
-      return 2;
-    case kGGUFU32:
-    case kGGUFI32:
-    case kGGUFF32:
-      return 4;
-    case kGGUFU64:
-    case kGGUFI64:
-    case kGGUFF64:
-      return 8;
-    default:
-      return 0;  // string / array：变长
-  }
-}
-
 bool is_int_type(std::uint32_t t) {
   return t == kGGUFU8 || t == kGGUFI8 || t == kGGUFU16 || t == kGGUFI16 || t == kGGUFU32 ||
          t == kGGUFI32 || t == kGGUFU64 || t == kGGUFI64 || t == kGGUFBool;
@@ -613,6 +591,11 @@ TensorRef GgufFile::upload(std::string_view name, DeviceArena& arena) const {
 std::vector<TensorRef> GgufFile::load_layer(std::uint32_t layer, DeviceArena& arena,
                                             std::string_view role_prefix) const {
   const std::string prefix = "blk." + std::to_string(layer) + ".";
+  // 层前缀由 layer 拼出；role_prefix 是「剥掉 blk.<layer>. 之后」剩下的名字前缀。
+  // 冻结头 include/pt10/gguf.hpp:89-91 写的是「只取该层（可选 role 前缀过滤）的张量」，
+  // 默认值 role_prefix = {} 即不过滤；GgufBundle 同名声明在 :118-119，默认值也是 {}。
+  // 所以 "attn" 命中 blk.<layer>.attn*；而把层前缀 "blk." 当 role_prefix 传进来会
+  // 匹配不到任何角色、返回空表——那是符合头语义的正确行为，不是缺陷。
   std::vector<TensorRef> out;
   for (const TensorInfo& t : impl_->tensors) {
     if (t.name.size() <= prefix.size() || t.name.compare(0, prefix.size(), prefix) != 0) continue;

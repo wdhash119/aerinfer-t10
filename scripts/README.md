@@ -40,6 +40,30 @@ python scripts/remote_build.py --name w-infra --target pt10_test_arch \
 4. 只编译 `--target` 列出的目标，ctest 只跑 `--ctest-regex` 匹配的用例（不跑全量 ctest）。
 5. SSH 连接 banner 失败按 20/40/60 s 退避重试（`--connect-retries 3`）。
 6. 想先看将要执行的远程脚本：加 `--dry-run`。
+7. **增量构建的 ABI 兜底（看板 M-68）**：见下一节。
+
+## 增量构建与 mtime 纪律（必读）
+
+症状：明明只改了一个公共头，ctest 却给出风马牛不相及的失败，甚至 SIGSEGV / Max RSS 24.5 GiB /
+OOM-kill。看板 M-68 已定位：**不是源码错，是增量构建混链了旧/新结构布局**——sync 把本地 mtime
+原样带到远程，ninja 于是判定旧 `.o` 比新头还新，只重建个别 TU，新旧 `Profile` 布局被链进同一个
+可执行文件。两条命令都已修：
+
+- `sync_remote.py`：**不把本地 mtime 上传**。打包时把所有文件/目录条目的 mtime 统一成打包时刻
+  （`build_tarball()` 里的 `info.mtime`），解包用 `tar xzf … --strip-components=1 -m`（`-m/--touch`，
+  落盘时间取解压时刻）。后果：每次 sync 后 ninja 会重编该 build 目录里的**全部** TU（故意保守）。
+- `remote_build.py`：再加一道内容签名门。把 `include/**` 与 `src/**` 的 `*.hpp/*.h/*.cuh/*.inl`
+  聚合成一个 sha256 签名，存在 `<build>/.pt10-header-sig`：
+  - 签名与上次**成功**构建不同，或 build 目录里没有签名文件（首次/手动 `rm -rf` 后）→
+    `rm -rf build` 后完整重编，日志打印「公共头变更必须 rm -rf build 后重编（M-68）」；
+  - configure/build 失败 → 自动 `rm -rf build` 重编一次（假失败不阻断）；
+  - ctest 非 0 且输出含 `Killed|SIGSEGV|Segmentation fault|Subprocess killed|out of memory|Cannot
+    allocate|bad_alloc|OOM` → 自动 `rm -rf build` 重编重跑一次；普通断言失败**不**重试，直接报 rc。
+- 开关：`--clean-first` 无条件清 build；`--no-auto-clean` 关掉签名门与自动重编（仅调试用，
+  用它得到的“通过”在旧 build 目录上**不作准**）。
+
+因此：**验收报告一律以 clean build 为准**。任何在旧 build 目录上跑出的 3/3 Passed 都不能单独作数
+（verifier-contract M-74 就是这么判的）。
 
 ## 测试标签约定
 

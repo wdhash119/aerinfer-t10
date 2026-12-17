@@ -5,6 +5,12 @@
 只上传源码（排除 build*、.git、缓存与临时产物），不上传构建目录。
 上传走 SFTP 同目录临时文件 + rename 原子替换，再用同一条 SSH 会话解压。
 
+**mtime 纪律（看板 M-68）**：本地 mtime 会早于远程上一次构建留下的 `.o`，ninja 于是判定
+旧对象比新头还新、只重建个别 TU，把旧/新结构布局混链进同一个可执行文件（实测
+`Profile` 布局错位 → SIGSEGV + Max RSS 24.5 GiB + ctest OOM-kill）。因此本脚本**不把本地
+mtime 带到远程**：打包时把所有条目的 mtime 统一成打包时刻，解压时再用 `tar -m` 让文件落在
+解压时刻。代价是每次 sync 后 ninja 会重编该 build 目录里的全部 TU（保守换 ABI 正确性）。
+
 用法：
   python scripts/sync_remote.py --name w-infra --dry-run
   python scripts/sync_remote.py --name w-infra
@@ -125,6 +131,9 @@ def should_skip(rel_parts: tuple[str, ...]) -> bool:
 def build_tarball(src_root: Path) -> tuple[bytes, list[str]]:
     buf = io.BytesIO()
     files: list[str] = []
+    # M-68：TarInfo 默认继承本地文件 mtime（Windows 上还可能带 1970/1601 一类异常值）。
+    # 统一成打包时刻，保证远端源码一律比既有构建产物新，ninja 不会跳过任何依赖 TU。
+    packed_mtime = int(time.time())
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
         for path in sorted(src_root.rglob("*")):
             if not path.is_file():
@@ -137,6 +146,7 @@ def build_tarball(src_root: Path) -> tuple[bytes, list[str]]:
             info = tar.gettarinfo(str(path), arcname=arcname)
             info.uid = info.gid = 0
             info.uname = info.gname = "root"
+            info.mtime = packed_mtime
             with path.open("rb") as fh:
                 tar.addfile(info, fh)
         # 显式加入目录项，保留空目录（如 tests/arch 占位）。
@@ -149,6 +159,7 @@ def build_tarball(src_root: Path) -> tuple[bytes, list[str]]:
             info = tarfile.TarInfo(f"{TREE_NAME}/{rel.as_posix()}")
             info.type = tarfile.DIRTYPE
             info.mode = 0o755
+            info.mtime = packed_mtime
             tar.addfile(info)
     return buf.getvalue(), files
 
@@ -199,10 +210,13 @@ def main() -> int:
         finally:
             sftp.close()
 
+        # `-m/--touch`：不解出归档里的 mtime，落盘时间取解压时刻（M-68 的解包端兜底，
+        # 与打包端的 mtime 归一构成双保险）。ninja 因此必定重编所有依赖 TU。
         cmd = (
             f"mkdir -p {remote_dir!r} && "
-            f"tar xzf {remote_tgz!r} -C {remote_dir!r} --strip-components=1 && "
-            f"rm -f {remote_tgz!r} && echo '[sync] extracted' && ls {remote_dir!r} | head"
+            f"tar xzf {remote_tgz!r} -C {remote_dir!r} --strip-components=1 -m && "
+            f"rm -f {remote_tgz!r} && "
+            f"echo '[sync] extracted (mtime = extract time, tar -m)' && ls {remote_dir!r} | head"
         )
         stdin, stdout, stderr = client.exec_command(cmd, timeout=120)
         out = stdout.read().decode("utf-8", "replace")

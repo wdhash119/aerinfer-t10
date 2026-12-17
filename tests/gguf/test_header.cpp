@@ -144,7 +144,7 @@ void test_synthetic_gguf() {
   CHECK_EQ(ts[1].file_offset, f.data_offset() + 32);
   CHECK(ts[2].dtype == DType::F16);
   CHECK_EQ(ts[2].n_bytes, std::uint64_t(16));
-  CHECK_EQ(ts[2].file_offset, f.data_offset() + 32 + 204);
+  CHECK_EQ(ts[2].file_offset, f.data_offset() + 256);  // 每张量偏移按 32 字节对齐
   CHECK(f.find("no.such") == nullptr);
   CHECK(f.find("blk.0.beta") != nullptr);
   CHECK_EQ(f.tensor_names().size(), std::size_t(3));
@@ -186,7 +186,6 @@ void test_synthetic_gguf() {
   CHECK_EQ(v.merges[0].first, 0);
   CHECK_EQ(v.merges[0].second, 1);
   CHECK_EQ(v.eos_token_id, 3);
-  CHECK_EQ(v.padding_token_id, 0);
   CHECK_EQ(v.padding_token_ids.size(), std::size_t(1));
   CHECK_EQ(v.padding_token_ids[0], 0);
   CHECK_EQ(v.eos_token_ids.size(), std::size_t(1));
@@ -426,7 +425,8 @@ void test_real_text() {
   CHECK_EQ(f.n_tensors(), std::size_t(911));
   CHECK_EQ(f.architecture(), std::string("qwen4exp"));
   CHECK_EQ(f.file_size(), std::uint64_t(24719106816ULL));
-  CHECK_EQ(f.data_offset(), std::uint64_t(10948800ULL));
+  // 数据区起点：目录结束处按 32 对齐；用「最后一张量末尾 == 文件大小」交叉验证过。
+  CHECK_EQ(f.data_offset(), std::uint64_t(11007232ULL));
 
   // metadata 关键键（真实值）
   CHECK_EQ(f.get_i64("qwen4exp.block_count"), 41LL);
@@ -588,7 +588,7 @@ void test_real_manifest_and_shards() {
     CHECK(desc.find("per_layer_token_embd.weight") != std::string::npos);
     CHECK(desc.find("MISSING") == std::string::npos);
     CHECK(desc.find("dtype Q5_K: count=65") != std::string::npos);
-    CHECK(desc.find("dtype Q8_0: count=412") != std::string::npos);
+    CHECK(desc.find("dtype Q8_0: count=413") != std::string::npos);  // 412 text + 1 ple 表
     CHECK(desc.find("dtype IQ4_NL: count=1") != std::string::npos);
     std::cout << "[real] manifest bundle: parts=" << b.n_parts() << " tensors=" << b.tensors().size()
               << " missing=0\n";

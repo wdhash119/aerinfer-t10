@@ -397,9 +397,9 @@ GgufBundle GgufBundle::open(const std::string& path_or_dir) {
       im.catalog.push_back(std::move(ti));
     }
   }
-  std::sort(im.catalog.begin(), im.catalog.end(), [](const TensorInfo& a, const TensorInfo& b) {
-    if (a.name != b.name) return a.name < b.name;
-    return a.part_index < b.part_index;
+  std::sort(im.catalog.begin(), im.catalog.end(), [](const TensorInfo& x, const TensorInfo& y) {
+    if (x.name != y.name) return x.name < y.name;
+    return x.part_index < y.part_index;
   });
   return b;
 }

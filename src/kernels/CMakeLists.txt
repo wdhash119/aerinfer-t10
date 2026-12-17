@@ -1,8 +1,7 @@
 # pt10_kernels：sm_75 内核静态库（owner: w-kernel，见 docs/CONTRACTS.md）。
 # enable_language(CUDA) 已由顶层 project(... LANGUAGES CXX CUDA) 打开。
 #
-# w-kernel 暂挂（T-3 未重开）：.cu 尚未落盘，只挂已存在的源文件，避免空
-# STATIC target 卡住全树 configure；全空时退化为 INTERFACE 占位（w-api 代改）。
+# 只挂已存在的源文件（EXISTS guard），避免半成品源文件卡住全树 configure。
 set(PT10_KERNEL_SOURCES
   device_cuda.cu
   dot_gemv.cu

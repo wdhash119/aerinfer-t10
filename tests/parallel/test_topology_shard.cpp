@@ -565,10 +565,140 @@ static void test_shard_plan_dense() {
   }
 }
 
+// ---------------- HC（profile.has_hc()）复制的形状核对 ----------------
+static void test_shard_plan_hc() {
+  // 非 HC 合成 profile（默认）不签发任何 hc_* / output_hc_* slice。
+  {
+    const arch::Profile p = make_moe_profile(4, 8);
+    const Topology t = parse_topology("2tp2pp:stage=2,2", 4);
+    ShardPlan r0 = build_shard_plan(p, t, 0);
+    for (const auto& s : r0.slices) {
+      CHECK(s.tensor_name.find("hc_") == std::string::npos);
+    }
+    CHECK_EQ(r0.shard_rows("output_hc_norm.weight"), 0u);
+  }
+  // HC：hidden=256, hc_count=4, hc_lowrank=32 -> W=1024, INJ=36（真实模型为 W=8192, INJ=260）。
+  {
+    arch::Profile p = make_moe_profile(4, 8);
+    p.hc_count = 4;
+    p.hc_lowrank = 32;
+    CHECK(p.has_hc());
+    const Topology t = parse_topology("2tp2pp:stage=2,2", 4);
+    ShardPlan r0 = build_shard_plan(p, t, 0);   // stage0: layers 0,1；tp_rank 0
+    ShardPlan r1 = build_shard_plan(p, t, 1);   // stage0 另一 TP rank
+    ShardPlan r2 = build_shard_plan(p, t, 2);   // stage1: layers 2,3
+    ShardPlan r3 = build_shard_plan(p, t, 3);
+    // 每层 6 个 HC 张量，整份复制（行数 = 形状推导输出行；两个 TP rank 一致）
+    const char* per_layer[][2] = {
+        {"hc_attn_down_inject.weight", "36"}, {"hc_attn_up.weight", "1024"},
+        {"hc_attn_norm.weight", "1"},         {"hc_ffn_down_inject.weight", "36"},
+        {"hc_ffn_up.weight", "1024"},         {"hc_ffn_norm.weight", "1"},
+    };
+    for (const auto& e : per_layer) {
+      const std::string name0 = std::string("blk.0.") + e[0];
+      const ShardPlan::Slice* a = find_slice(r0, name0);
+      const ShardPlan::Slice* b = find_slice(r1, name0);
+      CHECK(a != nullptr);
+      CHECK(b != nullptr);
+      if (a && b) {
+        CHECK(a->replicated && b->replicated);
+        CHECK(!a->transposed_shard && !b->transposed_shard);
+        CHECK_EQ(a->begin, 0u);
+        CHECK_EQ(a->end, b->end);  // 两条 TP rank 拿同样整份
+        CHECK_EQ(a->end, static_cast<std::uint64_t>(std::strtoull(e[1], nullptr, 10)));
+      }
+    }
+    // stage 切分：r0 有层 0/1 的 HC，r2 有层 2/3 的，不互相越界
+    CHECK(find_slice(r0, "blk.2.hc_attn_up.weight") == nullptr);
+    CHECK(find_slice(r2, "blk.2.hc_attn_up.weight") != nullptr);
+    CHECK(find_slice(r2, "blk.0.hc_attn_up.weight") == nullptr);
+    // 全局 3 个 HC 张量：output_hc_down 行数 = hc_lowrank(32)，up = W(1024)，norm = 1
+    const ShardPlan::Slice* od = find_slice(r0, "output_hc_down.weight");
+    const ShardPlan::Slice* ou = find_slice(r0, "output_hc_up.weight");
+    const ShardPlan::Slice* on = find_slice(r0, "output_hc_norm.weight");
+    CHECK(od && od->replicated && od->begin == 0 && od->end == 32);
+    CHECK(ou && ou->replicated && ou->begin == 0 && ou->end == 1024);
+    CHECK(on && on->replicated && on->begin == 0 && on->end == 1);
+    CHECK_EQ(r0.shard_rows("output_hc_up.weight"), 1024u);
+    // 与真实规模一致性（不依赖权重，仅算术核对）：hc_lowrank=256,hc_count=4,hidden=2048
+    // -> W=8192, INJ=260（T-12 普查值）。
+    CHECK_EQ(static_cast<std::uint64_t>(4) * 2048u, 8192u);
+    CHECK_EQ(static_cast<std::uint64_t>(256) + 4u, 260u);
+    // HC 张量不得被当作普通 MLP/attention 角色切出非复制 slice
+    int hc_count_slices = 0;   // 逐层 HC（blk.*）
+    int hc_global_slices = 0;  // 全局 output_hc_*
+    for (const auto& s : r0.slices) {
+      if (s.tensor_name.find("hc_") == std::string::npos) continue;
+      if (s.tensor_name.rfind("blk.", 0) == 0) {
+        ++hc_count_slices;
+      } else {
+        ++hc_global_slices;
+      }
+      CHECK(s.replicated);
+    }
+    // stage0 有 2 层 × 6 = 12 个逐层 HC slice + 3 个全局 output_hc_* slice
+    CHECK_EQ(hc_count_slices, 12);
+    CHECK_EQ(hc_global_slices, 3);
+  }
+
+  // 真实规模（T-8 用 tests/parallel/oracle/gguf_dims_probe.py 从 text 分片直接解析得到的 ne 值）：
+  // hidden=2048, hc_count=4, hc_low_rank=256 对齐 real bundle 元数据，断言 ShardPlan 签发的行数
+  // 与真实 GGUF 张量的 ne1（数学朝向 rows）逐一对上，而不是靠 hidden=2048 推。
+  //   blk.N.hc_*_down_inject.weight ne=[8192, 260]  -> rows 260
+  //   blk.N.hc_*_up.weight          ne=[256, 8192]  -> rows 8192
+  //   blk.N.hc_*_norm.weight        ne=[8192]       -> 1-D，GGUF 行语义 rows=1
+  //   output_hc_down/up/norm        ne=[8192,256] / [256,8192] / [8192] -> 256 / 8192 / 1
+  {
+    arch::Profile p = make_moe_profile(4, 8);
+    p.hidden = 2048;
+    p.hc_count = 4;
+    p.hc_lowrank = 256;
+    CHECK(p.has_hc());
+    CHECK_EQ(static_cast<std::uint64_t>(p.hc_count) * p.hidden, 8192u);   // = 真实 ne
+    CHECK_EQ(static_cast<std::uint64_t>(p.hc_lowrank) + p.hc_count, 260u);  // = 真实 ne
+    const Topology t = parse_topology("tp4", 4);  // TP4：全 4 个 rank 都在 stage0
+    const ShardPlan a = build_shard_plan(p, t, 0);
+    const ShardPlan b = build_shard_plan(p, t, 3);
+    struct Expect { const char* name; std::uint64_t rows; };
+    const Expect expects[] = {
+        {"blk.0.hc_attn_down_inject.weight", 260},
+        {"blk.0.hc_ffn_down_inject.weight", 260},
+        {"blk.0.hc_attn_up.weight", 8192},
+        {"blk.0.hc_ffn_up.weight", 8192},
+        {"blk.0.hc_attn_norm.weight", 1},
+        {"blk.0.hc_ffn_norm.weight", 1},
+        {"output_hc_down.weight", 256},
+        {"output_hc_up.weight", 8192},
+        {"output_hc_norm.weight", 1},
+    };
+    for (const Expect& e : expects) {
+      const ShardPlan::Slice* s0 = find_slice(a, e.name);
+      const ShardPlan::Slice* s3 = find_slice(b, e.name);
+      CHECK(s0 != nullptr);
+      CHECK(s3 != nullptr);
+      if (s0 && s3) {
+        CHECK_EQ(s0->end, e.rows);
+        CHECK_EQ(s3->end, e.rows);  // TP4 的四个 rank 拿同一整份
+        CHECK(s0->replicated && s3->replicated);
+        CHECK(!s0->transposed_shard && !s3->transposed_shard);  // HC 不在 allreduce 边界
+        CHECK_EQ(s0->begin, 0u);
+        CHECK_EQ(a.shard_rows(e.name), e.rows);
+      }
+    }
+    // 若 M2 真要切 HC：up 的行数必须能按流边界（hidden 的整数倍）分给 tp 个 rank；
+    // down_inject 的 260 = lowrank + streams，按 256 切会漏 4 行，只能按 260 切。
+    CHECK_EQ(8192u % static_cast<std::uint64_t>(t.tp), 0u);
+    CHECK_EQ(8192u / static_cast<std::uint64_t>(t.tp), static_cast<std::uint64_t>(p.hidden));
+    CHECK_EQ(260u % static_cast<std::uint64_t>(t.tp), 0u);   // 65 行/rank
+    CHECK(260u % 256u != 0u);                              // 不能按 lowrank 256 切
+  }
+}
+
 int main() {
   test_topology_parse();
   test_shard_plan_moe();
   test_shard_plan_dense();
+  test_shard_plan_hc();
   std::printf("parallel_offline: %d checks, %d failed\n", g_checks, g_fail);
   return g_fail == 0 ? 0 : 1;
 }

@@ -21,7 +21,7 @@ tensor ← gguf ← kernels ← model/engine ← server/serve
 | 第三方 | `pt10_thirdparty`（INTERFACE，w-infra） | — | `third_party/httplib.h`、`third_party/json.hpp`（均 MIT，单头） |
 | 张量/设备层 | `pt10_tensor`（w-loader） | api | `DType` 自由函数唯一实现（`dtype.cpp`）、`Shape`/`TensorRef`（`tensor.cpp`）、`DeviceArena`/`DeviceBuffer`/`probe_devices`（`device.cu`） |
 | GGUF 直读 | `pt10_gguf`（w-loader） | api, tensor | mmap 直读、metadata、张量目录、bundle 分片、块量化 CPU 解码、上传 GPU |
-| 架构描述层 | `pt10_arch`（w-infra） | api, gguf | `Profile` 构建、`ArchAdapter` kind 工厂、张量角色命名、`capability_report` |
+| 架构描述层 | `pt10_arch`（w-infra） | api, gguf（`if(TARGET pt10_gguf)` 条件 PUBLIC 链接） | `Profile` 构建、`ArchAdapter` kind 工厂、张量角色命名、`capability_report` |
 | 内核层 | `pt10_kernels`（w-kernel） | api, tensor | sm_75 内核（GEMV/MMQ、QSA/GDN 语义的注意力、lm_head 剪枝等） |
 | KV / PLE | `pt10_kv` / `pt10_ple`（w-kvple） | api, tensor, kernels | 分页 KV + codec 接口；PLE host-RAM n-gram 表 |
 | 并行 | `pt10_parallel`（w-tp） | api, arch | rank 进程模型、shard plan、peer-write allreduce |
@@ -92,18 +92,40 @@ kind 判定：`general.architecture == "qwen4exp"`；
 | `moe.score_function` | `expert_score_function` | 缺省 `"softmax"` | — |
 | `ple.enabled` / `ngram_size` | `ple.ngram_size` | 存在且 >0 才启用（参考要求 ≥2） | L97-99 |
 | `ple.conv_kernel` | `ple.conv_kernel` | 缺省 0 | L149 |
-| `ple.eos_token_id` | `ple.eos_token_id` | 缺省 −1 | L125 |
+| `ple.eos_token_id` | `ple.eos_token_id` | 缺省 −1；真实 bundle 为 248044，与分词器用的 `tokenizer.ggml.eos_token_id`（248046）是两个独立键 | L125 |
 | `ple` 参与层 | `ple.layers`（i64 数组） | **0-based** block 索引（真实 bundle 为 `[1]` ⇒ `blk.1.ple_*`）；越界抛 `Error{Contract}`；推导 `start/end_layer` 与 `layer_has_ple` | L101, L146；qwen4_exp_gguf.py L314/L388 |
-| `ple.table_rows` / `table_cols` | `ple.table_rows` / `ple.table_cols` | 缺省 0 | — |
+| `ple.table_rows` / `table_cols` | `ple.table_rows` / `ple.table_cols` | 缺省 0——**真实 bundle 无这两个键**，真实读出 0×0；v0 不为此加字段，见表下说明 | — |
 | `ple.kv_len_shrink` | `ple.kv_len_shrink` | 缺省 0 | — |
 | `ple.artifact_path_hint` | `ple.artifact_path` | 缺省空 | — |
-| `layer_kinds` | `attention.recurrent_layers`（0/1 数组） | 1 ⇒ `LinearAttn`，0 ⇒ `FullAttn`；缺省用 `full_attention_interval`（默认 4），`(layer+1) % interval == 0` ⇒ `FullAttn` | L102-114 |
+| `layer_kinds` | `attention.recurrent_layers`（0/1 数组） | 1 ⇒ `LinearAttn`，0 ⇒ `FullAttn`；数组短于 `block_count` 抛 `Error{Contract}`（不静默按 FullAttn）；缺省用 `full_attention_interval`（默认 4），`(layer+1) % interval == 0` ⇒ `FullAttn` | L102-114 |
 | `input/post_attn/final_norm` | `attention.layer_norm_rms_epsilon` | 缺省 `1e-6`，类型 `rmsnorm` | L124 |
+| `hc_count` | `hyper_connection.count` | 缺省 0（键缺失 ⇒ `has_hc()` 为假）；真实 bundle 为 4。NInfer 侧还校验 `hc_count == 4`，本层**不校验、不抛错**，如实填入 | L151 |
+| `hc_lowrank` | `hyper_connection.low_rank` | 缺省 0；真实 bundle 为 256（= hidden/8）。与 NInfer 校验不一致也不抛错 | L152 |
 | `preferred_activation` | — | 固定 `F16`（sm_75 无 bf16 Tensor Core） | 契约 |
 
-补充说明：参考实现还读取 `hyper_connection.count/low_rank`、`embedding_length_per_layer_input`、
-`ple.heads_per_ngram`、`rope.dimension_sections`、`attention.compress_ratios`；这些在当前冻结的
-`Profile` 里没有对应字段（M2 若需要，先改公共头再补）。
+补充说明：
+
+- **HC 已建模**（取代本文早前「冻结 Profile 没有 hyper_connection 对应字段」的说法）：
+  `Profile` 已有 `hc_count` / `hc_lowrank` / `has_hc()`（`include/pt10/arch.hpp:114-115`，
+  协调器 commit f20c1fb），`src/arch/profile_builder.cpp:75-76` 已完成键映射。
+  `hc_count` / `hc_lowrank` 是 NInfer 的 **JSON 内部名**，真实 GGUF 键是
+  `qwen4exp.hyper_connection.count` / `.low_rank`；两层同时成立——`gguf_native.cpp:151-152`
+  做 GGUF→JSON 映射，`config.cpp:175-176` 读的是 artifact JSON 字段。本层**只认真实键**，
+  按内部名去读会在真实 bundle 上漏判 `has_hc()`。
+- **`ple.table_rows` / `table_cols` 在真实 bundle 里没有对应 GGUF 键**（PLE 相关键只有
+  `conv_kernel` / `eos_token_id` / `head_offsets` / `head_vocab_sizes` / `heads_per_ngram` /
+  `image_token_id` / `layer_multipliers` / `layers` / `ngram_size`），因此真实 bundle 上读出 0×0；
+  上游是从 `ngram_size` / `heads_per_ngram` / 词表推导（`gguf_native.cpp:155`、
+  `gguf_plan.cpp:884-887`）。协调器 M-82 裁决 **v0 不为此改冻结头**：PLE 表维度以 ple 分片
+  `per_layer_token_embd.weight` 的真实形状为准（`src/ple` 实测 128×160,003,584），
+  `src/model` 前向不读这两个值也不做除法；M2 若要接 PLE 注入再发 `decision_needed`。
+- 参考实现还读取 `embedding_length_per_layer_input`、`ple.heads_per_ngram`、
+  `rope.dimension_sections`、`attention.compress_ratios`；这些在当前冻结的 `Profile` 里仍没有
+  对应字段（M2 若需要，先改公共头再补）。其中 `rope.dimension_sections = [11,11,10,0]` 在
+  单流文本下各段同位置，退化为普通 RoPE；`attention.compress_ratios`（全注意力层 = 4）目前由
+  `src/model` 的私有常量给出（M-48）。
+- **两个 eos 键不冲突**：`qwen4exp.ple.eos_token_id = 248044`（进 `Profile::ple.eos_token_id`）与
+  `tokenizer.ggml.eos_token_id = 248046`（分词器用）是两个独立键（协调器 M-82 已确认）。
 
 ### qwen4exp 的张量角色 → GGUF 张量名映射
 
@@ -175,6 +197,10 @@ kind 判定：`general.architecture == "qwen4exp"`；
 
 - 顶层 `CMakeLists.txt` 只用 `if(EXISTS)` 挂载 `src/<area>/CMakeLists.txt` 与 `tests/<area>/CMakeLists.txt`，
   每个域自己产出静态库 `pt10_<area>`，避免并行开发互改顶层。
+- `PT10_AREAS` 按**依赖方向**排序（tensor → gguf → arch → kernels → …）：`target_link_libraries`
+  与 `if(TARGET x)` 都要求被引用的目标已定义，所以 `gguf` 必须排在 `arch` 前面（看板 M-74/M-75）。
+- `pt10_arch` 调用 `pt10::GgufFile` 的 metadata 接口，因此 `if(TARGET pt10_gguf)` 为真时 PUBLIC
+  链接它；`tests/*/gguf_link_stubs.cpp` 只在 `pt10_gguf` 未落盘的部分副本里生效。
 - `cmake/Cuda75.cmake` 硬门限制 `CMAKE_CUDA_ARCHITECTURES=75`，其他架构直接 `FATAL_ERROR`。
 - 每个头单独编译与全量包含由 `tests/gate/all_headers.cpp` 覆盖，并以两个 CTest 用例注册：
   `gate_headers`（g++ 必跑）与 `gate_headers_nvcc`（`label=cuda`，资源紧张时 `ctest -LE cuda` 跳过）。
@@ -191,6 +217,12 @@ kind 判定：`general.architecture == "qwen4exp"`；
   编完 `rmdir`）；纯主机侧构建不抢锁，但不要同时开超过 2 个 `-j 8`。
 - 只建自己的 target，只跑自己的 ctest；GPU 测试单卡 ≤ 4 GiB 并记录测试前后 `nvidia-smi`。
 - 不把 35B 权重整体读入主机内存；参考源码只取 ≤150 行片段，禁止整读 >200 行文件。
+- **增量构建的 ABI 纪律（看板 M-68）**：`sync_remote.py` 不把本地 mtime 带到远程（打包时把所有条目
+  mtime 统一成打包时刻，解包再用 `tar -m`）；`remote_build.py` 再加一道「头文件签名」门：
+  `include/**` 或 `src/**` 的 `.hpp/.h/.cuh/.inl` 与上次成功构建不一致就 `rm -rf build` 后完整重编；
+  configure/build 失败、或 ctest 输出出现 `Subprocess killed` / SIGSEGV / OOM 迹象时，自动清 build
+  重跑一次。代价是每次 sync 后重编全部 TU，换取不会混链旧/新结构布局（实测混链会造假失败、
+  越界读、Max RSS 24.5 GiB 与 SIGSEGV）。**改过公共头又不放心时，直接加 `--clean-first`。**
 - 远程操作统一走 `scripts/sync_remote.py` + `scripts/remote_build.py`（单次 SSH 会话串完
   资源检查 + 抢锁 + configure + 编译 + ctest；banner 失败按 20/40/60 s 退避）。
 

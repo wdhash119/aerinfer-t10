@@ -1,0 +1,296 @@
+# src/kernels 移植与标定记录（w-kernel / T-3；w-kernel2 / T-15 补缺）
+
+测量时间：2026-12-17 14:03 CST（w-kernel T-3 更新运行，落入 `probe-t10-2026-12-17.json`）与
+2026-12-17 14:07 CST（w-kernel2 T-15 复跑，落入 `probe-t10-2026-12-17-iq4nl.json`）；
+主机：WS-DEVGUET（Tesla T10，sm_75，56 SM，CUDA 13.4 工具链，`CUDA_VISIBLE_DEVICES=0`）。
+ptxas 每内核 stack/register 数字在 2026-12-17 16:42 CST 由 w-kernel2（T-4 许可证拆分）用
+`remote_build.py --clean-first --cuda yes --jobs 4 --lock-name w-kernel2` 全新重编重新实测（见 §2）。
+GPU 负载条件：
+- T-3 文件（14:03）：`gpu_memory_used_before/after` = `0, 135 MiB; 1, 231 MiB; 2, 363 MiB; 3, 0 MiB`（GPU1/2 有其他 worker 占用）；
+- T-15 复跑（14:07）：`gpu_memory_used_before/after` = `0, 135 MiB; 1, 0 MiB; 2, 0 MiB; 3, 0 MiB`；
+- T-4 复跑（16:52，仅作为拆分后的可运行性验证，JSON 未入库，只在远程
+  `/tmp/pt10_probe_wkernel2.json`，md5 6a62cac7d2661daf41d6271833563cb6）：`gpu_memory_used_before/after`
+  = `0, 135 MiB; 1, 0 MiB; 2, 0 MiB; 3, 0 MiB`（四卡全空），peak 383.99 / best 384.71；
+三次运行 `cudaMemGetInfo` free 前后同为 16,562,913,280 B；构建时 `free -g` available=30 GiB。
+
+## 1. 文件与许可证 / provenance
+
+| 文件 | SPDX | provenance / 说明 |
+|---|---|---|
+| `src/kernels/block_decode.hpp` | Apache-2.0 | 自写：GGUF 块布局与 CPU/GPU 共用解码公式（Q8_0/Q4_0/Q4_K/Q5_K/Q6_K/Q8_1/IQ4_NL）；IQ4_NL 为 T-15 补入（码表 `kvalues_iq4nl` 与 `src/gguf/dequant.cpp` 一致，16 个值逐值相同；公式低 16 元素取低 nibble、高 16 元素取高 nibble） |
+| `src/kernels/dot_gemv.cu` | Apache-2.0 | 自写：dot_f32 / gemv_f32 / gemv_quant（6 种量化：Q8_0/Q4_0/Q4_K/Q5_K/Q6_K/**IQ4_NL**）/ dequant_row（同 6 种） |
+| `src/kernels/mmq_gemv.cu` | Apache-2.0 | 自写（照配方重写）：Q8_1 激活量化 + mmvq（dp4a：Q8_0/Q4_0/IQ4_NL 走各自 fp32 乘加路径，Q4_K/Q5_K/Q6_K 走 fp32 FMA；6 种 dtype 均支持） |
+| `src/kernels/device_cuda.cu` | Apache-2.0 | 自写：标定用流式只读带宽内核 |
+| `src/kernels/kernels.hpp` | Apache-2.0 | 自写伞头：本域内核声明（`gemv_quant`/`dequant_row` 的 dtype 集含 IQ4_NL）；原先内嵌的 KvQ8 / Likeliest 已于 T-4 拆到 `shale_types.hpp`，本文件只 `#include` 它，消费者无需改 include |
+| `src/kernels/shale_types.hpp` | MIT | provenance: shale (VecSzn / PolyStrata) `engine/include/strata/poly/kernels.hpp` @ a8dc9f388181be32e863747226e333b640d8c99a；只装 Kvq8 → KvQ8 与 Likeliest 两结构，从 `kernels.hpp` **机械搬运**（字段/类型/默认值/语义零改动，T-4 拆分的理由是让 SPDX 与实际来源一致：伞头是自写的 Apache-2.0，不该携带 MIT 段落） |
+| `src/kernels/fdec_int8tc_sm75.{hpp,cu}` | MIT | provenance: shale (VecSzn / PolyStrata) `engine/src/poly/fdec_int8tc_sm75.{cu,hpp}` @ a8dc9f388181be32e863747226e333b640d8c99a；1 处语义修正：1tile kernel Phase 3 `l_loc` 归约 full-mask `__shfl_xor_sync` → `__activemask()`（修复 nq<8 / 空行分支导致的分歧死锁，见 .cu 行内注释）；`fdec_int8tc_sm75.cu:12` 定义 `STRATA_Q81_FASTMATH_DIV 1`（见 §6 fast-math 例外） |
+| `src/kernels/q8_1_finite.hpp` | MIT | provenance: shale `engine/include/strata/kernels/q8_1_finite.hpp` @ a8dc9f3；仅修正尾部 namespace 注释名（`strata::kernels` → `pt10::kernels`） |
+| `src/kernels/fattn_q8_sm75.{hpp,cu}` | MIT | provenance: shale `engine/src/poly/fattn_q8_sm75.{cu,hpp}` @ a8dc9f3；**仅移植 head-dim 128 稠密路径**（FattnDenseParams/helpers/Kernel A/launch）；d256 不在本文件；QSA 稀疏路径未移植（返回 false） |
+| `src/kernels/fattn_q8_d256.cu` | Apache-2.0 | **自写照配方重写**：head-dim 256 Q8_0 FlashAttention（int8 Q 量化 + dp4a QK + fp32 PV + 8-warp 在线 softmax 合并），未复用 shale 代码行 |
+| `src/kernels/lmhead_prune_sm75.{hpp,cu}` | MIT | provenance: shale `engine/src/kernels/cuda/lmhead_prune_sm75.cu`（+ `engine/include/strata/kernels/lmhead_prune_sm75.hpp`、`dense_soa_sm75.hpp` 的 Q6KSoATile32 定义）@ a8dc9f3；适配 namespace/返回 bool；is_soa 保留但 v0 未启用 |
+| `src/kernels/probe_support.hpp`, `src/tools/pt10-probe.cu` | Apache-2.0 | 自写：GB/s 标定工具（cudaEvent 实测，JSON 输出；`peak_best_gbps` 注释已修正为「3 轮 × 10 iters 取最小 ms」，与代码 `std::min` 一致） |
+| `tests/kernels/test_kernels.cu` | Apache-2.0 | 自写：CPU 参考对拍（解码逐位 + 独立锚点 / GEMV / MMQ / F16 误差分布 / fdec / fattn / lmhead） |
+| `tests/kernels/oracle/kquant_oracle.py` | Apache-2.0 | **独立锚点生成器**（T-15）：纯 Python/numpy 重写 Q4_K/Q5_K/Q6_K/IQ4_NL 反量化，公式 provenance = llama.cpp @ d3178706 `ggml-common.h` + `ggml-quants.c`；块布局与反量化公式**不引用/不查看 `block_decode.hpp`**。写实（T-3 的 M2）：唯一非独立步骤是 `half_to_f32`（本文件 :53-79），它与 `block_decode.hpp:90-118` 的 `pt10_half_to_float`（CPU 位运算分支 :93-116）是同一个 IEEE-754 binary16→binary32 标准位算法、逐行同构（同一个 `while ((m & 0x400) == 0)` 规范化循环 + 113 / 0x3FF / <<13）；两边各写各的、不是从对方复制，但这一步**不能当成对 block_decode 的交叉验证**（锚点的判别力在块布局 / scale / IQ4_NL 码表）。未复制上游 MIT 源代码行（无 C 行、宏、模板搬运），故按本项目 Apache-2.0 发布 |
+| `tests/kernels/oracle/anchor_vectors.hpp` | Apache-2.0 | 由上述脚本生成的 23 个锚点向量（块字节 + 期望 IEEE-754 binary32 位型），嵌入测试逐位对拍；头注已写实上述许可依据与独立性口径（T-4 重新生成，23 向量与全部期望位型逐字节未变） |
+| `src/tools/probe-t10-2026-12-17.json` | - | T-3 更新实测 JSON 原文（25 行，含 IQ4_NL；peak 384.505754 / best 384.747337 GB/s；共享树中确认存在，4440 B） |
+| `src/tools/probe-t10-2026-12-17-iq4nl.json` | - | T-15 独立复跑 JSON 原文（25 行；peak 384.600927 / best 384.886807 GB/s；md5 75dd51fb937cdc383abd192f8826b6e3） |
+
+## 2. sm_75 编译与测试命令
+
+远程副本 `/public/src/pt10-w-kernel2`（由 `scripts/sync_remote.py --name w-kernel2` 上传；含 nvcc 的构建走构建锁 `--lock-name w-kernel2`、`-j 4`）：
+
+```bash
+# 本地
+python scripts/sync_remote.py --name w-kernel2
+python scripts/remote_build.py --name w-kernel2 \
+  --target pt10_test_kernels --target pt10-probe --cuda yes --lock-name w-kernel2
+
+# 远程（单会话，GPU 只用 GPU0）
+CUDA_VISIBLE_DEVICES=0 ./build/tests/kernels/pt10_test_kernels
+CUDA_VISIBLE_DEVICES=0 ./build/src/tools/pt10-probe --iters 20 --out /tmp/pt10_probe_iq4nl.json
+```
+
+（T-3 的 `bash /public/src/pt10-w-kernel/build_kernel.sh` 等价于
+`cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=75 -DBUILD_TESTING=ON` +
+`cmake --build build --target pt10_kernels pt10_test_kernels pt10-probe -j 4` + 上面两条运行命令。）
+
+结果：sm_75 编译通过（无 PTX 错误）。T-4 于 16:42 CST 的 clean 重编（`--clean-first`、`-j 4`、
+锁 `w-kernel2`、available=30 GiB）共 100 个 entry function，**spill stores/loads 全为 0**；
+非零栈帧只出现在下面 4 组实例上（逐实例从构建日志的 ptxas 输出实测，不是引用旧值）：
+
+- `dequant_row_kernel<Q4_K/Q5_K/Q6_K>`（test 辅助）：**1024 B** stack frame，regs 72 / 102 / 70；
+- `dequant_row_kernel<IQ4_NL>`：**16 B** stack frame，regs 63；
+- `gemv_quant_kernel<IQ4_NL>`：**16 B** stack frame，regs 46；
+- `mmvq_kernel<IQ4_NL, M>`（M=1..8 全部）：**16 B** stack frame，regs 50–64（M=1 为 50）；
+  其余 5 种 dtype 的 mmvq 全部 0 stack。热路径（gemv/mmvq/fdec/fattn/lmhead/quantize）无 spill。
+
+寄存器范围：fdec 43–140，fattn_d256 64，fattn_d128 182–194，lmhead 12–60，gemv 32–102，mmvq 33–64（以上
+区间与 T-4 实测逐项一致）。IQ4_NL 三处 16 B 栈帧的机理都是 `iq4nl_value()` 的局部 `tab[16]` 码表
+落到本地内存。**旧版本文在 §2 与 §4.3 两处都把 `gemv_quant_kernel<IQ4_NL>` 写成「0 stack / 50 regs」，
+stack 与 regs 两个数字都不对**（T-3 与 T-4 两次独立 clean 构建均为 16 B / 46 regs）；旧值更像是抄到了
+`gemv_quant_kernel<Q4_K>`（实测 0 stack / 50 regs）这一实例上——此为推测，已按实测改正。
+唯一编译警告：`fattn_q8_sm75.cu` 的 `ldmatrix_x2_b16` 未引用（T-3 既有，不影响构建）。
+
+## 3. CPU 对拍结果（`pt10_test_kernels`，PASS 0 failures）
+
+### 3.1 块量化解码
+
+- `dequant_row`（GPU）vs `dequant_block`（CPU）：Q8_0/Q4_0/Q4_K/Q5_K/Q6_K/**IQ4_NL** 各 16 块，
+  **逐位一致，mismatch=0**（输出行：`Q8_0/Q4_0/IQ4_NL blocks=16 elems=512 bitwise_mismatch=0`，
+  `Q4_K/Q5_K/Q6_K blocks=16 elems=4096 bitwise_mismatch=0`）。
+- 手写期望值（防同源自证）：Q8_0、Q4_0，以及 T-15 新增 **IQ4_NL**（d=1.0, `qs[0]=0x10` →
+  `y[0]=-127`（kvalues[0]）、`y[16]=-104`（kvalues[1]）、`y[1]=-127`）全部通过。
+- **独立锚点（T-15 补 K-quant 非自证）**：`tests/kernels/oracle/kquant_oracle.py` 用独立 Python/numpy
+  实现（来源 llama.cpp @ d3178706 `ggml-common.h` + `ggml-quants.c`，不引用 `block_decode.hpp`）生成
+  `oracle/anchor_vectors.hpp`：Q4_K/Q5_K/Q6_K 各 6 例 + IQ4_NL 5 例 = **23 向量 / 4,768 元素**，
+  硬例覆盖：全 0、全 0xFF（payload + 全 0xFF scales）、subnormal half（0x0001）、最大有限 half（0x7BFF）、
+  scales 高位（bit6..7）全 1（含 Q6_K int8 scale 端点 0x80/0x7F）、以及固定 xorshift 小值随机块。
+  GPU `dequant_row` 与 CPU `dequant_block` 对嵌入期望位型均 **gpu_mismatch=0 / cpu_mismatch=0**
+  （测试输出：`anchors=23 total_elems=4768 gpu_mismatch=0 cpu_mismatch=0`）。
+  期望值还自然覆盖 −0.0 位型（Q6_K zero 与 IQ4_NL zero：d=+0 × 负值 = −0.0）。
+
+### 3.2 GEMV / MMQ / 注意力误差
+
+- `dot_f32` n=4096：rel=1.038e-07；`gemv_f32` 16×512：max_rel=7.715e-07。
+- `gemv_quant`（16×512，rel / norm_rel 最大值，6 种 dtype 全过 norm_rel ≤1e-4 门）：
+  Q8_0 7.11e-07 / 1.69e-08；Q4_0 1.00e-05 / 2.18e-08；Q4_K 2.15e-06 / 1.86e-08；
+  Q5_K 1.40e-05 / 1.11e-08；Q6_K 5.26e-07 / 1.49e-08；**IQ4_NL 5.73e-07 / 1.86e-08**。
+- `mmvq` m=1..4 × 6 种 dtype：Q8_1 `qs` 逐位一致（mismatch=0），d/s half 舍入误差 <2e-3；
+  6 种 dtype（含 IQ4_NL）全部通过 5e-3 门，实测 norm_rel 均在 3e-8 以下（逐条输出见测试日志）。
+  注意该门口径见 §4.4。
+- **F16 计算路径误差分布**（权重 round-to-f16，64 行 × 1024 列，norm_rel = |y-y_ref| / Σ|w·x|）：
+  rel: mean 5.727e-04, p50 1.979e-04, p95 1.634e-03, max 1.170e-02（单行抵消导致）；
+  norm_rel: mean 5.735e-06, p50 4.698e-06, p95 1.190e-05, max 2.083e-05；分桶 <1e-4: 64/64；
+  门槛用 norm_rel ≤ 1e-2 断言（实测 max 2.08e-05）。
+- `fdec_int8tc_sm75` vs CPU 参考：d256 G=2 n=4 pos=8 causal rel_l2=2.216e-03；d128 rel_l2=2.124e-03；
+  d256 whole rel_l2=2.382e-03。
+- `fattn_q8` vs CPU 参考：d256 重写 causal n=4 rel_l2=1.250e-03（whole 1.628e-03）、G=4 n=20 1.711e-03；
+  d128 shale 移植 n=20 rel_l2=1.851e-04；d64 返回 false（Unsupported）。
+- `lmhead_prune_sm75`：n_out=64, n_in=2048，T=1/4 全部 argmax token 与 CPU 精确点积一致（5/5 match）。
+
+## 4. pt10-probe 实测与读数口径
+
+两份 JSON 均在共享树（每份内部 25 行与自身一致，引用时务必带文件名，勿混编）：
+- `src/tools/probe-t10-2026-12-17.json`：w-kernel T-3 更新运行（25 行，含 IQ4_NL；peak=384.505754，
+  best=384.747337 GB/s；GPU before/after `0, 135 MiB; 1, 231 MiB; 2, 363 MiB; 3, 0 MiB`）。
+- `src/tools/probe-t10-2026-12-17-iq4nl.json`：w-kernel2 T-15 复跑（25 行，含 IQ4_NL；peak=384.600927，
+  best-of-3=384.886807 GB/s；GPU before/after `0, 135 MiB; 1, 0 MiB; 2, 0 MiB; 3, 0 MiB`，free 字节数不变）。
+
+下表逐行对应 **`src/tools/probe-t10-2026-12-17-iq4nl.json`**（14:07 复跑，四卡除 GPU0 上下文 135 MiB 外全空）；
+pct 为占实测峰值（mean-of-5）；pct_375 为占契约参考 375 GB/s。
+
+| kernel | dtype | ms | GB/s | %peak | %375 |
+|---|---|---|---|---|---|
+| dot_f32 (单 block，n=4M) | - | 2.1081 | 15.92 | 4.14 | 4.24 |
+| gemv_f32 4096×4096 | F32 | 0.1771 | 379.04 | 98.55 | 101.08 |
+| gemv_quant 8192×4096 | Q8_0 | 0.1952 | 182.67 | 47.50 | 48.71 |
+| gemv_quant | Q4_0 | 0.1884 | 100.16 | 26.04 | 26.71 |
+| gemv_quant | Q4_K | 0.1653 | 114.17 | 29.68 | 30.44 |
+| gemv_quant | Q5_K | 0.1727 | 133.59 | 34.74 | 35.63 |
+| gemv_quant | Q6_K | 0.1482 | 185.70 | 48.28 | 49.52 |
+| gemv_quant | IQ4_NL | 0.4002 | 47.17 | 12.26 | 12.58 |
+| mmvq_m1 | Q8_0 | 0.1395 | 255.59 | 66.45 | 68.16 |
+| mmvq_m1 | Q4_0 | 0.1104 | 170.91 | 44.44 | 45.58 |
+| mmvq_m1 | Q4_K | 0.1614 | 116.91 | 30.40 | 31.18 |
+| mmvq_m1 | Q5_K | 0.1668 | 138.29 | 35.96 | 36.88 |
+| mmvq_m1 | Q6_K | 0.1535 | 179.34 | 46.63 | 47.83 |
+| mmvq_m1 | IQ4_NL | 0.3444 | 54.81 | 14.25 | 14.62 |
+| mmvq_m4 | Q8_0 | 0.1880 | 189.69 | 49.32 | 50.58 |
+| mmvq_m4 | Q4_0 | 0.1686 | 111.94 | 29.11 | 29.85 |
+| mmvq_m4 | Q4_K | 0.3966 | 47.59 | 12.37 | 12.69 |
+| mmvq_m4 | Q5_K | 0.4038 | 57.13 | 14.85 | 15.24 |
+| mmvq_m4 | Q6_K | 0.3880 | 70.94 | 18.45 | 18.92 |
+| mmvq_m4 | IQ4_NL | 0.5847 | 32.28 | 8.39 | 8.61 |
+| fdec_int8tc_d256_m4 (n=4,pos=4096,G=4) | Q8_0 | 0.2706 | 65.93 | 17.14 | 17.58 |
+| fdec_int8tc_d256_m1 (n=1,pos=4096,G=4) | Q8_0 | 0.1558 | 114.47 | 29.76 | 30.53 |
+| fattn_q8_d256_rewrite (n=32,pos=2048,G=4) | Q8_0 | 1.9931 | 4.54 | 1.18 | 1.21 |
+| fattn_q8_d128_port (n=32,pos=2048,G=4) | Q8_0 | 0.2338 | 19.36 | 5.03 | 5.16 |
+| lmhead_prune_T1 (V=248320, n_in=2048) | Q6_K | 3.1158 | 73.96 | 19.23 | 19.72 |
+
+（另一份 `probe-t10-2026-12-17.json` 的对应值：peak 384.505754/best 384.747337；Q8_0 gemv 182.36、
+Q4_0 108.44、Q4_K 129.18、Q5_K 151.30、Q6_K 211.04、IQ4_NL 45.76；mmvq_m1 Q8_0 246.04；fdec m4/m1、
+fattn d256/d128、lmhead 与本表接近。两次运行间同一内核可波动约 10–30%（如 Q4_K gemv 129→114、
+fdec m1 差异更大），引用时注明来源 JSON 文件；不能把两次的值拼进同一张表。特别注意：旧版
+`STATUS.md` 曾混入更早一次（无 IQ4_NL）的 182/186/114/134/100 GB/s，已作废，应以本表或其 JSON 为准。）
+
+（T-4 于 16:52 在 GPU 全空条件下又复跑一次（peak 383.99 / best 384.71；gemv_quant
+Q8_0/Q4_0/Q4_K/Q5_K/Q6_K/IQ4_NL = 184.20/101.67/115.68/135.58/188.36/40.47；mmvq_m1 Q8_0 231.52、
+IQ4_NL 37.74），JSON 未入库。同一批内核第三次读数的波动幅度（mmvq_m1 Q8_0 231.52 vs 246.04 vs 255.59）
+再次说明：**任何单个 GB/s 读数都不足以支撑结论，`STATUS.md` 引用的数字必须能对应到具体 JSON 文件**。）
+
+### 4.1 测法口径（peak 与计时）
+
+- 峰值带宽内核 `run_read_bw_kernel`（`device_cuda.cu`）：**256 MiB 连续 buffer、`float4` + `__ldg`、
+  512 blocks × 256 threads 的 grid-stride 只读循环**；`cudaEvent` 计时；**1 次不计时预热 + 5 次取均值**
+  = `peak_read_gbps`（384.60 GB/s）；随后另跑 **3 轮 × 10 iters 取最小 ms**（最大 GB/s）= `peak_read_gbps_best`
+  （384.89 GB/s）。JSON 的 `pct_of_measured_peak` 一律用 mean-of-5 的 384.60 作分母；`pct_of_375` 用契约参考值 375.0。
+- `gemv_f32` 的 379.04 GB/s 对应的权重是 4096×4096×4 B = **67.1 MB ≫ T10 的 4 MiB L2**，确在 DRAM 流式读，
+  不是 L2 命中造成的虚高；分子只计权重字节（不含 x/y）。
+- **384 GB/s 与历史 375 GB/s 不矛盾**：`.context/04-bottlenecks-levers.md:33` 的 375 是 **triad（读+写+读）** 读数；
+  同文档 `:132` 记有「FP16 GEMV M=1 可达 390 GB/s」；此处 384 是**纯流式只读** peak。三者访问模式和分子不同，
+  不可互相代入；引用时必须带口径。
+
+### 4.2 每个内核的「字节分子」口径（陷阱说明）
+
+所有 `pct_of_peak` 都只是「所选分子 / 384.60 GB/s」，分母不代表该内核真实 HBM 流量：
+
+| kernel | 分子（bytes） | 口径与陷阱 |
+|---|---|---|
+| `dot_f32` | `2*n*4`（a+b 两个向量，n=2^22） | 单 CTA（256 线程）归约，延迟受限；不是吞吐基线 |
+| `gemv_f32` | `rows*cols*4`（仅 W） | 不含 x/y；W=67.1 MB 确实在 DRAM |
+| `gemv_quant` | `rows*(cols/be)*bb`（仅 W，8192×4096） | 不含 x/y；W 为 18.87–35.65 MiB ≫ 4 MiB L2，确在 DRAM |
+| `mmvq_m1/m4` | 同 `gemv_quant`（仅 W） | 不含 x、Q8_1 激活图与 y |
+| `fdec_int8tc_d256_m1/m4` | `2*(pos+n)*kv_heads*(dim + dim/32*2)` = 唯一 KV 字节（rows=4100/4097, kv_heads=8, dim=256） | **「有用唯一 KV 字节」**；若多 CTA 重复读同一 KV head，实际 HBM 流量更大；不能当硬件利用率 |
+| `fattn_q8_d256_rewrite` | 同上的唯一 KV 字节（rows=2080, kv_heads=8, dim=256 → 9,052,160 B） | **陷阱最明显**：每 (token, head) 一个 CTA 重复读 KV；按重复读量折算实际 HBM 读流量约 570 GB/s（接近饱和，来源于重复流量估算而非计数器实测）；4.54 GB/s 只是「有用字节」口径 |
+| `fattn_q8_d128_port` | 唯一 KV 字节（rows=2080, kv_heads=8, dim=128 → 4,526,080 B） | 同上，d128 每 (token, head) CTA 同样重复读 KV；19.36 GB/s 仅作同口径横向比较 |
+| `lmhead_prune_T1` | `n_tiles*ceil(n_in/256)*sizeof(PlaneATileSB)` = 15520×8×1856 = 230,440,960 B（PlaneA 粗索引，219.77 MiB） | 只计 Stage1 PlaneA 读；不含 Stage2 候选 Q6_K 权重读与 workspace 写 |
+
+因此：**`gemv_quant`/`mmvq`/`gemv_f32` 的 GB/s 可进 `docs/STATUS.md`**（分子=权重字节、W ≫ L2、口径明确）；
+**`fdec`/`fattn` 的 GB/s 必须带「唯一 KV 字节」口径，不能写成设备带宽利用率**，尤其是
+`fattn_q8_d256_rewrite` 的 4.54 GB/s 只能作「有用 KV 字节口径」记录（真实 HBM 流量折算值 ~570 GB/s 属估算，
+须标「口径待定」/非计数器实测）；**`lmhead_prune_T1` 的 73.96 GB/s 是 PlaneA 口径**（可进 STATUS 但必须带分子说明）；
+**`dot_f32` 的 15.92 GB/s 只是单 CTA 延迟指标**，不要放进带宽对比表。
+
+### 4.3 量化 GEMV 跨度判断：内核质量 vs 访存模式
+
+所有 `gemv_quant` 行都是同一形状 8192×4096 = 33,554,432 个 MAC，工作量完全相同。按
+`probe-t10-2026-12-17-iq4nl.json` 复算（GB/s 下标跨格式不可直接排名，应比较 ms 或 ps/elem）：
+
+| dtype | bytes/elem | bytes | ms | ps/elem | Gelem/s | GB/s | 带宽下界 µs（按 384.60） | 实测/下界 |
+|---|---|---|---|---|---|---|---|---|
+| Q8_0 | 1.0625 | 35,651,584 | 0.1952 | 5.82 | 172 | 182.7 | 92.7 | 2.11× |
+| Q4_0 | 0.5625 | 18,874,368 | 0.1884 | 5.62 | 178 | 100.2 | 49.1 | 3.84× |
+| Q4_K | 0.5625 | 18,874,368 | 0.1653 | 4.93 | 203 | 114.2 | 49.1 | 3.37× |
+| Q5_K | 0.6875 | 23,068,672 | 0.1727 | 5.15 | 194 | 133.6 | 60.0 | 2.88× |
+| Q6_K | 0.8203 | 27,525,120 | 0.1482 | 4.42 | 226 | 185.7 | 71.6 | 2.07× |
+| IQ4_NL | 0.5625 | 18,874,368 | 0.4002 | 11.93 | 84 | 47.2 | 49.1 | 8.15× |
+| （对照）gemv_f32 | 4.0 | 67,108,864 | 0.1771 | 10.55 | 95 | 379.0 | 174.5 | 1.01× |
+
+判断：
+- **GB/s 跨度主要是分母假象**：不同 dtype 字节数差 1.89×（18.87→35.65 MB），耗时只差 1.32–1.50×
+  （0.148–0.195 ms，IQ4_NL 除外）。按时间比较，5 种线性块量化差距远小于 GB/s 显示的 1.85×；
+  **不要把 100 vs 186 GB/s 当成格式性能排名**，应报 ms 或 ps/elem。
+- **没有一个量化 GEMV 是带宽受限的**：全部比各自带宽下界慢 2.07–8.15×，而同形状 `gemv_f32` 只慢 1.01×
+  （379 GB/s / 64 MiB ≫ 4 MiB L2）。同一 launch 配置（8 warps/block、每 warp 一行）下，更小数据量却只到
+  26–48% peak，说明瓶颈在内层解码循环：权重按 lane 只读 1 字节（Q8_0 每 warp 32 B/块、Q4_0/IQ4_NL 16 B/块，
+  其中 lane16–31 与 lane0–15 重复读同一字节），未向量化；K-quant 每 lane 每块还重复计算 8 组
+  `q4k_scale_min`（32 个 lane 算同一份 scale，纯冗余 ALU）。这是**内核质量问题**，v0 有 2–8× 优化空间。
+- **IQ4_NL 是唯一真正的内核质量离群点**：与 Q4_0 字节数完全相同（18,874,368 B），耗时却是 2.12×
+  （0.4002 vs 0.1884 ms），离带宽下界 8.15×。原因：`iq4nl_value()` 的非线性 16 值码表按 lane nibble 做
+  运行期下标查表；ptxas 显示 `mmvq_kernel<IQ4_NL,M>` 各实例有 16 B stack frame（局部码表落到本地内存），
+  `gemv_quant_kernel<IQ4_NL>` 同样有 16 B stack frame（0 spill，regs 46），并且仍是逐元素分歧查表。
+  `token_embd.weight` 正是 IQ4_NL（text bundle 911 张量中唯一 1 个，[2048,248320]）→ 这是 v0 最值得优先
+  修的单点（码表提到 `__constant__`/`__shared__` 或寄存器 `prmt`/`__shfl_sync` 合成映射）。
+- `mmvq_m1 Q8_0`（255.6 GB/s）高于 `gemv_quant Q8_0`（182.7）：mmvq 的 Q8_0/Q4_0 走 `__dp4a` 整数点积
+  （每指令 4 字节权重），而 K-quant 与 IQ4_NL 在 mmvq 里仍走 fp32 FMA 路径，故 K-quant 的 mmvq 与
+  gemv_quant 差距小（如 Q6_K 179 vs 186）。
+
+### 4.4 `mmvq` 5e-3 门的口径
+
+`test_mmq()` 里 CPU 参考用的不是原始 fp32 激活，而是**把 GPU 量化出的 Q8_1 块 D2H 回来再解码**
+（`xv = qs * half(d)`）。因此 `mmvq` 的 norm_rel 门（`max < 5e-3`，实测 ≤3e-8）只衡量
+**累加顺序/精度差异**（GPU dp4a 整数精确和 vs CPU double 参考），**不包含激活量化误差**——
+Q8_1 量化误差已被两边抵消。另有两项独立断言覆盖量化本身：`qs` 与 CPU 参考逐位一致（mismatch=0），
+`d`/`s` 的 fp16 舍入相对误差 <2e-3。请勿把 5e-3 引用为「mmvq 端到端量化误差只有 5e-3」。
+
+### 4.5 哪些数字可进 `docs/STATUS.md`，哪些必须标「口径待定」
+
+**可直接进 STATUS（前提：每条附命令 `CUDA_VISIBLE_DEVICES=0 ./build/src/tools/pt10-probe --iters 20 --out <json>`、
+来源 JSON 路径、以及该 JSON 的 `gpu_memory_used_before/after` 字段）：**
+
+- `peak_read_gbps = 384.60`（T-15 文件；或 T-3 文件 384.51）与 `best = 384.89 / 384.75`：纯流式读峰值
+  （256 MiB、float4+`__ldg`、512×256 grid-stride、cudaEvent、1 次预热 + 5 次均值），**须写明是纯读、与 triad 375 不同口径**。
+- `gemv_f32 = 379.04 GB/s = 实测纯读峰值 384.60 的 98.55%`（64 MiB DRAM，分母写明 384.60）。
+- `gemv_quant`/`mmvq` 的 **ms、ps/elem、元素吞吐 Gelem/s**（同形状 8192×4096；口径无歧义），以及
+  占 384.60 GB/s 的百分比（分子=权重字节、单格式口径，可横向引用但须注明是带宽占比而非格式排名）。
+- `lmhead_prune_T1 = 73.96 GB/s`，但必须带分母说明「分子 = PlaneA 粗索引 230,440,960 B（15,520 tiles × 8 sb × 1856 B）」；
+  不含 Stage2 精确阶段 HBM 流量。
+- `fdec_int8tc_d256_m1/m4` 的 GB/s 只能写成「**唯一 KV 字节口径**」的读数（分子定义见 §4.2），不得称为设备带宽利用率。
+- 本表/JSON 中 IQ4_NL 的 gemv/mmvq 数值（权重字节口径，明确是慢路径）。
+
+**必须标「口径待定」或改写的数：**
+
+- `fattn_q8_d256_rewrite = 4.54 GB/s`、`fattn_q8_d128_port = 19.36 GB/s`：按唯一 KV 字节计，
+  实际 HBM 流量因每 (token, head) CTA 重复读 KV 而大得多；d256 的「实际约 570 GB/s」是重复流量估算，
+  **未用计数器实测**，只能标「口径待定」，不能作为验收带宽读数。
+- 任何「占峰值 99%」而未写分母是 384.60 的表述；**379/375 = 101% 这类混口径数字一律不得出现**
+  （gemv_f32 相对 triad 375 的 101% 不是有效指标）。
+- 任何把 384 与 375 并列比较、或把其他卡（如 2080 Ti 616 GB/s）与 T10 数字混算的地方。
+- 量化 GEMV 的 GB/s 横向对比（如 100 vs 186）——应改报同一 33,554,432 MAC 形状下的 ms 或 ps/elem，
+  并注明「没有一个量化 GEMV 打满带宽，瓶颈在内层解码循环」。
+- `PORTING.md` §4 表格与 JSON 不一致时，表格作废，以 JSON 为准。
+
+## 5. head-dim 256 处理方式与未支持项
+
+- **d256 处理**：shale `fattn_q8_sm75` 的移植路径只取 `D=128` 实例（`fattn_q8_sm75.cu`）；
+  目标模型 head_dim=256 由独立的 `fattn_q8_d256.cu`（Apache-2.0，自写照配方重写）实现，
+  使用 int8 Q 量化 + `__dp4a` QK + fp32 PV + 8-warp 在线 softmax 合并；未复制 shale 的 d256 模板代码。
+- **T10 硬件约束**：无 bf16 Tensor Core、无 cp.async、无 `mma.sync.m16n8k16/32`；
+  fattn 移植路径用 `mma.m16n8k8.f32.f16`，fdec 用 `mma.m8n8k16.{s8,u8}.s8.s32`（IMMA.8816），d256 重写用 dp4a。
+- **未支持清单**：
+  - `fattn_q8_sm75`: head-dim 64（返回 false）、QSA 稀疏路径 `fattn_q8_qsa_sm75`（v0 返回 false）；
+  - `fdec_int8tc_sm75`: QSA 稀疏路径 v0 行为沿用上游返回 false（rows==1 等边界同上游）；
+  - `gemv_quant`/`dequant_row`/`mmvq`: 仅 Q8_0/Q4_0/Q4_K/Q5_K/Q6_K/**IQ4_NL**；其它 dtype（含 IQ3/IQ2/Q2_K 等）
+    抛 `Error{Unsupported}` 或返回 0；
+  - `lmhead_prune_sm75`: `is_soa` SoA 权重视图保留接口但 v0 未启用；仅 Q6_K 且 n_in==2048、n_out%16==0、T∈[1,8]；
+  - Q8_1 仅作激活块（`mmq_quantize_q8_1` / fdec 内部 Q8_1），不支持作为权重格式解码。
+
+## 6. fast-math 例外与逐位一致性的前提
+
+全树默认**不开 fast math**：顶层 CMake `option(PT10_FAST_MATH ... OFF)`，默认编译选项不含 `--use_fast_math`
+（仅当显式 `-DPT10_FAST_MATH=ON` 时 `cmake/Cuda75.cmake` 才加 `--use_fast_math`）。但 nvcc 默认 `-fmad=true`，
+因此逐位一致性依赖以下显式约束：
+
+1. `block_decode.hpp` 在 `__CUDA_ARCH__` 下把每个乘/加/减写成 `__fmul_rn` / `__fadd_rn` / `__fsub_rn`，
+   禁止 FMA 收缩；CPU 侧测试（`tests/kernels/CMakeLists.txt`）用 `-ffp-contract=off` 编译，
+   所以 `dequant_row` 的 GPU 输出与 CPU 参考、独立 Python 锚点逐位一致。
+2. `dot_f32`/`gemv_*`/`mmvq` 的累加显式使用 `fmaf`，不依赖编译器收缩。
+3. **全树唯一的 fast-math 例外**：`src/kernels/fdec_int8tc_sm75.cu:12` 在包含
+   `q8_1_finite.hpp` 前 `#define STRATA_Q81_FASTMATH_DIV 1`，使该翻译单元的 `q81_div()` 发出内联 PTX
+   `div.full.f32`（快速全范围除法，**最多 2 ULP**），以复现上游在 `--use_fast_math` 下生成的 Q8_1 量化码；
+   影响范围仅限 **fdec 内核路径内部的 Q8_1 激活量化**（`q8_1_quant` 在边界点可能比 IEEE 除法差 1 个量化台阶，
+   上游统计约 10^6 个元素 1 次）。`lmhead_prune_sm75.cu` 包含同一头文件但**未**定义该宏 → 使用 IEEE `a / b`；
+   `mmq_gemv.cu` 的 `quantize_q8_1_kernel` 是独立实现（`amax/127`、`1/d`），走 IEEE 除法。
+   该例外不影响 `dequant_row` 逐位门与 fdec 的 rel_l2 门（实测 2.1–2.4e-3）。
+   （注：`q8_1_finite.hpp` 上游注释写的是 `STRATA_Q81_FASTMATH_DIV`；如需与上游宏名保持一致，改动只涉及
+   这一对宏名，不改变行为。）

@@ -94,6 +94,37 @@ bool read_all(int fd, void* buf, std::size_t n) {
   return true;
 }
 
+// 普通文件 fd 不能用 send/recv（ENOTSOCK），单独给 read/write 版本。
+bool fd_write_all(int fd, const void* buf, std::size_t n) {
+  const char* p = static_cast<const char*>(buf);
+  while (n > 0) {
+    const ssize_t w = ::write(fd, p, n);
+    if (w < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (w == 0) return false;
+    p += w;
+    n -= static_cast<std::size_t>(w);
+  }
+  return true;
+}
+
+bool fd_read_all(int fd, void* buf, std::size_t n) {
+  char* p = static_cast<char*>(buf);
+  while (n > 0) {
+    const ssize_t r = ::read(fd, p, n);
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (r == 0) return false;
+    p += r;
+    n -= static_cast<std::size_t>(r);
+  }
+  return true;
+}
+
 struct SockAddrSpec {
   bool unix_sock = true;
   std::string path;       // unix
@@ -271,7 +302,7 @@ std::vector<unsigned char> file_rendezvous(const Topology& t, std::uint32_t my_r
     const std::string tmp = path + ".tmp" + std::to_string(::getpid());
     const int fd = ::open(tmp.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
     if (fd < 0) fail("file rendezvous open failed", tmp + ": " + std::strerror(errno));
-    const bool ok = write_all(fd, my_blob, blob_bytes) && ::fsync(fd) == 0;
+    const bool ok = fd_write_all(fd, my_blob, blob_bytes) && ::fsync(fd) == 0;
     ::close(fd);
     if (!ok || ::rename(tmp.c_str(), path.c_str()) != 0) {
       fail("file rendezvous publish failed", path);
@@ -284,8 +315,8 @@ std::vector<unsigned char> file_rendezvous(const Topology& t, std::uint32_t my_r
     while (true) {
       const int fd = ::open(path.c_str(), O_RDONLY);
       if (fd >= 0) {
-        const bool ok = read_all(fd, table.data() + static_cast<std::size_t>(r) * blob_bytes,
-                                 blob_bytes);
+        const bool ok = fd_read_all(fd, table.data() + static_cast<std::size_t>(r) * blob_bytes,
+                                    blob_bytes);
         ::close(fd);
         if (ok) break;
       }
@@ -592,6 +623,9 @@ std::unique_ptr<RankRuntime> RankRuntime::bootstrap(const Options& opts, DeviceA
   impl->pool_base = pool.data();
   impl->pool_bytes = pool.bytes();
   impl->data_bytes = impl->pool_bytes - detail::kFlagRegionBytes;
+  // cudaMalloc 出来的 pool 不保证清零：flags 区必须显式清零后任何集合通信才能调用。
+  detail::cuda_zero_pool_flags(impl->pool_base);
+  detail::cuda_reset_comm_state();
 
   // 2) 请求的模式
   bool want_host = (opts.collectives == Collectives::HostStaging) ||
@@ -723,12 +757,13 @@ void RankRuntime::allreduce_sum(DeviceBuffer& local) const {
 
   int chunk = 0;
   std::size_t need = 0;
+  // 双缓冲布局（parity = ar_seq&1）：每 parity 区 2*R*c 个 float，两个 parity -> 4*R*c。
   if (one_shot) {
-    need = static_cast<std::size_t>(m.tp) * bytes;
+    need = static_cast<std::size_t>(4) * m.tp * bytes;
   } else {
     chunk = (n + static_cast<int>(m.tp) - 1) / static_cast<int>(m.tp);
     chunk = (chunk + 3) & ~3;  // 16B 对齐，便于 float4/warp 合并访问
-    need = static_cast<std::size_t>(2) * m.tp * static_cast<std::size_t>(chunk) * 4;
+    need = static_cast<std::size_t>(4) * m.tp * static_cast<std::size_t>(chunk) * 4;
   }
   if (need > m.data_bytes) {
     throw Error(Error::Code::Capacity, "parallel: allreduce message exceeds exchange pool",

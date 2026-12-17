@@ -28,7 +28,10 @@ target_compile_features(pt10_api INTERFACE cxx_std_17)
 add_library(pt10_thirdparty INTERFACE)
 target_include_directories(pt10_thirdparty INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 
-set(PT10_AREAS arch tensor gguf kernels kv ple parallel model engine tokenizer server)
+# 按**依赖方向**排序：被 `target_link_libraries` 引用的 target 必须已定义，否则
+# `if(TARGET x)` 在定义前永远为假。看板 M-74/M-75：pt10_arch 要 PUBLIC 链 pt10_gguf
+# （profile_builder.cpp / profile_gguf.cpp 调用 GgufFile 的 metadata 接口），所以 gguf 必须在 arch 前面。
+set(PT10_AREAS tensor gguf arch kernels kv ple parallel model engine tokenizer server)
 foreach(area IN LISTS PT10_AREAS)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/${area}/CMakeLists.txt)
     add_subdirectory(src/${area})

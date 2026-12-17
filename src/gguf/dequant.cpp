@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // provenance: shale (VecSzn / PolyStrata) engine/include/strata/artifact/dequant.hpp @ a8dc9f388181be32e863747226e333b640d8c99a
 //
-// 块量化解码器（CPU 参考实现）。Q8_0 / Q4_0 / Q4_K / Q5_K / Q6_K / IQ4_NL 的块布局与
+// 块量化解码器（CPU 参考实现）。Q8_0 / Q4_K / Q5_K / Q6_K / IQ4_NL 的块布局与
 // 标度公式转写自 shale 的 dequant.hpp（其自身转写自 ggml-quants.c @ 3cf03257）；
 // 超块里 6-bit scale/min 的打包拆解（k_scale_min_k4）、Q5_K 第五位掩码每 64 元素左移 2 位、
 // Q6_K 的 d 在块尾，这些"凭记忆必错"的细节以 shale 转录为准，并在 tests/gguf 里与
@@ -52,16 +52,6 @@ void decode_block_q8_0(const std::uint8_t* block, float* out) {
   const float d = half_to_float(block);
   const std::int8_t* qs = reinterpret_cast<const std::int8_t*>(block + 2);
   for (int j = 0; j < 32; ++j) out[j] = static_cast<float>(qs[j]) * d;
-}
-
-// ---- Q4_0: 32 elements / 18 bytes = { fp16 d; uint8 qs[16] }，低半字节是 j，高半字节是 j+16 ----
-void decode_block_q4_0(const std::uint8_t* block, float* out) {
-  const float d = half_to_float(block);
-  const std::uint8_t* qs = block + 2;
-  for (int j = 0; j < 16; ++j) {
-    out[j] = static_cast<float>(static_cast<int>(qs[j] & 0x0Fu) - 8) * d;
-    out[j + 16] = static_cast<float>(static_cast<int>(qs[j] >> 4) - 8) * d;
-  }
 }
 
 // ---- Q4_K: 256 elements / 144 bytes = { fp16 d; fp16 dmin; uint8 scales[12]; uint8 qs[128] } ----
@@ -164,7 +154,6 @@ void decode_block_iq4_nl(const std::uint8_t* block, float* out) {
 
 bool ggml_type_decodable(std::uint32_t ggml_type) {
   switch (ggml_type) {
-    case 2:   // Q4_0
     case 8:   // Q8_0
     case 12:  // Q4_K
     case 13:  // Q5_K
@@ -178,9 +167,6 @@ bool ggml_type_decodable(std::uint32_t ggml_type) {
 
 void decode_block(std::uint32_t ggml_type, const std::uint8_t* block, float* out) {
   switch (ggml_type) {
-    case 2:
-      decode_block_q4_0(block, out);
-      return;
     case 8:
       decode_block_q8_0(block, out);
       return;

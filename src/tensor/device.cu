@@ -153,6 +153,7 @@ void copy(const void* src, DeviceBuffer& dst, CopyKind kind) {
 }
 
 void copy(const DeviceBuffer& src, void* dst, CopyKind kind) {
+  (void)kind;
   check_cuda(cudaMemcpy(dst, src.data(), src.bytes(), cudaMemcpyDeviceToHost), "copy D2H");
 }
 

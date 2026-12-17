@@ -199,6 +199,56 @@ int main() {
   CHECK(p.experts_on_layer(0) == 0);
   CHECK(p.experts_on_layer(1) == 32);
   CHECK(p.experts_on_layer(10) == 32);
+  // 合成源未提供 hc_count/hc_lowrank => 缺失即 0，has_hc() 为假。
+  CHECK(p.hc_count == 0);
+  CHECK(p.hc_lowrank == 0);
+  CHECK(!p.has_hc());
+
+  // ---- HC 字段（T-12）----
+  // 键名与 NInfer gguf_native.cpp:151-152 一致：
+  // qwen4exp.hyper_connection.count=4 / qwen4exp.hyper_connection.low_rank=hidden/8。
+  {
+    MemorySource hc = make_moe_source();
+    hc.i64s["qwen4exp.hyper_connection.count"] = 4;
+    hc.i64s["qwen4exp.hyper_connection.low_rank"] = 256;  // hidden=2048 => hidden/8
+    const Profile hp = build_profile_from(hc);
+    CHECK(hp.hc_count == 4);
+    CHECK(hp.hc_lowrank == 256);
+    CHECK(hp.has_hc());
+    // 只加字段，不加 TensorRole：Profile 几何与其他字段不受影响。
+    CHECK(hp.n_layers == p.n_layers);
+    CHECK(hp.hidden == 2048);
+  }
+  // 与 NInfer 校验不一致的值不抛错，如实填入，由下游按 has_hc() 自决。
+  {
+    MemorySource odd = make_moe_source();
+    odd.i64s["qwen4exp.hyper_connection.count"] = 3;
+    odd.i64s["qwen4exp.hyper_connection.low_rank"] = 17;  // != hidden/8
+    const Profile op = build_profile_from(odd);
+    CHECK(op.hc_count == 3);
+    CHECK(op.hc_lowrank == 17);
+    CHECK(op.has_hc());
+  }
+  // 旧内部名（无 hyper_connection. 路径）不是 GGUF 键，不应被误读。
+  {
+    MemorySource legacy = make_moe_source();
+    legacy.i64s["qwen4exp.hc_count"] = 4;
+    legacy.i64s["qwen4exp.hc_lowrank"] = 256;
+    const Profile lp = build_profile_from(legacy);
+    CHECK(!lp.has_hc());
+    // 看板 M-82：除了 has_hc()，显式断言两个字段本身没被旧键名填上。
+    CHECK(lp.hc_count == 0);
+    CHECK(lp.hc_lowrank == 0);
+  }
+  // 只给 hyper_connection.count 不给 low_rank（或反之）也不抛错。
+  {
+    MemorySource partial = make_moe_source();
+    partial.i64s["qwen4exp.hyper_connection.count"] = 4;
+    const Profile pp = build_profile_from(partial);
+    CHECK(pp.hc_count == 4);
+    CHECK(pp.hc_lowrank == 0);
+    CHECK(pp.has_hc());
+  }
 
   // ---- 晚绑定的默认 kind / dense ----
   MemorySource dense = make_moe_source();
@@ -240,6 +290,37 @@ int main() {
     threw_ple_range = e.code() == Error::Code::Contract;
   }
   CHECK(threw_ple_range);
+
+  // recurrent_layers 数组比 block_count 短时必须抛错，不能静默把缺失层当 FullAttn
+  //（上游 gguf_native.cpp:108 同一情况也是 missing()）。
+  bool threw_short_recurrent = false;
+  try {
+    MemorySource short_recurrent = make_moe_source();
+    // 合成源有 11 层；只给前 8 个标记，剩下 3 层无定义。
+    short_recurrent.i64_arrays["qwen4exp.attention.recurrent_layers"] = {1, 1, 1, 0, 1, 1, 1, 0};
+    (void)build_profile_from(short_recurrent);
+  } catch (const Error& e) {
+    threw_short_recurrent = e.code() == Error::Code::Contract;
+  }
+  CHECK(threw_short_recurrent);
+
+  // 数组长度等于 n_layers 仍然正常（边界），多长的尾巴不影响前 n_layers 层。
+  bool short_recurrent_ok = true;
+  try {
+    MemorySource exact = make_moe_source();
+    exact.i64_arrays["qwen4exp.attention.recurrent_layers"] = {1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1};
+    const Profile ep = build_profile_from(exact);
+    CHECK(ep.layer_kinds.size() == ep.n_layers);
+    CHECK(ep.layer_kinds[3] == LayerKind::FullAttn);
+    MemorySource longer = make_moe_source();
+    longer.i64_arrays["qwen4exp.attention.recurrent_layers"] = {1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 0};
+    const Profile lp2 = build_profile_from(longer);
+    CHECK(lp2.layer_kinds.size() == lp2.n_layers);
+    CHECK(lp2.layer_kinds[0] == LayerKind::LinearAttn);
+  } catch (const Error&) {
+    short_recurrent_ok = false;
+  }
+  CHECK(short_recurrent_ok);
 
   // ---- 工厂与命名 ----
   auto moe = create_adapter(ModelKind::Qwen4ExpMoE);

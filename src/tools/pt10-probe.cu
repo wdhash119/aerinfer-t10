@@ -85,6 +85,7 @@ const char* dt_name(DType dt) {
     case DType::Q4_K: return "Q4_K";
     case DType::Q5_K: return "Q5_K";
     case DType::Q6_K: return "Q6_K";
+    case DType::IQ4_NL: return "IQ4_NL";
     default: return "?";
   }
 }
@@ -119,7 +120,7 @@ int main(int argc, char** argv) {
   ck(cudaMalloc(&bw_sink, 512 * sizeof(float)), "malloc sink");
   const double bw_ms = run_read_bw_kernel(bw_buf, bw_bytes, bw_sink, 5, nullptr);
   const double peak_gbps = (double)bw_bytes / (bw_ms * 1e6);
-  // 取多轮中位更稳：再测 3 轮取最小 ms（最大 GB/s）
+  // 稳定性对照：再测 3 轮（每轮 10 iters 均值）取最小 ms（最大 GB/s），记为 peak_best_gbps；pct 分母仍用上面的 mean-of-5
   double best_ms = bw_ms;
   for (int r = 0; r < 3; ++r) best_ms = std::min(best_ms, run_read_bw_kernel(bw_buf, bw_bytes, bw_sink, 10, nullptr));
   const double peak_best_gbps = (double)bw_bytes / (best_ms * 1e6);
@@ -169,7 +170,7 @@ int main(int argc, char** argv) {
   }
 
   // ---- 4) gemv_quant / mmvq（每种量化 dtype）----
-  const DType dts[] = {DType::Q8_0, DType::Q4_0, DType::Q4_K, DType::Q5_K, DType::Q6_K};
+  const DType dts[] = {DType::Q8_0, DType::Q4_0, DType::Q4_K, DType::Q5_K, DType::Q6_K, DType::IQ4_NL};
   const long long rows = 8192, cols = 4096;
   for (DType dt : dts) {
     const long long be = gemv_block_elements(dt);
@@ -212,8 +213,8 @@ int main(int argc, char** argv) {
   {
     struct Cfg { int dim, n_head, kv_heads, n, pos; const char* name; };
     const Cfg cfgs[] = {
-        {256, 32, 8, 1, 4096, "fdec_int8tc_d256_m1"},
         {256, 32, 8, 4, 4096, "fdec_int8tc_d256_m4"},
+        {256, 32, 8, 1, 4096, "fdec_int8tc_d256_m1"},
     };
     for (const Cfg& c : cfgs) {
       const int rows = c.pos + c.n;
@@ -288,6 +289,34 @@ int main(int argc, char** argv) {
       ck(cudaFree(dkc), "f"); ck(cudaFree(dvc), "f"); ck(cudaFree(dks), "f"); ck(cudaFree(dvs), "f");
       ck(cudaFree(dq), "f"); ck(cudaFree(dout), "f");
     }
+  }
+
+
+  // ---- 7) lmhead_prune_sm75（shale MIT 移植，Q6_K output.weight，V=248320, n_in=2048）----
+  {
+    const int n_out = 248320;
+    const int n_in = 2048;
+    const int n_sb = n_in / 256;
+    const std::size_t wbytes = (std::size_t)n_out * n_sb * 210;
+    void* dw = nullptr;
+    ck(cudaMalloc(&dw, wbytes), "lmhead w");
+    ck(cudaMemset(dw, 0x11, wbytes), "lmhead z");
+    LmHeadPruneSm75State st{};
+    if (lmhead_prune_sm75_available() && lmhead_prune_sm75_init(&st, dw, n_out, n_in, nullptr)) {
+      const int T = 1;
+      float* dh = nullptr;
+      Likeliest* dp = nullptr;
+      ck(cudaMalloc(&dh, (size_t)T * n_in * sizeof(float)), "lmhead h");
+      ck(cudaMemset(dh, 0x3c, (size_t)T * n_in * sizeof(float)), "lmhead hz");
+      ck(cudaMalloc(&dp, (size_t)T * sizeof(Likeliest)), "lmhead p");
+      const double ms = time_ms([&] { lmhead_prune_sm75_picks(&st, dh, dp, T, nullptr); }, 3, iters);
+      const int n_tiles = (n_out + 15) / 16;
+      const double bytes = (double)n_tiles * (double)n_sb * 1856.0;  // PlaneA 粗索引流量
+      add_entry("lmhead_prune_T1", "Q6_K", bytes, ms);
+      ck(cudaFree(dh), "f"); ck(cudaFree(dp), "f");
+      lmhead_prune_sm75_destroy(&st);
+    }
+    ck(cudaFree(dw), "f");
   }
 
   size_t free_after = 0, total_after = 0;

@@ -19,6 +19,10 @@ constexpr std::uint32_t kBlobMagic = 0x50545450u;
 bool cuda_export_pool(void* pool_base, int device_id, bool want_ipc,
                       unsigned char blob[kRdzvBlobBytes]);
 
+// 新 pool 建立时必须先把 flags 区清零（cudaMalloc 不保证零初始化），并复位进程内累计计数。
+void cuda_zero_pool_flags(void* pool_base);
+void cuda_reset_comm_state();
+
 struct OpenedPeers {
   bool p2p_ok = false;
   void* pool[kMaxRanks] = {};   // 各 global rank 的 pool 基址（本进程映射），self 为本地指针

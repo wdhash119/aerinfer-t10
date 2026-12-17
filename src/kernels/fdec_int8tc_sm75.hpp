@@ -4,6 +4,8 @@
 // sm_75 (Turing) 原生 mma.sync.aligned.m8n8k16.{s8,u8}.s8.s32 + ldmatrix 的 Q8_0 Flash-Decode。
 // head_dim ∈ {64, 128, 256}，gqa_ratio ∈ {1, 2, 4, 8}；接口适配 pt10::kernels（KvQ8 / Likeliest）。
 // T10 支持 IMMA.8816（m8n8k16），不支持 m16n8k16/32（sm_80+）与 bf16 Tensor Core。
+// w-kernel 移植修正：1tile kernel Phase 3 的 l_loc 归约原用 full-mask __shfl_xor_sync，在 m_new<=-1e30f
+// 的 lane-group（如 nq = M*G < 8 时的空行）会 warp 分歧死锁；已改用 __activemask()（见 .cu 行内注释）。
 #pragma once
 
 #include <cstddef>

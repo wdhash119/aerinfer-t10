@@ -13,8 +13,16 @@ namespace pt10::kernels {
 
 struct Likeliest;
 
+struct LmHeadPruneSm75GraphEntry {
+  int T = 0;
+  const float* h_ptr = nullptr;
+  void* picks_ptr = nullptr;
+  void* graph_exec = nullptr;
+};
+
 struct LmHeadPruneSm75State {
   bool ready = false;
+  bool is_soa = false;
   int n_out = 0;
   int n_in = 0;
   int n_sb = 0;
@@ -26,6 +34,8 @@ struct LmHeadPruneSm75State {
   void* d_ws = nullptr;
   void* d_ub = nullptr;
   void* d_surv = nullptr;
+  LmHeadPruneSm75GraphEntry graphs[16] = {};
+  int n_graphs = 0;
 };
 
 /// 是否可用（仅 sm_75 且未被环境变量 STRATA_LMHEAD_PRUNE_SM75=0 关闭）。
@@ -33,6 +43,9 @@ bool lmhead_prune_sm75_available();
 
 /// 从只读 Q6_K output.weight（n_out × n_in）构建粗索引并分配工作区。成功返回 true。
 bool lmhead_prune_sm75_init(LmHeadPruneSm75State* st, const void* output_q6k, int n_out, int n_in, void* stream);
+
+/// 切换 SoA 权重视图（v0 未启用，保留上游接口）。
+void lmhead_prune_sm75_set_soa(LmHeadPruneSm75State* st, bool on);
 
 /// 释放 init 分配的设备内存。
 void lmhead_prune_sm75_destroy(LmHeadPruneSm75State* st);

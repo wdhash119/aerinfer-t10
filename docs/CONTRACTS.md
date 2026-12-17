@@ -40,7 +40,11 @@ worker 只能改自己 ownedScope 内的文件。公共头确实需要变更时�
 
 `include/pt10/types.hpp` 与 `include/pt10/tensor.hpp` 声明的自由函数（`to_string(DType)`、`dtype_from_name`、`dtype_is_block_quantized`、`dtype_is_floating`、`dtype_block_elements`、`dtype_block_bytes`、`dtype_row_bytes`、`Shape::nelement`、`slice_rows*`、`f16_to_f32` / `f32_to_f16`）**只由 `src/tensor/dtype.cpp` 与 `src/tensor/tensor.cpp` 实现**（owner: w-loader）。`src/arch/` 只实现 `arch.hpp` 声明的符号，不得再定义上面任何一个；`arch::to_string(ModelKind/LayerKind/TensorRole)` 在 `pt10::arch` 命名空间内，不冲突。各域是独立静态库，重复定义在最终链接才会爆，所以必须现在就不重复。
 
-**2026-12-17 14:05 追加**：`DType` 新增 `IQ4_NL`（32 元素/18 字节，f16 scale + 16 字节 nibble 索引，值 = `d * kvalues_iq4nl[nibble]`）。依据：真实 text 权重的 `token_embd.weight` 就是 IQ4_NL（0.474 GiB），不加则词嵌入无法解码。块几何、名字 `"IQ4_NL"`、`dtype_is_block_quantized=true` 归 `src/tensor/dtype.cpp` 实现（owner: w-loader）。**新增枚举值后，各域对 `DType` 做穷举 switch 的地方必须同步**（缺 default 会出 `-Wswitch`）。
+**2026-12-17 14:05 追加**：`DType` 新增 `IQ4_NL`（32 元素/18 字节，f16 scale + 16 字节 nibble 索引，值 = `d * kvalues_iq4nl[nibble]`）。依据：真实 text 权重的 `token_embd.weight` 就是 IQ4_NL，不加则词嵌入无法解码。块几何、名字 `"IQ4_NL"`、`dtype_is_block_quantized=true` 归 `src/tensor/dtype.cpp` 实现（owner: w-loader）。**新增枚举值后，各域对 `DType` 做穷举 switch 的地方必须同步**（缺 default 会出 `-Wswitch`）。
+
+**2026-12-17 17:40 追加（维度约定，勘误）**：`Shape::dims[0]` 恒等于 GGUF `ne[0]`（每行元素数），`dims[1]` 是行数；`slice_rows*` 的行轴是 `dims[1]`（1D 张量视为 1 行），行跨距 = `dtype_row_bytes(dtype, dims[0])`，与 `TensorInfo::n_bytes` 同口径（`src/gguf/gguf_file.cpp`）。冻结头 `include/pt10/tensor.hpp` 的 `Shape` 与 `slice_rows*` 注释已同步补上这条约定。此前 `src/tensor/tensor.cpp` 的实现把行轴与行跨距两个维度都用反了（T-5 / w-loader2 核实并修复），会静默切错非方阵张量。
+
+> **勘误（2026-12-17 14:35，verifier-loader 独立复算）**：本条原文与 commit `524eef7` 把 `token_embd.weight` 的 IQ4_NL 体积写成 **0.474 GiB，是错的**。正确值是 **0.266 GiB**（286,064,640 B = 248320×2048 ÷ 32 元素/块 × 18 B/块）。0.474 GiB 是把「字节数」当成了「元素数」（508,559,360 个元素 × 1 B）。verifier-loader 的 911 条张量目录与 pt10 dump 逐行全等，`data_offset + Σn_bytes == file_size` 严格闭合，dtype 分布自算全等。
 
 ## 二·三 主机资源纪律（2026-12-17 13:40 修订，硬约束）
 
@@ -94,7 +98,7 @@ worker 只能改自己 ownedScope 内的文件。公共头确实需要变更时�
 | `arch.hpp` | `ModelKind`、`Profile`、`profile_from_gguf`、kind 工厂 |
 | `kv.hpp` | 分页 KV、`KvFormat`、`KvCodec` 接口 |
 | `ple.hpp` | PLE 表 mmap、驻留策略、GPU 查询句柄 |
-| `parallel.hpp` | `Topology`、`RankContext`、`ShardPlan`、集合通信接口 |
+| `parallel.hpp` | `Topology`、`RankRuntime`、`ShardPlan`、集合通信接口 |
 | `engine.hpp` | `EngineConfig`/`Engine`、`SamplingParams`、`TokenSink`、`Usage` |
 | `tokenizer.hpp` | 分词器与 chat template 接口 |
 | `api.hpp` | HTTP 路由、SSE 事件、OpenAI/Anthropic DTO |

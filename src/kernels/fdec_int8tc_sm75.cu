@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // provenance: shale (VecSzn / PolyStrata) engine/src/poly/fdec_int8tc_sm75.cu @ a8dc9f388181be32e863747226e333b640d8c99a
 // 移植说明（w-kernel）：namespace strata::poly -> pt10::kernels；Kvq8 -> KvQ8；模块头换成 pt10 私有头；
+// 语义修正 1 处（见 1tile kernel Phase 3：full-mask __shfl_xor_sync -> __activemask()，修复上游分歧死锁）；
 // 其余内核与主机调度逻辑保持上游语义（仅做符号适配）。上游 q8_1_finite 辅助已一并移植到 src/kernels/q8_1_finite.hpp。
 // src/poly/fdec_int8tc_sm75.cu - Shale v0.3 Architecture 4:
 //   sm_75 Native mma.sync.aligned.m8n8k16.row.col.s32.{s8,u8}.s8.s32 + ldmatrix Q8_0 Flash-Decode
@@ -491,8 +492,11 @@ fdec_int8tc_1tile_kernel(
                 p10 = exp2f(s10 - m_new);
                 p11 = exp2f(s11 - m_new);
                 float l_loc = (p00 + p01) + (p10 + p11);
-                l_loc += __shfl_xor_sync(0xffffffffu, l_loc, 1);
-                l_loc += __shfl_xor_sync(0xffffffffu, l_loc, 2);
+                // 移植修正（w-kernel）：m_new <= -1e30f 的 lane-group（如 M*G < 8 时的空行）不进入本分支，
+                // 用 activemask 代替 full mask，避免上游 a8dc9f3 在此处的 warp 分歧死锁（4-lane 组内分支一致）。
+                const unsigned active_mask = __activemask();
+                l_loc += __shfl_xor_sync(active_mask, l_loc, 1);
+                l_loc += __shfl_xor_sync(active_mask, l_loc, 2);
                 l_acc = l_acc * alpha + l_loc;
                 m_acc = m_new;
 #pragma unroll

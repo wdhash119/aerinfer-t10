@@ -78,27 +78,27 @@ Topology parse_topology(const std::string& text, std::uint32_t n_devices) {
     lead.push_back(head[pos++]);
   }
   if (head.compare(pos, 2, "tp") == 0) {
+    // 形式：[<tp>]tp[<pp>]pp 或 tp<tp> 或 <tp>tp
     pos += 2;
-    std::string after;
+    std::string mid;
     while (pos < head.size() && std::isdigit(static_cast<unsigned char>(head[pos]))) {
-      after.push_back(head[pos++]);
+      mid.push_back(head[pos++]);
     }
-    if (lead.empty() && after.empty()) bad(text, "missing tp degree");
-    if (!lead.empty() && !after.empty() && lead != after) {
-      bad(text, "conflicting tp degrees \"" + lead + "\" and \"" + after + "\"");
-    }
-    tp = parse_u32(text, after.empty() ? lead : after);
     if (head.compare(pos, 2, "pp") == 0) {
       pos += 2;
-      std::string p;
-      while (pos < head.size() && std::isdigit(static_cast<unsigned char>(head[pos]))) {
-        p.push_back(head[pos++]);
-      }
-      if (p.empty()) bad(text, "missing pp degree");
-      pp = parse_u32(text, p);
+      if (pos != head.size()) bad(text, "trailing characters after pp");
+      if (lead.empty() || mid.empty()) bad(text, "expected <tp>tp<pp>pp");
+      tp = parse_u32(text, lead);
+      pp = parse_u32(text, mid);
       pp_set = true;
+    } else {
+      if (pos != head.size()) bad(text, "trailing characters in topology head");
+      if (lead.empty() && mid.empty()) bad(text, "missing tp degree");
+      if (!lead.empty() && !mid.empty() && lead != mid) {
+        bad(text, "conflicting tp degrees \"" + lead + "\" and \"" + mid + "\"");
+      }
+      tp = parse_u32(text, mid.empty() ? lead : mid);
     }
-    if (pos != head.size()) bad(text, "trailing characters in topology head");
   } else if (lead.empty() && head.compare(0, 2, "pp") == 0) {
     pos = 2;
     std::string p;

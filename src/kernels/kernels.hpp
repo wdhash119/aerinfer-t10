@@ -1,38 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
-// prototype-t10 内核层伞头：本域自有内核声明 + shale 移植内核的公共类型。
+// prototype-t10 内核层伞头：本域自有内核声明 + 移植内核的公共类型（后者在别处）。
 // 移植来的声明在各自 hpp 里（fdec_int8tc_sm75.hpp / fattn_q8_sm75.hpp / lmhead_prune_sm75.hpp），
-// 本头在末尾 include 它们；KvQ8 / Likeliest 移植自 shale 的 strata/poly/kernels.hpp（MIT）。
+// 本头在末尾 include 它们；shale 移植的 KvQ8 / Likeliest（MIT）在同目录 shale_types.hpp，
+// 本头 include 它，消费者无需改 include。
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
 
 #include "pt10/types.hpp"
+#include "shale_types.hpp"
 
 namespace pt10::kernels {
-
-// ---------------------------------------------------------------------------
-// provenance: shale (VecSzn / PolyStrata) engine/include/strata/poly/kernels.hpp @ a8dc9f388181be32e863747226e333b640d8c99a
-// Kvq8 -> KvQ8：Q8_0 KV 缓存视图（codes/scales 行主，rs/ss 为行距覆盖，h_*/c_* 为 UVA host / cold 影子）。
-// ---------------------------------------------------------------------------
-struct KvQ8 {
-  const int8_t* codes = nullptr;
-  const uint16_t* scales = nullptr;
-  std::size_t rs = 0;  ///< 0: 用 kv_heads * dim
-  std::size_t ss = 0;  ///< 0: 用 rs / 32
-  const int8_t* h_codes = nullptr;
-  const uint16_t* h_scales = nullptr;
-  std::size_t h_rs = 0;
-  std::size_t h_ss = 0;
-  const int8_t* c_codes = nullptr;
-  const uint16_t* c_scales = nullptr;
-};
-
-// provenance: shale engine/include/strata/poly/kernels.hpp @ a8dc9f3（Likeliest）
-struct Likeliest {
-  std::int32_t token;
-  float prob;
-};
 
 // ---------------------------------------------------------------------------
 // 自写：点积与解码 GEMV（B=1 decode 主力路径，直接读 GGUF 块，不 repack）。
@@ -47,11 +26,11 @@ void dot_f32(const float* a, const float* b, std::int64_t n, float* out, void* s
 void gemv_f32(const float* w, const float* x, std::int64_t rows, std::int64_t cols, float* y,
               void* stream = nullptr);
 
-/// 量化 GEMV：权重按 GGUF 块直读，x 为 fp32。dtype ∈ {Q8_0, Q4_0, Q4_K, Q5_K, Q6_K}。
+/// 量化 GEMV：权重按 GGUF 块直读，x 为 fp32。dtype ∈ {Q8_0, Q4_0, Q4_K, Q5_K, Q6_K, IQ4_NL}。
 void gemv_quant(const void* w, DType dtype, std::int64_t rows, std::int64_t cols, const float* x, float* y,
                 void* stream = nullptr);
 
-/// 整块反量化成 fp32（n 个元素，dtype ∈ {Q8_0,Q4_0,Q4_K,Q5_K,Q6_K}），供 CPU/GPU 逐位对拍。
+/// 整块反量化成 fp32（n 个元素，dtype ∈ {Q8_0,Q4_0,Q4_K,Q5_K,Q6_K,IQ4_NL}），供 CPU/GPU 逐位对拍。
 void dequant_row(const void* w, DType dtype, std::int64_t n, float* out, void* stream = nullptr);
 
 /// 该 dtype 每块字节数（GGUF 原生）；不支持返回 0。

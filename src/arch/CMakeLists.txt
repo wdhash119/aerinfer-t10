@@ -26,4 +26,16 @@ add_library(pt10_arch STATIC ${PT10_ARCH_SOURCES_EXISTING})
 target_link_libraries(pt10_arch PUBLIC pt10_api)
 target_include_directories(pt10_arch PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
+# Profile 构建与 GgufFile 适配器调用 pt10::GgufFile 的 metadata 接口（architecture /
+# model_name / has / get_string / get_i64 / get_f32 / get_bool / get_string_array /
+# get_i32_array），必须 PUBLIC 链上 pt10_gguf；否则任何只链 pt10_arch 的新消费者都链接
+# 失败（看板 M-74/M-75：远程 `nm -C --undefined-only libpt10_arch.a` 实测 9 个未定义符号，
+# 今天靠 tests/*/gguf_link_stubs.cpp 掩盖）。根 CMakeLists.txt 已把 gguf 排在 arch 前，
+# 保证本处 if(TARGET) 能为真。gguf 域未落盘时（部分同步的副本）仍走下面的桩分支。
+if(TARGET pt10_gguf)
+  target_link_libraries(pt10_arch PUBLIC pt10_gguf)
+else()
+  message(STATUS "pt10_gguf 未就绪：pt10_arch 的 GgufFile 符号由 tests/*/gguf_link_stubs.cpp 提供")
+endif()
+
 # 域内私有头随库导出（src/model 等需要 MetadataSource 接口时只链 pt10_arch 即可）。

@@ -66,6 +66,15 @@ Profile build_profile_from(const MetadataSource& src) {
   p.hidden = u32(req_i64(src, "embedding_length"));
   p.context_train = u32(req_i64(src, "context_length"));
 
+  // ---- hyper-connection（HC）几何 ----
+  // GGUF 键位依据 ninfer-t10/src/models/qwen4_exp/load/gguf_native.cpp:151-152
+  // （"hc_count" <- hyper_connection.count、"hc_lowrank" <- hyper_connection.low_rank，
+  // 前缀由 opt_i64 拼成 qwen4exp.*；实测真实 bundle 正是这两个键）。
+  // 键缺失时留 0（= 不带 HC），不硬编默认值；读到与 NInfer 校验不符的值
+  // （hc_lowrank != hidden/8 或 hc_count != 4）也不抛错，如实填入让下游按 has_hc() 判断。
+  p.hc_count = u32(opt_i64(src, "hyper_connection.count", 0));
+  p.hc_lowrank = u32(opt_i64(src, "hyper_connection.low_rank", 0));
+
   // vocab：优先 qwen4exp.vocab_size，缺省回落分词表长度。
   if (src.has(std::string(kPrefix) + "vocab_size")) {
     p.vocab = u32(src.get_i64(std::string(kPrefix) + "vocab_size", 0));
@@ -172,8 +181,16 @@ Profile build_profile_from(const MetadataSource& src) {
   if (src.has(std::string(kPrefix) + "attention.recurrent_layers")) {
     // GgufFile 没有 bool 数组读取接口；用 i64 数组近似（GGUF bool 存 0/1）。
     const auto recurrent = src.get_i64_array(std::string(kPrefix) + "attention.recurrent_layers");
+    // 数组比 block_count 短时**抛错**，不静默按 FullAttn：上游对同一情况是 missing()
+    // （provenance: ninfer-t10/src/models/qwen4_exp/load/gguf_native.cpp:108
+    // `if (recurrent.size() < stored_layers) { missing(...); }`）。
+    // 真实 bundle 该数组长度 41 >= n_layers 40，本条只在数组被截断的异常 metadata 下触发。
+    if (recurrent.size() < p.n_layers) {
+      throw Error(Error::Code::Contract, "profile: attention.recurrent_layers shorter than block_count",
+                  std::to_string(recurrent.size()) + " < " + std::to_string(p.n_layers));
+    }
     for (std::uint32_t layer = 0; layer < p.n_layers; ++layer) {
-      const bool linear = layer < recurrent.size() && recurrent[layer] != 0;
+      const bool linear = recurrent[layer] != 0;
       p.layer_kinds.push_back(linear ? LayerKind::LinearAttn : LayerKind::FullAttn);
     }
   } else {

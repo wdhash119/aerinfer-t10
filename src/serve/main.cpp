@@ -174,9 +174,10 @@ int main(int argc, char** argv) {
   bool tok_set = false;
 #ifdef PT10_HAS_GGUF
   if (!gguf_path.empty()) {
+    // GgufFile::open 按值返回 GgufFile（include/pt10/gguf.hpp:55），不是指针；
+    // from_gguf 取 const GgufFile&，只读 vocab 并复制进 BpeTokenizer，GgufFile 生命周期到此为止。
     auto file = pt10::GgufFile::open(gguf_path);
-    // from_gguf 只读 vocab 并复制进 BpeTokenizer，GgufFile 生命周期到此为止。
-    std::shared_ptr<pt10::Tokenizer> shared_tok(pt10::Tokenizer::from_gguf(*file).release());
+    std::shared_ptr<pt10::Tokenizer> shared_tok(pt10::Tokenizer::from_gguf(file).release());
     server->set_tokenizer(shared_tok);
     std::fprintf(stderr, "tokenizer loaded from %s (vocab %zu)\n", gguf_path.c_str(),
                  shared_tok->vocab_size());

@@ -13,7 +13,9 @@
 #include <string>
 #include <vector>
 
+#include "gguf_test_util.hpp"
 #include "ple_internal.hpp"
+#include "pt10/gguf.hpp"
 #include "pt10/ple.hpp"
 
 namespace {
@@ -202,30 +204,56 @@ void test_synthetic() {
           "request HostMmapOnly -> effective HostMmapOnly");
   }
 
-  // PinnedHostUva 成功路径
+  // PinnedHostUva 成功路径。请求 512 B，但表行是 136 B：512 不是 136 的整数倍，
+  // 必须向下取整到 3*136 = 408 B，保证 pinned_bytes % entry_bytes == 0（尾部不留半行）。
   set_env("PT10_PLE_AVAIL_BYTES_OVERRIDE", nullptr);
   set_env("PT10_PLE_GPU_FREE_OVERRIDE", nullptr);
   {
     const std::size_t req = 512;
+    const std::size_t aligned = (req / 136) * 136;  // 408
+    check(aligned == 408, "floor_to_rows(512,136) == 408");
     t.request_residency(pt10::ple::Residency::PinnedHostUva, req);
     auto st = t.status();
     check(st.effective == pt10::ple::Residency::PinnedHostUva,
           "request PinnedHostUva succeeds on real host, note=" + st.degradation_note);
-    check(st.pinned_bytes == req, "pinned_bytes == request 512");
+    check(st.pinned_bytes == aligned,
+          "pinned_bytes == floor(512/136)*136 = " + std::to_string(aligned) + " (got " +
+              std::to_string(st.pinned_bytes) + ")");
+    check(st.pinned_bytes % t.entry_bytes() == 0,
+          "pinned_bytes is a whole number of table rows (entry_bytes=" +
+              std::to_string(t.entry_bytes()) + ", pinned=" +
+              std::to_string(st.pinned_bytes) + ")");
     check(st.mirrored_bytes == 0, "pinned path mirrored_bytes 0");
     check(t.device_readable_base() != nullptr, "pinned device_readable_base non-null");
     {
-      std::vector<std::uint8_t> back(136);
+      // 整行都可读：从设备基址按 pinned_bytes 拷回，与 host mmap 前缀逐字节一致。
+      std::vector<std::uint8_t> back(aligned);
       std::string err;
       const bool ok = pt10::ple::cuda_api::copy_d2h(
-          back.data(), t.device_readable_base(), 136, err);
-      check(ok, "copy_d2h from pinned device base ok: " + err);
-      check(std::memcmp(back.data(), t.host_base(), 136) == 0,
-            "pinned path row0 readable from device base equals host row0");
-      std::printf("[INFO] synthetic pinned: zero-copy=%d pinned_bytes=%zu\n",
-                  t.device_readable_base() == t.host_base() ? 1 : 0, st.pinned_bytes);
+          back.data(), t.device_readable_base(), aligned, err);
+      check(ok, "copy_d2h whole aligned prefix from pinned device base ok: " + err);
+      check(std::memcmp(back.data(), t.host_base(), aligned) == 0,
+            "pinned path prefix readable from device base equals host prefix");
+      std::printf("[INFO] synthetic pinned: zero-copy=%d pinned_bytes=%zu (requested %zu, "
+                  "entry=%u, %%entry=%zu)\n",
+                  t.device_readable_base() == t.host_base() ? 1 : 0, st.pinned_bytes, req,
+                  t.entry_bytes(), st.pinned_bytes % t.entry_bytes());
     }
-    check(t.pinned_bytes() == req, "accessor pinned_bytes");
+    check(t.pinned_bytes() == aligned, "accessor pinned_bytes");
+  }
+
+  // 半行请求（68 B < 136 B）必须整行取整为 0，直接拒绝驻留并说明原因，
+  // 不允许 pin 出不足一行的区域（否则 GPU 按行号取数会越界到未 pin 页）。
+  {
+    t.request_residency(pt10::ple::Residency::PinnedHostUva, 68);
+    auto st = t.status();
+    check(st.effective == pt10::ple::Residency::HostMmapOnly,
+          "sub-row pin request stays HostMmapOnly");
+    check(st.pinned_bytes == 0, "sub-row pin request pins 0 B");
+    check(st.degradation_note.find("smaller than one table row") != std::string::npos,
+          "sub-row pin note explains row granularity: " + st.degradation_note);
+    std::printf("[INFO] synthetic sub-row pin: effective=%s note='%s'\n",
+                pt10::ple::to_string(st.effective).c_str(), st.degradation_note.c_str());
   }
   // 释放再请求 HostMmapOnly
   t.request_residency(pt10::ple::Residency::HostMmapOnly, 0);
@@ -245,13 +273,17 @@ void test_synthetic() {
   }
   set_env("PT10_PLE_AVAIL_BYTES_OVERRIDE", nullptr);
 
-  // GpuMirrorPartial 成功路径：预算 2 行 = 272 B
+  // GpuMirrorPartial 成功路径：预算 300 B 不是 136 的整数倍 → 必须取整到 2 行 272 B。
   {
-    t.request_residency(pt10::ple::Residency::GpuMirrorPartial, 272);
+    t.request_residency(pt10::ple::Residency::GpuMirrorPartial, 300);
     auto st = t.status();
     check(st.effective == pt10::ple::Residency::GpuMirrorPartial,
           "request GpuMirrorPartial succeeds, note=" + st.degradation_note);
-    check(st.mirrored_bytes == 272, "mirrored_bytes == 272");
+    check(st.mirrored_bytes == 272,
+          "mirrored_bytes == floor(300/136)*136 = 272 (got " +
+              std::to_string(st.mirrored_bytes) + ")");
+    check(st.mirrored_bytes % t.entry_bytes() == 0,
+          "mirrored_bytes is a whole number of table rows");
     check(st.pinned_bytes == 0, "mirror path pinned_bytes 0");
     check(t.device_readable_base() != nullptr, "mirror device_readable_base non-null");
     // 从显存镜像读回前 136 B，和 host mmap 行 0 逐位一致。
@@ -303,7 +335,9 @@ void test_synthetic() {
   std::error_code ec;
   fs::remove(tmp, ec);
 
-  // open_from_bundle：目录扫描定位 *ple*.gguf + desc 交叉校验（不依赖 T-2 GgufBundle 句柄）。
+  // open_from_bundle：走真实 GgufBundle 句柄（GgufBundle::open -> find -> part_index ->
+  // parts()[i].path()）。表维度来自 per_layer_token_embd.weight 的真实形状，
+  // 不是 arch::PleDesc::table_rows/table_cols（真实 bundle 没有这两个键）。
   {
     const fs::path dir = fs::temp_directory_path() / "pt10_test_ple_bundle";
     fs::create_directories(dir, ec);
@@ -313,25 +347,69 @@ void test_synthetic() {
       out.write(reinterpret_cast<const char*>(bytes.data()),
                 static_cast<std::streamsize>(bytes.size()));
     }
+    // 先确认 bundle 侧确实能定位到该张量，并记下它给出的形状/字节数。
+    const pt10::GgufBundle bundle = pt10::GgufBundle::open(dir.string());
+    check(bundle.n_parts() == 1, "bundle has exactly 1 part (got " +
+                                     std::to_string(bundle.n_parts()) + ")");
+    const pt10::TensorInfo* ti = bundle.find("per_layer_token_embd.weight");
+    check(ti != nullptr, "bundle finds per_layer_token_embd.weight");
+    if (ti != nullptr) {
+      check(ti->part_index == 0, "table tensor part_index == 0");
+      check(ti->shape.dims.size() == 2 && ti->shape.dims[0] == kCols &&
+                ti->shape.dims[1] == kRows,
+            "catalog shape == {cols, rows} = {" + std::to_string(kCols) + ", " +
+                std::to_string(kRows) + "}");
+      check(ti->n_bytes == kRows * 136, "catalog n_bytes == rows*136");
+      check(bundle.parts()[static_cast<std::size_t>(ti->part_index)].path() ==
+                ple_file.string(),
+            "part_index -> parts()[i].path() resolves to the PLE file");
+    }
+
     pt10::arch::PleDesc desc;
     desc.enabled = true;
     desc.ngram_size = 3;
-    desc.table_rows = kRows;
-    desc.table_cols = kCols;
+    // 故意把 desc.table_rows/table_cols 留成 0：真实 bundle 的 text 分片没有这两个键，
+    // open_from_bundle 不得因此除零或误判，维度只能来自张量真实形状。
+    desc.table_rows = 0;
+    desc.table_cols = 0;
     pt10::ple::PleTable t2 = pt10::ple::PleTable::open_from_bundle(dir.string(), desc);
     check(t2.valid(), "open_from_bundle(dir) valid");
     check(t2.rows() == kRows && t2.columns() == kCols, "open_from_bundle dims");
+    check(t2.entry_bytes() == 136, "open_from_bundle entry_bytes 136");
     check(t2.ngram_size() == 3, "open_from_bundle ngram from desc");
-    // desc 与文件不符必须报 Contract
-    pt10::arch::PleDesc bad = desc;
-    bad.table_rows = kRows + 1;
-    bool threw = false;
+    check(t2.path() == ple_file.string(), "open_from_bundle path == PLE part path");
+
+    // desc 里给了与表文件一致的维度也允许（交叉校验通过）。
+    pt10::arch::PleDesc ok_desc = desc;
+    ok_desc.table_rows = kRows;
+    ok_desc.table_cols = kCols;
+    bool ok_threw = false;
     try {
-      (void)pt10::ple::PleTable::open_from_bundle(dir.string(), bad);
-    } catch (const pt10::Error& e) {
-      threw = (e.code() == pt10::Error::Code::Contract);
+      pt10::ple::PleTable t3 =
+          pt10::ple::PleTable::open_from_bundle(dir.string(), ok_desc);
+      check(t3.rows() == kRows && t3.columns() == kCols, "consistent desc dims accepted");
+    } catch (const pt10::Error&) {
+      ok_threw = true;
     }
-    check(threw, "open_from_bundle rejects mismatched desc.table_rows");
+    check(!ok_threw, "matching desc dims do not throw");
+
+    // bundle 里没有 PLE 张量 -> Io（不是 Contract，也不是除零）。
+    const fs::path empty_dir = fs::temp_directory_path() / "pt10_test_ple_no_table";
+    fs::create_directories(empty_dir, ec);
+    {
+      pt10test::GgufBuilder b;
+      b.add_tensor("blk.0.attn_q.weight", 8, {64, 2},
+                   std::vector<std::uint8_t>(2 * 2 * 34, 7));
+      b.write_to((empty_dir / "text-only.gguf").string());
+    }
+    bool io_threw = false;
+    try {
+      (void)pt10::ple::PleTable::open_from_bundle(empty_dir.string(), desc);
+    } catch (const pt10::Error& e) {
+      io_threw = (e.code() == pt10::Error::Code::Io);
+    }
+    check(io_threw, "open_from_bundle reports Io when bundle has no PLE table tensor");
+    fs::remove_all(empty_dir, ec);
     fs::remove_all(dir, ec);
   }
 }
@@ -442,14 +520,21 @@ void test_real_table() {
                 st.degradation_note.c_str());
   }
 
-  // 驻留策略 C：PinnedHostUva 256 KiB。
+  // 驻留策略 C：PinnedHostUva 256 KiB。262144 不是 136 的整数倍（136*1927 = 262,072），
+  // 所以按行向下取整：pinned 必须是 262,072 B 而不是 262,144 B，且 % 136 == 0。
   {
     const std::size_t budget = 262144;
     t.request_residency(pt10::ple::Residency::PinnedHostUva, budget);
     auto st = t.status();
+    const std::size_t expect_bytes = (budget / 136) * 136;  // 262,072
+    check(expect_bytes == 262072, "floor(262144/136)*136 == 262072");
     check(st.effective == pt10::ple::Residency::PinnedHostUva,
           "real PinnedHostUva 256KiB effective, note=" + st.degradation_note);
-    check(st.pinned_bytes == budget, "real pinned_bytes == 262144");
+    check(st.pinned_bytes == expect_bytes,
+          "real pinned_bytes == floor(262144/136)*136 = " + std::to_string(expect_bytes) +
+              " (got " + std::to_string(st.pinned_bytes) + ")");
+    check(st.pinned_bytes % t.entry_bytes() == 0,
+          "real pinned_bytes is a whole number of 136 B rows");
     check(st.mirrored_bytes == 0, "real pinned mirrored_bytes 0");
     check(t.device_readable_base() != nullptr, "real pinned device base non-null");
     {
@@ -465,6 +550,74 @@ void test_real_table() {
   }
   t.request_residency(pt10::ple::Residency::HostMmapOnly, 0);
   check(t.pinned_bytes() == 0 && t.mirrored_bytes() == 0, "real release all residency");
+}
+
+// 真实 bundle（WS-DEVGUET）：PLE 表必须经 GgufBundle 定位，维度取张量真实形状。
+// 文件缺失即 SKIP，不 FAIL（与 tests/gguf/test_header.cpp 的真实用例同一口径）。
+void test_real_bundle() {
+  namespace fs = std::filesystem;
+  const char* envp = std::getenv("PT10_QWEN4_MANIFEST");
+  const std::string manifest =
+      envp != nullptr && envp[0] != '\0'
+          ? std::string(envp)
+          : std::string("/public/llm/models/qwen/qwen4-35b-a3b-gguf/"
+                        "Qwen4-35B-A3B-OpenUncensored.gguf-bundle");
+  std::error_code ec;
+  if (!fs::exists(manifest, ec)) {
+    std::printf("[SKIP] real bundle manifest not found: %s\n", manifest.c_str());
+    return;
+  }
+  const pt10::GgufBundle bundle = pt10::GgufBundle::open(manifest);
+  check(bundle.n_parts() == 2, "real bundle has 2 parts (text + ple), got " +
+                                   std::to_string(bundle.n_parts()));
+  const pt10::TensorInfo* ti = bundle.find("per_layer_token_embd.weight");
+  check(ti != nullptr, "real bundle finds per_layer_token_embd.weight");
+  if (ti == nullptr) return;
+  check(ti->part_index == 1, "real table tensor part_index == 1 (got " +
+                                 std::to_string(ti->part_index) + ")");
+  check(ti->shape.dims.size() == 2 && ti->shape.dims[0] == 128 && ti->shape.dims[1] == 160003584ull,
+        "real catalog shape == [128, 160003584]");
+  check(ti->n_bytes == 21760487424ull,
+        "real catalog n_bytes == 21,760,487,424 (got " + std::to_string(ti->n_bytes) + ")");
+
+  // desc.table_rows/table_cols 保持 0（真实 text 分片没有这两个 GGUF 键）：
+  // open_from_bundle 不得因此除零、误判或抛错，维度只能来自上面的张量形状。
+  pt10::arch::PleDesc desc;
+  desc.enabled = true;
+  desc.ngram_size = 3;
+  desc.table_rows = 0;
+  desc.table_cols = 0;
+  pt10::ple::PleTable t = pt10::ple::PleTable::open_from_bundle(manifest, desc);
+  check(t.valid(), "real open_from_bundle(manifest) valid");
+  check(t.rows() == 160003584ull, "real bundle rows == 160003584 (got " +
+                                      std::to_string(t.rows()) + ")");
+  check(t.columns() == 128, "real bundle columns == 128");
+  check(t.entry_bytes() == 136, "real bundle entry_bytes == 136");
+  check(t.file_bytes() == 21760487616ull,
+        "real bundle file_bytes == 21,760,487,616 (got " + std::to_string(t.file_bytes()) + ")");
+  check(t.path() == bundle.parts()[static_cast<std::size_t>(ti->part_index)].path(),
+        "real open_from_bundle path == parts()[part_index].path()");
+  check(t.rows() * t.entry_bytes() == 21760487424ull,
+        "real rows*entry_bytes == catalog n_bytes");
+
+  // 行对齐在真实表上的读数：256 KiB 预算 → 1927 行 → 262,072 B，% 136 == 0。
+  {
+    t.request_residency(pt10::ple::Residency::PinnedHostUva, 262144);
+    const auto st = t.status();
+    check(st.pinned_bytes % t.entry_bytes() == 0,
+          "real bundle pinned_bytes %% entry_bytes == 0 (pinned=" +
+              std::to_string(st.pinned_bytes) + ")");
+    check(st.pinned_bytes == 262072,
+          "real bundle 256KiB pin -> 262,072 B (got " + std::to_string(st.pinned_bytes) + ")");
+    std::printf("[INFO] real bundle pin: effective=%s pinned=%zu %%entry=%zu note='%s'\n",
+                pt10::ple::to_string(st.effective).c_str(), st.pinned_bytes,
+                st.pinned_bytes % t.entry_bytes(), st.degradation_note.c_str());
+  }
+  t.request_residency(pt10::ple::Residency::HostMmapOnly, 0);
+  std::printf("[INFO] real bundle: parts=%zu table path=%s rows=%llu cols=%llu entry=%u\n",
+              bundle.n_parts(), t.path().c_str(),
+              static_cast<unsigned long long>(t.rows()),
+              static_cast<unsigned long long>(t.columns()), t.entry_bytes());
 }
 
 void test_plans_for_layers() {
@@ -500,6 +653,7 @@ int main() {
   test_plans_for_layers();
   test_synthetic();
   test_real_table();
+  test_real_bundle();
   if (g_failures == 0) {
     std::printf("pt10_test_ple: ALL PASS\n");
     return 0;

@@ -7,6 +7,7 @@
 //   Q5_K: 176B  / 256 值 (同 Q4_K + 32B qh)
 //   Q6_K: 210B  / 256 值 (128B ql, 64B qh, 16×int8 scales, fp16 d)
 //   Q8_1: 36B   / 32 值  (fp16 d, fp16 s, 32×int8)  —— 激活块，非权重格式
+//   IQ4_NL: 18B / 32 值  (fp16 d, 16B nibble；码表 kvalues_iq4nl 取自 ggml-common.h @ 3cf03257，见 src/gguf/dequant.cpp)
 // 所有浮点运算顺序显式锁定（mul/sub/add 分开），GPU 侧禁用 FMA 收缩，CPU 侧测试用
 // -ffp-contract=off，因此 CPU 参考解码与 GPU 解码的输出逐位一致。
 #pragma once
@@ -71,6 +72,10 @@ struct BlockQ8_1 {
   uint16_t s;
   int8_t qs[32];
 };
+struct BlockIQ4_NL {
+  uint16_t d;
+  uint8_t qs[16];
+};
 #pragma pack(pop)
 
 static_assert(sizeof(BlockQ8_0) == 34, "Q8_0 block must be 34 bytes");
@@ -79,6 +84,7 @@ static_assert(sizeof(BlockQ4_K) == 144, "Q4_K block must be 144 bytes");
 static_assert(sizeof(BlockQ5_K) == 176, "Q5_K block must be 176 bytes");
 static_assert(sizeof(BlockQ6_K) == 210, "Q6_K block must be 210 bytes");
 static_assert(sizeof(BlockQ8_1) == 36, "Q8_1 block must be 36 bytes");
+static_assert(sizeof(BlockIQ4_NL) == 18, "IQ4_NL block must be 18 bytes");
 
 /// IEEE 754 binary16 -> binary32（位精确）。GPU 用硬件指令，CPU 用位运算。
 PT10_HD inline float pt10_half_to_float(uint16_t h) {
@@ -110,6 +116,12 @@ PT10_HD inline float pt10_half_to_float(uint16_t h) {
   std::memcpy(&out, &f, sizeof(out));
   return out;
 #endif
+}
+
+/// IQ4_NL 非线性 4-bit 码表（ggml-common.h kvalues_iq4nl @ 3cf03257）。
+PT10_HD inline int iq4nl_value(int i) {
+  const signed char tab[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+  return (int)tab[i & 15];
 }
 
 /// K-quant 的 6-bit scale/min 解包（与 ggml 的 get_scale_min_k4 同一规则）。
@@ -224,6 +236,15 @@ PT10_HD inline void dequant_q6_k(const BlockQ6_K* b, float* y) {
   }
 }
 
+PT10_HD inline void dequant_iq4_nl(const BlockIQ4_NL* b, float* y) {
+  const float d = pt10_half_to_float(b->d);
+  for (int i = 0; i < 16; ++i) {
+    const uint8_t q = b->qs[i];
+    y[i] = PT10_FMUL(d, (float)iq4nl_value((int)(q & 0x0Fu)));
+    y[i + 16] = PT10_FMUL(d, (float)iq4nl_value((int)(q >> 4)));
+  }
+}
+
 /// 该 dtype 每块字节数 / 每块元素数（host 与 device 通用）。
 PT10_HD inline std::size_t gguf_block_bytes(DType dt) {
   if (dt == DType::Q8_0) return 34;
@@ -231,11 +252,12 @@ PT10_HD inline std::size_t gguf_block_bytes(DType dt) {
   if (dt == DType::Q4_K) return 144;
   if (dt == DType::Q5_K) return 176;
   if (dt == DType::Q6_K) return 210;
+  if (dt == DType::IQ4_NL) return 18;
   return 0;
 }
 
 PT10_HD inline long long gguf_block_elements(DType dt) {
-  if (dt == DType::Q8_0 || dt == DType::Q4_0) return 32;
+  if (dt == DType::Q8_0 || dt == DType::Q4_0 || dt == DType::IQ4_NL) return 32;
   if (dt == DType::Q4_K || dt == DType::Q5_K || dt == DType::Q6_K) return 256;
   return 0;
 }
@@ -256,6 +278,9 @@ PT10_HD inline bool dequant_block(DType dt, const void* p, float* y) {
     return true;
   } else if (dt == DType::Q6_K) {
     dequant_q6_k((const BlockQ6_K*)p, y);
+    return true;
+  } else if (dt == DType::IQ4_NL) {
+    dequant_iq4_nl((const BlockIQ4_NL*)p, y);
     return true;
   }
   return false;

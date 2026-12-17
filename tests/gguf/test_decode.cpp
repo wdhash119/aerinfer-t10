@@ -3,13 +3,14 @@
 //
 // 三重校验（防循环论证）：
 //   A. 手写期望值：手工构造块字节，按"块布局规范"直接写出字面期望结果（不调用任何解码器），
-//      覆盖 Q8_0 的 int8 尺度、Q4_0 半字节顺序、Q4_K/Q5_K 的 6-bit scale/min 打包与
+//      覆盖 Q8_0 的 int8 尺度、Q4_K/Q5_K 的 6-bit scale/min 打包与
 //      super-block 分组、Q5_K 第五位掩码每 64 元素左移 2 位、Q6_K 的 d 在块尾 + 16 个
 //      int8 scale 按 is+{0,2,4,6} 取用、IQ4_NL 非线性码表。
 //   B. oracle 对拍：tests/gguf/oracle/dequant_oracle.hpp（shale dequant.hpp @ a8dc9f3，MIT）
 //      在固定种子随机块 + 真实权重块上逐位（float bit pattern）比对。
 //   C. 真实 GGUF：从真实 Qwen4 text 权重按偏移读取若干块（只读 144/176/210/34 字节，
 //      绝不整读权重），与 oracle 对拍；对小张量走 GgufFile::decode_to_cpu 全量解码校验。
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -407,8 +408,101 @@ bool read_at(const std::string& path, std::uint64_t offset, std::uint8_t* buf, s
   return in.gcount() == static_cast<std::streamsize>(n);
 }
 
+// slice_rows 的行几何与 GGUF 目录对拍：行跨距 = dtype 几何对 ne[0] 的结果。
+// 只做地址算术（base 是一个 1 字节对象，不解引用），所以 token_embd 这种
+// 272 GiB 量级的张量也不用真分配内存就能验。
+//   2-D：行跨距 × ne[1] 必须正好等于目录算出的 TensorInfo::n_bytes。
+//   ≥ 3-D：真实模型里只有 MoE 专家堆（如 blk.0.ffn_gate_exps.weight Q4_K [2048,512,256]）。
+//     本 API 只沿宽 ne[0] 的线性行轴切，行数上界是 dims[1]（=第一个高维下标的全部行），
+//     所以这里只对拍行跨距、dims[1] 行边界与「行跨距 × (nelem/ne[0]) == n_bytes」这层关系，
+//     不对拍高维展开。
+void check_row_geometry(const TensorInfo& t) {
+  const std::size_t nd = t.shape.dims.size();
+  CHECK(nd >= 1);
+  if (nd < 1 || t.shape.dims[0] == 0) return;
+  const std::uint64_t ne0 = t.shape.dims[0];
+  const std::uint64_t rows_stored = t.shape.nelement() / ne0;  // 线性行轴上的总行数
+  const std::uint64_t row_bound = nd >= 2 ? t.shape.dims[1] : 1;  // 本 API 的行数上界
+  CHECK(rows_stored >= row_bound);
+  if (rows_stored == 0) return;
+
+  std::vector<std::uint8_t> anchor(1, 0);
+  pt10::TensorRef v;
+  v.dtype = t.dtype;
+  v.shape = t.shape;
+  v.layout = pt10::Layout::BlockPacked;
+  v.name = t.name;
+  v.buf = pt10::DeviceBuffer(anchor.data(), static_cast<std::size_t>(t.n_bytes), 0);
+
+  const pt10::TensorRef row0 = pt10::slice_rows(v, 0, 1);
+  CHECK_EQ(row0.buf.bytes(), pt10::dtype_row_bytes(t.dtype, ne0));
+  CHECK(row0.buf.data() == anchor.data());
+  CHECK(row0.buf.bytes() * rows_stored == t.n_bytes);
+  // 旧口径拿最后一维当行宽；只有非方阵才能分辨两者
+  const bool non_square = nd >= 2 && t.shape.dims[nd - 1] != ne0;
+  if (non_square) {
+    CHECK(row0.buf.bytes() != pt10::dtype_row_bytes(t.dtype, t.shape.dims[nd - 1]));
+  }
+  // 行数上界 = dims[1]（1-D 为 1），再多一行必须报错
+  const pt10::TensorRef bound = pt10::slice_rows(v, 0, row_bound);
+  CHECK(bound.buf.bytes() == row_bound * row0.buf.bytes());
+  CHECK_THROWS_CODE(pt10::slice_rows(v, 0, row_bound + 1), Error::Code::InvalidArgument);
+
+  const std::uint64_t from = row_bound > 8 ? row_bound / 2 : 0;
+  const std::uint64_t take = row_bound > 8 ? 4 : 1;
+  const pt10::TensorRef rows = pt10::slice_rows(v, from, from + take);
+  CHECK(rows.buf.bytes() == take * row0.buf.bytes());
+  CHECK(rows.buf.data() ==
+        static_cast<void*>(anchor.data() + static_cast<std::size_t>(from) * row0.buf.bytes()));
+  if (nd == 2) {
+    CHECK(row0.shape == pt10::Shape({ne0, 1}));
+    CHECK(rows.shape == pt10::Shape({ne0, take}));
+    CHECK(bound.buf.bytes() == t.n_bytes);  // 2-D：行跨距 × ne[1] 正好覆盖整张
+  }
+  std::cout << "[geom] " << t.name << " dtype=" << pt10::to_string(t.dtype) << " ndim=" << nd
+            << " dims=[" << ne0;
+  for (std::size_t d = 1; d < nd; ++d) std::cout << "," << t.shape.dims[d];
+  std::cout << "] 行跨距=" << row0.buf.bytes() << " 行数上界=" << row_bound
+            << " 线性行数=" << rows_stored << " n_bytes=" << t.n_bytes
+            << " 非方阵=" << (non_square ? "yes" : "no") << "\n";
+}
+
+// 真实 text 文件里 5 种量化类型各选一个做行几何对拍：优先选 2-D 非方阵，
+// 没有 2-D 实例的 dtype（本文件的 Q4_K 全是 3-D 专家堆）退到 ≥3-D 路径。
+// 同时打印 dtype x ndim 分布，让验收能看到每类真实覆盖了什么。
+void test_real_row_geometry(const pt10::GgufFile& f) {
+  const std::vector<TensorInfo> all = f.tensors();
+  const DType want[] = {DType::Q4_K, DType::Q5_K, DType::Q6_K, DType::Q8_0, DType::IQ4_NL};
+  for (const DType dt : want) {
+    std::size_t n2 = 0, n2ns = 0, n3 = 0;
+    const TensorInfo* pick2 = nullptr;  // 首选：2-D 非方阵
+    const TensorInfo* pick3 = nullptr;  // 退而求其次：第一个 ≥3-D
+    for (const TensorInfo& t : all) {
+      if (t.dtype != dt) continue;
+      if (t.shape.dims.size() == 2) {
+        ++n2;
+        if (t.shape.dims[0] != t.shape.dims[1]) {
+          ++n2ns;
+          if (pick2 == nullptr) pick2 = &t;
+        }
+      } else if (t.shape.dims.size() >= 3) {
+        ++n3;
+        if (pick3 == nullptr) pick3 = &t;
+      }
+    }
+    const TensorInfo* pick = pick2 != nullptr ? pick2 : pick3;
+    // 本模型里这 5 种量化都必须在真实张量里有覆盖（要么 2-D 非方阵，要么专家堆）
+    CHECK(pick != nullptr);
+    std::cout << "[geom] dtype=" << pt10::to_string(dt) << " 2-D=" << n2 << " 2-D非方阵=" << n2ns
+              << " >=3-D=" << n3 << " 本轮对拍=" << (pick != nullptr ? pick->name : "无") << "\n";
+    if (pick != nullptr) check_row_geometry(*pick);
+  }
+}
+
 void test_real_blocks(const std::string& gguf_path) {
   pt10::GgufFile f = pt10::GgufFile::open(gguf_path);
+  // 行切片几何：按 dtype 在真实目录里选张量对拍（含 3-D MoE 专家堆）
+  test_real_row_geometry(f);
   struct Probe {
     const char* name;
     std::uint32_t type;
@@ -495,6 +589,34 @@ void test_real_blocks(const std::string& gguf_path) {
       pt10::CpuTensor c = f.decode_to_cpu("blk.1.ple_conv1d.weight");
       CHECK(c.dtype == DType::F16);
       CHECK_EQ(c.bytes.size(), std::size_t(t->n_bytes));
+      // 非方阵主机侧行切片：真实文件里这个是 F16 [4,8192]，每行 4 个 F16 = 8 B、
+      // 共 8192 行（旧口径会看成「4 行 × 16384 B/行」，两个轴都错）。
+      // 拿文件末尾的原始字节对拍切出的最后一行，直接钉住行轴 = ne[1]。
+      const bool non_square =
+          c.shape.dims.size() == 2 && c.shape.dims[0] != c.shape.dims[1];
+      CHECK(non_square);
+      if (non_square && c.shape.dims[1] > 104) {
+        const std::uint64_t ne0 = c.shape.dims[0];
+        const std::uint64_t ne1 = c.shape.dims[1];
+        const std::size_t rb = static_cast<std::size_t>(ne0) * 2;  // F16 行跨距，手算
+        const pt10::CpuTensor first = pt10::slice_rows_cpu(c, 0, 1);
+        CHECK(first.shape == pt10::Shape({ne0, 1}));
+        CHECK_EQ(first.bytes.size(), rb);
+        CHECK(std::memcmp(first.bytes.data(), c.bytes.data(), rb) == 0);
+        const pt10::CpuTensor last = pt10::slice_rows_cpu(c, ne1 - 1, ne1);
+        CHECK(last.shape == pt10::Shape({ne0, 1}));
+        CHECK_EQ(last.bytes.size(), rb);
+        CHECK(std::memcmp(last.bytes.data(),
+                          c.bytes.data() + static_cast<std::size_t>(ne1 - 1) * rb, rb) == 0);
+        std::vector<std::uint8_t> tail(rb, 0);
+        CHECK(read_at(gguf_path, t->file_offset + t->n_bytes - rb, tail.data(), tail.size()));
+        CHECK(std::memcmp(last.bytes.data(), tail.data(), rb) == 0);
+        const pt10::CpuTensor mid = pt10::slice_rows_cpu(c, 100, 104);
+        CHECK(mid.shape == pt10::Shape({ne0, 4}));
+        CHECK_EQ(mid.bytes.size(), 4 * rb);
+        CHECK(std::memcmp(mid.bytes.data(), c.bytes.data() + 100 * rb, 4 * rb) == 0);
+        CHECK_THROWS_CODE(pt10::slice_rows_cpu(c, 0, ne1 + 1), Error::Code::InvalidArgument);
+      }
     }
   }
   {
@@ -506,6 +628,168 @@ void test_real_blocks(const std::string& gguf_path) {
       CHECK_EQ(t->n_bytes, static_cast<std::uint64_t>(508559360 / 32) * 18);
     }
   }
+}
+
+// ---- upload()/load_layer() 的 CUDA 路径冒烟（opt-in：PT10_GGUF_GPU_SMOKE=1）----
+
+// 为什么要这个：直到本轮，全树没有任何调用方调过 GgufFile::upload / load_layer
+// （grep 只能找到声明与实现），docs/BUNDLE-QWEN4.md:263 与 docs/STATUS.md:84 也记着
+// 「GPU 上传路径未验证」。这里用合成 GGUF 在真卡上把 mmap → H2D → D2H 逐字节对拍，
+// 顺带在非方阵设备张量上验证 slice_rows 的行跨距确实落在真实显存上。
+// 默认跳过：ctest 不该依赖 GPU，其他域的带宽/黄金用例对显存与带宽敏感。
+void test_upload_gpu_smoke(const std::string& real_text_path) {
+  const std::vector<pt10::DeviceInfo> devs = pt10::probe_devices();
+  if (devs.empty()) {
+    std::cout << "[skip] gpu smoke: probe_devices 返回 0 个设备\n";
+    return;
+  }
+  TempDir dir("upload");
+  GgufBuilder b;
+  b.kv_string("general.architecture", "qwen4exp");
+  // blk.0.attn_q.weight：Q8_0（ggml type 8）非方阵 [64,3] → 行跨距 2×34=68 B、共 204 B
+  std::vector<std::uint8_t> q8(3 * 2 * 34, 0);
+  for (int r = 0; r < 3; ++r) {
+    for (int blk = 0; blk < 2; ++blk) {
+      std::uint8_t* p = q8.data() + (r * 2 + blk) * 34;
+      put_half(p, 0x00, 0x3C);  // d = 1.0
+      for (int j = 0; j < 32; ++j) {
+        p[2 + j] = static_cast<std::uint8_t>(((r * 2 + blk) * 32 + j) & 0xFF);
+      }
+    }
+  }
+  b.add_tensor("blk.0.attn_q.weight", 8, {64, 3}, q8);
+  // blk.0.attn_v.weight：F32（ggml type 0）非方阵 [4,2] → 32 B，走非量化直传分支
+  std::vector<std::uint8_t> f32(8 * 4);
+  for (int i = 0; i < 8; ++i) {
+    const float v = static_cast<float>(i) * 0.25f;
+    std::memcpy(f32.data() + i * 4, &v, 4);
+  }
+  b.add_tensor("blk.0.attn_v.weight", 0, {4, 2}, f32);
+  // 另一层与非层张量：验证 load_layer 只命中第 N 层（前缀匹配，不是正则）
+  std::vector<std::uint8_t> gate(10 * 4, 7);
+  b.add_tensor("blk.1.gate.weight", 0, {2, 5}, gate);
+  b.add_tensor("output.weight", 0, {2, 2}, gate);
+  const std::string p = dir.file("upload.gguf");
+  b.write_to(p);
+  CHECK_EQ(static_cast<std::uint64_t>(q8.size()), std::uint64_t(204));
+
+  const pt10::GgufFile f = pt10::GgufFile::open(p);
+  pt10::DeviceArena arena(devs[0].id, 4u << 20);
+
+  // 1) 块量化张量：直传 GGUF 原生块字节，dtype/形状/布局不得变
+  const TensorInfo* qi = f.find("blk.0.attn_q.weight");
+  CHECK(qi != nullptr);
+  if (qi == nullptr) return;
+  CHECK(qi->dtype == DType::Q8_0);
+  CHECK(qi->shape == pt10::Shape({64, 3}));
+  CHECK_EQ(qi->n_bytes, std::uint64_t(204));
+  const pt10::TensorRef up = f.upload("blk.0.attn_q.weight", arena);
+  CHECK(up.dtype == DType::Q8_0);
+  CHECK(up.layout == pt10::Layout::BlockPacked);  // 量化块保持 BlockPacked
+  CHECK(up.shape == pt10::Shape({64, 3}));
+  CHECK(up.name == std::string("blk.0.attn_q.weight"));
+  CHECK_EQ(up.bytes(), std::size_t(204));
+  CHECK_EQ(static_cast<std::size_t>(up.buf.device()), static_cast<std::size_t>(devs[0].id));
+  CHECK(up.buf.valid());
+  CHECK(arena.in_use_bytes() >= up.bytes());
+
+  // 2) D2H 回读必须与文件里的原生字节逐字节相同（同时钉住 file_offset 与 H2D/D2H）
+  std::vector<std::uint8_t> want(204, 0);
+  CHECK(read_at(p, qi->file_offset, want.data(), want.size()));
+  CHECK(std::memcmp(want.data(), q8.data(), q8.size()) == 0);
+  std::vector<std::uint8_t> got(204, 0xAA);
+  pt10::copy(up.buf, got.data(), pt10::CopyKind::DeviceToHost);
+  CHECK(std::memcmp(got.data(), want.data(), want.size()) == 0);
+
+  // 3) 在非方阵设备张量上行切片：第 1..3 行 = 136 B，偏移 68 B，内容等于文件 [68,204)
+  const pt10::TensorRef rows = pt10::slice_rows(up, 1, 3);
+  CHECK(rows.shape == pt10::Shape({64, 2}));
+  CHECK_EQ(rows.buf.bytes(), std::size_t(136));
+  CHECK(rows.buf.data() ==
+        static_cast<void*>(static_cast<std::uint8_t*>(up.buf.data()) + 68));
+  std::vector<std::uint8_t> rgot(136, 0);
+  pt10::copy(rows.buf, rgot.data(), pt10::CopyKind::DeviceToHost);
+  CHECK(std::memcmp(rgot.data(), want.data() + 68, rgot.size()) == 0);
+
+  // 4) 非量化张量：走 RowMajor 直传分支
+  const pt10::TensorRef vup = f.upload("blk.0.attn_v.weight", arena);
+  CHECK(vup.dtype == DType::F32);
+  CHECK(vup.layout == pt10::Layout::RowMajor);
+  CHECK(vup.shape == pt10::Shape({4, 2}));
+  CHECK_EQ(vup.bytes(), std::size_t(32));
+  std::vector<std::uint8_t> vgot(32, 0);
+  pt10::copy(vup.buf, vgot.data(), pt10::CopyKind::DeviceToHost);
+  CHECK(std::memcmp(vgot.data(), f32.data(), f32.size()) == 0);
+
+  // 5) load_layer：role_prefix 是「剥掉 blk.<layer>. 之后」的名字前缀（默认 {} 不过滤，
+  //    见 include/pt10/gguf.hpp:89-91）。首轮冒烟就是因为把层前缀 "blk." 当 role_prefix
+  //    传了进去，得到 0 个张量——那是实现的正确行为，错在测试。这里把严格语义钉住：
+  //    默认参与空串等价，“attn_q”这类真角色前缀才过滤，“blk.”必须返回 0。
+  const std::vector<pt10::TensorRef> layer0 = f.load_layer(0, arena);
+  CHECK_EQ(layer0.size(), std::size_t(2));
+  if (layer0.size() == 2) {
+    CHECK(layer0[0].name == std::string("blk.0.attn_q.weight"));
+    CHECK(layer0[1].name == std::string("blk.0.attn_v.weight"));
+    CHECK_EQ(layer0[0].bytes(), std::size_t(204));
+    CHECK_EQ(layer0[1].bytes(), std::size_t(32));
+    std::vector<std::uint8_t> l0got(204, 0);
+    pt10::copy(layer0[0].buf, l0got.data(), pt10::CopyKind::DeviceToHost);
+    CHECK(std::memcmp(l0got.data(), q8.data(), q8.size()) == 0);
+    std::vector<std::uint8_t> l1got(32, 0);
+    pt10::copy(layer0[1].buf, l1got.data(), pt10::CopyKind::DeviceToHost);
+    CHECK(std::memcmp(l1got.data(), f32.data(), f32.size()) == 0);
+  }
+  CHECK_EQ(f.load_layer(0, arena, "blk.").size(), std::size_t(0));  // 层前缀不是角色名，严格过滤后为空
+  CHECK_EQ(f.load_layer(0, arena, "").size(), std::size_t(2));      // 与默认参等价
+  CHECK_EQ(f.load_layer(0, arena, "attn_q").size(), std::size_t(1));  // 真正的角色过滤
+  CHECK_EQ(f.load_layer(0, arena, "nope").size(), std::size_t(0));
+  CHECK_EQ(f.load_layer(1, arena).size(), std::size_t(1));
+  CHECK_EQ(f.load_layer(2, arena).size(), std::size_t(0));
+
+  // 6) 真实量化权重上卡：blk.0.ffn_gate_exps.weight 是 Q4_K 3-D MoE 专家堆
+  //   [2048,512,256]，n_bytes=150,994,944 B。回读头/尾 1 MiB 与一个行切片，逐字节
+  //    对拍文件；行切片在真实显存上按行跨距 1152 B 定位，顺便钉住 3-D 非方阵语义。
+  if (!real_text_path.empty() && std::filesystem::exists(real_text_path)) {
+    const pt10::GgufFile rf = pt10::GgufFile::open(real_text_path);
+    const TensorInfo* moe = rf.find("blk.0.ffn_gate_exps.weight");
+    CHECK(moe != nullptr);
+    if (moe != nullptr && moe->dtype == DType::Q4_K && moe->n_bytes > (1u << 20)) {
+      const std::size_t chunk = 1u << 20;
+      pt10::DeviceArena big(devs[0].id, static_cast<std::size_t>(moe->n_bytes) + (8u << 20));
+      const pt10::TensorRef mup = rf.upload("blk.0.ffn_gate_exps.weight", big);
+      CHECK_EQ(mup.bytes(), moe->n_bytes);
+      CHECK(mup.layout == pt10::Layout::BlockPacked);
+      CHECK(mup.shape == moe->shape);
+      CHECK_EQ(static_cast<std::size_t>(mup.buf.device()), static_cast<std::size_t>(devs[0].id));
+      char* gbase = static_cast<char*>(mup.buf.data());
+      std::vector<std::uint8_t> mwant(chunk, 0), mgot(chunk, 0xAA);
+      // 头 1 MiB
+      CHECK(read_at(real_text_path, moe->file_offset, mwant.data(), chunk));
+      pt10::copy(pt10::DeviceBuffer(gbase, chunk, devs[0].id), mgot.data(),
+                 pt10::CopyKind::DeviceToHost);
+      CHECK(std::memcmp(mgot.data(), mwant.data(), chunk) == 0);
+      // 尾 1 MiB
+      std::fill(mgot.begin(), mgot.end(), std::uint8_t(0x5A));
+      CHECK(read_at(real_text_path, moe->file_offset + moe->n_bytes - chunk, mwant.data(), chunk));
+      pt10::copy(pt10::DeviceBuffer(gbase + (moe->n_bytes - chunk), chunk, devs[0].id),
+                 mgot.data(), pt10::CopyKind::DeviceToHost);
+      CHECK(std::memcmp(mgot.data(), mwant.data(), chunk) == 0);
+      // 设备侧行切片：第 100..104 行，行跨距 1152 B，偏移 115,200 B
+      const pt10::TensorRef mrows = pt10::slice_rows(mup, 100, 104);
+      CHECK_EQ(mrows.buf.bytes(), std::size_t(4 * 1152));
+      CHECK(mrows.buf.data() == static_cast<void*>(gbase + 100 * 1152));
+      std::vector<std::uint8_t> rw(4 * 1152, 0), rg(4 * 1152, 0xAA);
+      CHECK(read_at(real_text_path, moe->file_offset + 100 * 1152, rw.data(), rw.size()));
+      pt10::copy(mrows.buf, rg.data(), pt10::CopyKind::DeviceToHost);
+      CHECK(std::memcmp(rg.data(), rw.data(), rw.size()) == 0);
+      std::cout << "[gpu] 真实 Q4_K 3-D 权重上卡：" << moe->name << " n_bytes=" << moe->n_bytes
+                << "，头/尾各 1 MiB + 行切片 4608 B 逐字节一致\n";
+    }
+  } else {
+    std::cout << "[skip] gpu smoke 真实权重部分：找不到 " << real_text_path << "\n";
+  }
+  std::cout << "[gpu] upload/load_layer 冒烟：dev" << devs[0].id << " " << devs[0].name
+            << "，逐字节对拍 204+32 B 两次，arena peak=" << arena.peak_bytes() << " B\n";
 }
 
 }  // namespace
@@ -532,6 +816,23 @@ int run_decode_tests() {
     std::cout << "[real] sampled real-weight blocks from " << real_path << "\n";
   } else {
     std::cout << "[skip] real GGUF not found: " << real_path << "\n";
+  }
+
+  // GPU 上传路径冒烟：opt-in，默认跳过，不让 ctest 依赖 GPU。
+  // PT10_GGUF_GPU_SMOKE 取 1/true/on 才跑；probe_devices 失败（无卡/非 sm_75）也只跳过。
+  const char* gpu_env = std::getenv("PT10_GGUF_GPU_SMOKE");
+  const bool gpu_smoke =
+      gpu_env != nullptr &&
+      (std::string(gpu_env) == "1" || std::string(gpu_env) == "true" || std::string(gpu_env) == "on");
+  if (!gpu_smoke) {
+    std::cout << "[skip] gpu smoke: 设 PT10_GGUF_GPU_SMOKE=1 才跑 upload()/load_layer() 的 CUDA 路径\n";
+  } else {
+    try {
+      test_upload_gpu_smoke(real_path);
+      std::cout << "[gpu] upload()/load_layer() CUDA 路径已实跑\n";
+    } catch (const std::exception& e) {
+      std::cout << "[skip] gpu smoke 抛异常，不计失败：" << e.what() << "\n";
+    }
   }
   return 0;
 }

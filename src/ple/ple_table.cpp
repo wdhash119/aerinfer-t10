@@ -2,6 +2,7 @@
 // PLE 表实现（owner: w-kvple）：mmap 真实 GGUF 表 + 三档驻留策略与降级链路 +
 // CPU 查表参考。真实表：openuncensored/Qwen4-35B-A3B-OpenUncensored-ple-Q8_0.gguf
 // （单张量 per_layer_token_embd.weight，Q8_0，dims [128, 160003584]，行 136 B）。
+#include "pt10/gguf.hpp"
 #include "pt10/ple.hpp"
 
 #include <fcntl.h>
@@ -14,9 +15,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
 #include <fstream>
-#include <map>
 #include <sstream>
 
 #include "ple_internal.hpp"
@@ -26,6 +25,22 @@ namespace {
 
 constexpr std::uint64_t kGiB = 1024ull * 1024ull * 1024ull;
 constexpr std::size_t kGpuHeadroomBytes = 512ull * 1024ull * 1024ull;
+
+/// 表行的最小粒度 = GGUF 张量的行跨距（真实表 Q8_0 [128, 160003584] → 128/32*34 = 136 B）。
+/// 驻留策略只按「整行」生效：pinned 区域与显存镜像都必须是 entry_bytes 的整数倍，
+/// 否则尾部会留下半行，GPU 侧按行号取数就会读到未 pin / 未镜像的字节。
+std::size_t floor_to_rows(std::size_t bytes, std::size_t entry_bytes) noexcept {
+  if (entry_bytes == 0 || bytes == 0) return 0;
+  return bytes - bytes % entry_bytes;
+}
+
+/// entry_bytes == 0 只可能出现在 open 之前的空表上；请求驻留时必须挡住，
+/// 否则 floor_to_rows 会退化成「任意字节数」，整行对齐就失去意义。
+bool row_alignment_ok(std::size_t entry_bytes, std::string& why) {
+  if (entry_bytes != 0) return true;
+  why = "table has no row geometry (entry_bytes == 0), cannot align residency to whole rows";
+  return false;
+}
 
 std::string fmt_bytes(std::uint64_t b) {
   std::ostringstream os;
@@ -316,74 +331,6 @@ ParsedTable parse_ple_gguf(const std::uint8_t* base, std::size_t size) {
   return t;
 }
 
-std::string resolve_ple_path(const std::string& model_path_or_dir, const arch::PleDesc& desc) {
-  namespace fs = std::filesystem;
-  std::error_code ec;
-  const fs::path given(model_path_or_dir);
-  std::vector<fs::path> candidates;
-
-  auto add_candidate = [&](const fs::path& p) {
-    if (!p.empty() && fs::is_regular_file(p, ec)) candidates.push_back(p);
-  };
-
-  if (fs::is_directory(given, ec)) {
-    if (!desc.artifact_path_hint.empty()) {
-      add_candidate(fs::path(desc.artifact_path_hint));
-      add_candidate(given / desc.artifact_path_hint);
-    }
-    for (const auto& e : fs::directory_iterator(given, ec)) {
-      if (!e.is_regular_file()) continue;
-      const std::string n = e.path().filename().string();
-      if (icontains(n, "ple") && icontains(n, ".gguf")) candidates.push_back(e.path());
-    }
-  } else if (fs::is_regular_file(given, ec)) {
-    if (!desc.artifact_path_hint.empty()) {
-      add_candidate(given.parent_path() / desc.artifact_path_hint);
-      add_candidate(fs::path(desc.artifact_path_hint));
-    }
-    const std::string name = given.filename().string();
-    if (icontains(name, ".gguf-bundle")) {
-      // gguf-bundle-v1 JSON manifest：只读这一个小文件，找含 "ple" 的 .gguf 组件。
-      std::ifstream in(given, std::ios::binary);
-      std::stringstream ss;
-      ss << in.rdbuf();
-      const std::string text = ss.str();
-      std::size_t pos = 0;
-      while ((pos = text.find('"', pos)) != std::string::npos) {
-        const std::size_t end = text.find('"', pos + 1);
-        if (end == std::string::npos) break;
-        const std::string tok = text.substr(pos + 1, end - pos - 1);
-        if (icontains(tok, "ple") && icontains(tok, ".gguf")) {
-          add_candidate(given.parent_path() / tok);
-          add_candidate(fs::path(tok));
-        }
-        pos = end + 1;
-      }
-    } else if (icontains(name, "ple") && icontains(name, ".gguf")) {
-      candidates.push_back(given);
-    } else {
-      // 给定的是 text GGUF：在同目录找含 ple 的 GGUF。
-      for (const auto& e : fs::directory_iterator(given.parent_path(), ec)) {
-        if (!e.is_regular_file()) continue;
-        const std::string n = e.path().filename().string();
-        if (icontains(n, "ple") && icontains(n, ".gguf")) candidates.push_back(e.path());
-      }
-    }
-  }
-  if (candidates.empty()) {
-    throw Error(Error::Code::Io, "PLE: cannot locate PLE table file from " + model_path_or_dir);
-  }
-  // 优先与 hint 匹配的名字，否则按路径字典序取第一个，保证确定性。
-  if (!desc.artifact_path_hint.empty()) {
-    const std::string hint_name = fs::path(desc.artifact_path_hint).filename().string();
-    for (const auto& c : candidates) {
-      if (c.filename().string() == hint_name) return c.string();
-    }
-  }
-  std::sort(candidates.begin(), candidates.end());
-  return candidates.front().string();
-}
-
 }  // namespace
 
 // ---- Impl ----
@@ -506,7 +453,22 @@ class PleTable::Impl {
       note = "table is not open";
       return;
     }
-    const std::size_t request = std::min<std::size_t>(budget_bytes, map_bytes);
+    std::size_t request = std::min<std::size_t>(budget_bytes, map_bytes);
+    // 表行粒度：pinned / mirrored 一律向下取整到 entry_bytes 的整数倍（真实表 136 B）。
+    // 取整后的字节数保证 pinned_bytes % entry_bytes == 0，尾部不会出现半行；
+    // 表数据起点 tensor_base 本身按 GGUF 头部对齐（真实表 offset 11,007,232 = 32 的倍数），
+    // 因此整行请求也始终落在页对齐区域内，与 cudaHostRegister 的 4 KiB 对齐不冲突。
+    if (!row_alignment_ok(entry_bytes, note)) {
+      effective = Residency::HostMmapOnly;
+      return;
+    }
+    request = floor_to_rows(request, entry_bytes);
+    if (request == 0) {
+      note = "requested " + fmt_bytes(budget_bytes) + " is smaller than one table row ("
+             + std::to_string(entry_bytes) + " B), nothing to pin or mirror";
+      effective = Residency::HostMmapOnly;
+      return;
+    }
     if (want == Residency::HostMmapOnly) {
       return;
     }
@@ -620,21 +582,85 @@ PleTable PleTable::open_mmap(const std::string& path) {
   return t;
 }
 
+namespace {
+
+// PLE 表张量名。docs/BUNDLE-QWEN4.md:16 / :159 实测：PLE 组件 GGUF 里唯一张量就叫这个
+// 名字，且它不在 text 分片里（text 分片只有 blk.1.ple_* 那些小参数），必须由 bundle 定位。
+constexpr const char* kPleTableName = "per_layer_token_embd.weight";
+
+/// 在 bundle 的统一张量目录里找 PLE 表张量。
+///
+/// 表维度只认这个张量的真实形状（docs/CONTRACTS.md 的维度约定：`shape.dims[0]` 是每行
+/// 元素数、`dims[1]` 是行数，行跨距 = `dtype_row_bytes(dtype, dims[0])`）。
+/// **不读** `arch::PleDesc::table_rows/table_cols` 作为维度来源：真实 bundle 的 text 分片
+/// 根本没有 `qwen4exp.ple.table_rows/table_cols` 这两个键（docs/ARCHITECTURE.md:115），
+/// 它们读出来恒为 0；PLE 维度属于表文件本身，由这里的张量形状给出。
+
+const TensorInfo* find_bundle_table_tensor(const GgufBundle& bundle) {
+  const TensorInfo* exact = bundle.find(kPleTableName);
+  if (exact != nullptr) return exact;
+  // 分片命名可能带后缀/前缀变体（如 engram 组件），按名字包含关系兜底，
+  // 但仍要求 rank>=2 且 dims[0] > 0，避免命中无关张量。
+  for (const TensorInfo& t : bundle.tensors()) {
+    if (t.shape.dims.size() >= 2 && t.shape.dims[0] > 0 &&
+        icontains(t.name, "per_layer_token_embd")) {
+      return &t;
+    }
+  }
+  return nullptr;
+}
+
+}  // namespace
+
 PleTable PleTable::open_from_bundle(const std::string& model_path_or_dir,
                                     const arch::PleDesc& desc) {
-  const std::string p = resolve_ple_path(model_path_or_dir, desc);
+  // 1) 先用冻结的 GgufBundle 打开（单文件 / -of- 分片目录 / 普通目录 / .gguf-bundle
+  //    manifest 四种形态都在 src/gguf/bundle.cpp 里统一过了）。不在这里新增
+  //    GgufBundle::component(name) 之类的 API：TensorInfo::part_index →
+  //    parts()[i].path() 已经是冻结头给的既有路线。
+  // bundle 句柄必须活到末尾的目录交叉校验之后：GgufBundle::tensors() 返回按值拷贝的
+  // 目录副本，find() 返回的指针指向 bundle 内部 catalog，提前析构会悬空。
+  const GgufBundle bundle = GgufBundle::open(model_path_or_dir);
+  const TensorInfo* ti = find_bundle_table_tensor(bundle);
+  if (ti == nullptr) {
+    throw Error(Error::Code::Io, "PLE: no per_layer_token_embd tensor in bundle",
+                model_path_or_dir + " (parts=" + std::to_string(bundle.n_parts()) + ")");
+  }
+  if (ti->part_index < 0 ||
+      static_cast<std::size_t>(ti->part_index) >= bundle.parts().size()) {
+    throw Error(Error::Code::Io, "PLE: tensor part_index out of range",
+                "part_index=" + std::to_string(ti->part_index) + " parts=" +
+                    std::to_string(bundle.n_parts()));
+  }
+  const std::string p = bundle.parts()[static_cast<std::size_t>(ti->part_index)].path();
+
   PleTable t = open_mmap(p);
   auto& im = *t.impl_;
   if (desc.ngram_size != 0) im.ngram_size = desc.ngram_size;
-  if (desc.table_cols != 0 && desc.table_cols != im.columns) {
-    throw Error(Error::Code::Contract, "PLE: table columns mismatch with profile",
-                "profile " + std::to_string(desc.table_cols) + ", file " +
+
+  // 交叉校验：bundle 目录里的形状/字节数必须与 mmap 后重新解析出来的表一致。
+  // 不一致说明目录与数据不符（选错分片、张量被切过等），直接抛 Contract，不静默按错的算。
+  // 比较对象是 **bundle 目录** vs **表文件**，不是 arch::PleDesc::table_rows/table_cols
+  // ——那两个键在真实 bundle 里不存在（见 find_bundle_table_tensor 的注释）。
+  // GGUF 维度约定：dims[0] 是每行元素数，dims[1..] 的乘积是行数（docs/CONTRACTS.md:45）。
+  const std::uint64_t catalog_columns = ti->shape.dims.empty() ? 0 : ti->shape.dims[0];
+  std::uint64_t catalog_rows = 1;
+  for (std::size_t d = 1; d < ti->shape.dims.size(); ++d) catalog_rows *= ti->shape.dims[d];
+  if (catalog_columns != im.columns) {
+    throw Error(Error::Code::Contract, "PLE: bundle catalog columns disagree with table file",
+                "catalog " + std::to_string(catalog_columns) + ", file " +
                     std::to_string(im.columns));
   }
-  if (desc.table_rows != 0 && desc.table_rows != im.rows) {
-    throw Error(Error::Code::Contract, "PLE: table rows mismatch with profile",
-                "profile " + std::to_string(desc.table_rows) + ", file " +
+  if (catalog_rows != im.rows) {
+    throw Error(Error::Code::Contract, "PLE: bundle catalog rows disagree with table file",
+                "catalog " + std::to_string(catalog_rows) + ", file " +
                     std::to_string(im.rows));
+  }
+  // n_bytes 与 rows*entry_bytes 同口径（Q8_0 [128, N] -> dtype_row_bytes = 4*34 = 136 B）。
+  if (ti->n_bytes != 0 && ti->n_bytes != im.rows * im.entry_bytes) {
+    throw Error(Error::Code::Contract, "PLE: bundle catalog n_bytes disagrees with table file",
+                "catalog " + std::to_string(ti->n_bytes) + ", file " +
+                    std::to_string(im.rows * im.entry_bytes));
   }
   return t;
 }
