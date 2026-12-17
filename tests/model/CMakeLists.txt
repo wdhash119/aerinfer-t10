@@ -14,3 +14,14 @@ else()
 endif()
 target_compile_options(pt10_test_model PRIVATE -Wall -Wextra)
 add_test(NAME model COMMAND pt10_test_model)
+
+# pt10_test_real_weights — 真实 GGUF 权重表（M2-1）测试：张量对账 + 单层/整模前向。
+# bundle 缺失时 SKIP（退出码 77，CTest SKIP_RETURN_CODE=77）；真实 bundle 用例昂贵，
+# 需要显式 PT10_REAL_WEIGHTS=1 才执行（否则只对账不打开 bundle 的层/整模前向）。
+# 标签 real-weights 用于把昂贵用例从常规 ctest 里隔离（ctest -L real-weights）。
+add_executable(pt10_test_real_weights test_real_weights.cpp)
+target_link_libraries(pt10_test_real_weights PRIVATE pt10_model pt10_arch pt10_gguf)
+target_compile_options(pt10_test_real_weights PRIVATE -Wall -Wextra)
+add_test(NAME model_real_weights COMMAND pt10_test_real_weights)
+set_tests_properties(model_real_weights PROPERTIES SKIP_RETURN_CODE 77)
+set_tests_properties(model_real_weights PROPERTIES LABELS "real-weights")

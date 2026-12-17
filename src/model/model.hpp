@@ -64,6 +64,13 @@ class WeightTable {
  public:
   virtual ~WeightTable() = default;
   /// 找不到返回 nullptr（可选张量）；必选张量缺失由调用方抛 Error{Contract}。
+  ///
+  /// 指针稳定性契约（实现方必须遵守，CpuReferenceModel 依赖它）：
+  ///   - 同一层内跨多次 find() 调用，先前返回的 const Matrix* 必须保持有效。
+  ///   - 全局组内（如 output_hc_up/down/norm、lm_head）跨多次 find() 也必须共存：
+  ///     final mixer 的 hc_read 同一次调用里先取 up 再取 down，不能互相释放。
+  ///   - 层↔全局切换后被移除组的指针可失效；跨 token 循环被引用的张量
+  ///     （如 token_embd）必须全程有效（常驻）。
   virtual const Matrix* find(std::string_view tensor_name) const = 0;
 };
 
