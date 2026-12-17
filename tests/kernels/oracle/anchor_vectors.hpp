@@ -9,7 +9,7 @@
 // Independence, stated precisely: the block layouts and the K-quant / IQ4_NL dequant
 // formulas do not consult src/kernels/block_decode.hpp. The half->float step is the one
 // exception -- oracle half_to_f32 (kquant_oracle.py:53-79) and pt10_half_to_float
-// (src/kernels/block_decode.hpp:90-118, CPU bit-twiddling branch :93-116) implement the
+// (src/kernels/block_decode.hpp:90-119, CPU bit-twiddling branch :94-117) implement the
 // same IEEE-754 binary16->binary32 bit algorithm (same normalization loop with 113 /
 // 0x3FF / <<13). Both sides implement that IEEE standard conversion on their own, so the
 // step is not a copy of block_decode.hpp, but it is also not an independent cross-check

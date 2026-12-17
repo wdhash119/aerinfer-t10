@@ -269,6 +269,11 @@ __global__ void mmvq_kernel(const void* __restrict__ w, long long w_rows, long l
   } else if (DT == DType::IQ4_NL) {
     mmvq_row_iq4_nl<M>(wrow, xq, w_cols, lane, acc);
   } else {
+    // 语义提示（T-11，注释级，不改行为）：这个 else 专给 Q6_K，不是「其余 dtype 的兜底」。
+    // 上面的启动器 launch_mmvq_m 只对 Q8_0/Q4_0/Q4_K/Q5_K/Q6_K/IQ4_NL 六种实例化，
+    // 而 mmvq() 在入口已经用 gguf_block_elements(dtype)==0 拒掉了其余全部 dtype
+    // （Error::Unsupported），所以走到这里的 DT 只可能是 Q6_K。新增 dtype 时必须同时
+    // 补上面五条分支，不能依赖这个 else 兜住，否则会被当成 Q6_K 静默错算。
     mmvq_row_q6_k<M>(wrow, xq, w_cols, lane, acc);
   }
 #pragma unroll

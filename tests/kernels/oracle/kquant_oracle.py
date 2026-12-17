@@ -14,8 +14,8 @@ get_scale_min_k4、kvalues_iq4nl）与 `ggml/src/ggml-quants.c`
 
 唯一非独立步骤（写实，不要笼统写成「与 block_decode 无关」）：`half_to_f32`（本文件
 :53-79）是 IEEE 754 binary16 → binary32 的标准位算法，与
-`src/kernels/block_decode.hpp:90-118` 的 `pt10_half_to_float`（CPU 位运算分支
-:93-116）**逐行同构**：同一个 `while ((m & 0x400) == 0)` 规范化循环加 `113` /
+`src/kernels/block_decode.hpp:90-119` 的 `pt10_half_to_float`（CPU 位运算分支
+:94-117）**逐行同构**：同一个 `while ((m & 0x400) == 0)` 规范化循环加 `113` /
 `0x3FF` / `<<13` 的指数偏置。两边是各自实现的同一个 IEEE 标准算法，不是从
 `block_decode.hpp` 复制来的（llama.cpp 侧只做 fp16→fp32 转换，本机无 llama.cpp 源，
 其内部实现未逐行核对）；但这一步也不构成对 block_decode 的独立交叉验证——锚点的
@@ -53,10 +53,11 @@ def f32(x) -> np.float32:
 def half_to_f32(h: int) -> np.float32:
     """IEEE 754 binary16 -> binary32 位精确转换（含次正规/负值/±0/inf/NaN）。
 
-    写实：这段位算法与 `src/kernels/block_decode.hpp:90-118` 的 `pt10_half_to_float`
-    CPU 分支逐行同构（同一个规范化循环 + 113 / 0x3FF / <<13），是两边各自实现的同一个
-    IEEE 标准转换，**不属于本脚本与内核实现相互独立的部分**（详见模块 docstring）；
-    块布局与 K-quant / IQ4_NL 公式部分仍是独立重写。
+    写实：这段位算法与 `src/kernels/block_decode.hpp:90-119` 的 `pt10_half_to_float`
+    CPU 分支（:94-117，不含 `#else` / `#endif` 两行预处理）逐行同构（同一个规范化循环 +
+    113 / 0x3FF / <<13），是两边各自实现的同一个 IEEE 标准转换，**不属于本脚本与内核
+    实现相互独立的部分**（详见模块 docstring）；块布局与 K-quant / IQ4_NL 公式部分
+    仍是独立重写。
     """
     sign = (h & 0x8000) << 16
     exp = (h >> 10) & 0x1F
@@ -364,7 +365,7 @@ def write_header(path: Path, vecs) -> None:
     out.append("// Independence, stated precisely: the block layouts and the K-quant / IQ4_NL dequant")
     out.append("// formulas do not consult src/kernels/block_decode.hpp. The half->float step is the one")
     out.append("// exception -- oracle half_to_f32 (kquant_oracle.py:53-79) and pt10_half_to_float")
-    out.append("// (src/kernels/block_decode.hpp:90-118, CPU bit-twiddling branch :93-116) implement the")
+    out.append("// (src/kernels/block_decode.hpp:90-119, CPU bit-twiddling branch :94-117) implement the")
     out.append("// same IEEE-754 binary16->binary32 bit algorithm (same normalization loop with 113 /")
     out.append("// 0x3FF / <<13). Both sides implement that IEEE standard conversion on their own, so the")
     out.append("// step is not a copy of block_decode.hpp, but it is also not an independent cross-check")
