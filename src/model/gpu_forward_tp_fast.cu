@@ -20,6 +20,9 @@
 //       lm_head RowSplit 本地行 gemv -> tp_allgather_rows 拼回全 vocab（1 次）。
 //     GDN 全 Replicated 无通信；final HC replicated；dense FullAttn only（稀疏 QSA
 //     触发时与旧 TP 一样抛 Unsupported）。
+//   * M5-1 PLE：PT10_GPU_PLE=1 且 profile.has_ple() 时各 rank 以 replicated 方式在
+//     layer_has_ple 层 attention HC read 之前注入 PLE（复用 gpu_ple 模块与进程级权重缓存/
+//     批量异步查表）；不新增集合通信，各 rank ngram/history 状态一致，失败不提交状态。
 #include "gpu_tp_dev.hpp"
 
 #include <cuda_runtime.h>
@@ -40,6 +43,7 @@
 #include "gpu_glue.hpp"
 #include "gpu_model.hpp"
 #include "gpu_ops.hpp"
+#include "gpu_ple.hpp"
 #include "kernels.hpp"
 #include "pt10/arch.hpp"
 #include "pt10/device.hpp"
@@ -408,6 +412,9 @@ class TpFastForward {
   GdnW gdn_;
   FullW full_;
   MoeW moe_;
+  // M5-1：TP 路径 PLE（各 rank replicated 计算，无新增集合通信；语义与单卡 fast 一致）。
+  GpuPleRuntime ple_;
+  bool ple_on_ = false;
   struct StateDev {
     float* conv_hist = nullptr;
     float* ssm = nullptr;
@@ -1334,9 +1341,17 @@ void TpFastForward::run_layer(std::uint32_t l) {
   prepare_state(l, cur_full_);
   lpool_peak_ = std::max(lpool_peak_, lpool_.total_bytes());
 
+  // M5-1：PLE 层先一次性批量查表（n_tokens×heads 行 → 一次异步 H2D），token 循环内消费。
+  if (ple_on_ && ple_.has_layer(l)) {
+    ple_.prepare_layer_tokens(l, tokens_.data(), ntok_);
+  }
   for (std::size_t t = 0; t < ntok_; ++t) {
     const std::uint32_t pos = pos_base_ + static_cast<std::uint32_t>(t);
     float* stack = stacks_[t];
+    // M5-1：PLE 在 PLE 层 attention HC read 之前向残差栈注入（各 rank replicated）。
+    if (ple_on_ && ple_.has_layer(l)) {
+      ple_.inject_token_prepared(l, t, stack);
+    }
     kernels::gpu_hc_read_with_scratch(stack, nm_a, up_a, di_a, inj_a, g_.hc_streams, hidden,
                                       lowrank, 1.0f, g_.eps, mixed_, xn_, lo_, gate_, inject_,
                                       nullptr);
@@ -1453,12 +1468,17 @@ void TpFastForward::run() {
     finals_[t] = palloc(hidden, "final");
   }
   ppool_bytes_ = ppool_.total_bytes();
+  if (gpu_ple_env_enabled()) {
+    ple_.begin(g_, p_, w_, st_, pos_base_);
+    ple_on_ = ple_.active();
+  }
   init_embedding();
   run_t0_ = Clock::now();
   for (std::uint32_t l = 0; l < g_.n_layers; ++l) run_layer(l);
   st_.position += static_cast<std::uint32_t>(ntok_);
   const Clock::time_point t_final = Clock::now();
   finish();
+  if (ple_on_) ple_.commit_to_state(st_);
   if (stats_) {
     const std::uint64_t rounds = rt_.exchange_rounds() - rounds_start_;
     const std::uint64_t xbytes = rt_.exchange_bytes() - bytes_start_;
@@ -1473,6 +1493,23 @@ void TpFastForward::run() {
                  (unsigned long long)xbytes,
                  std::chrono::duration<double, std::milli>(t_final - run_t0_).count(),
                  std::chrono::duration<double, std::milli>(Clock::now() - t_final).count());
+    if (ple_on_) {
+      const pt10::ple::gpu::PleGpuStagingStats pst = pt10::ple::gpu::ple_gpu_staging_stats();
+      std::fprintf(stderr,
+                   "[gpu-ple] rank=%u layers=%zu weights_device=%.1f MB table_read=%.1f KB "
+                   "history=%.1f KB weight_hits=%zu bytes_saved=%.1f MB ple_cache=%.1f MB "
+                   "stage_bytes=%zu stage_grows=%llu stage_async=%llu stage_sync=%llu "
+                   "stage_waits=%llu\n",
+                   tp_.tp_rank(), ple_.layer_count(),
+                   static_cast<double>(ple_.weights_device_bytes()) / 1048576.0,
+                   static_cast<double>(ple_.table_bytes_read()) / 1024.0,
+                   static_cast<double>(ple_.history_bytes()) / 1024.0, ple_.weight_hits(),
+                   static_cast<double>(ple_.weight_bytes_saved()) / 1048576.0,
+                   static_cast<double>(gpu_ple_cache_stats().device_bytes) / 1048576.0,
+                   pst.stage_bytes, (unsigned long long)pst.grow_count,
+                   (unsigned long long)pst.async_calls, (unsigned long long)pst.sync_calls,
+                   (unsigned long long)pst.wait_count);
+    }
     std::fflush(stderr);
   }
 }
@@ -1484,13 +1521,6 @@ void gpu_forward_hc_tp_fast(const GpuModelGeom& g, const arch::Profile& p, const
                             std::vector<float>* last_hidden, std::vector<float>* logits,
                             const parallel::TpWeightProvider& tp,
                             const parallel::RankRuntime& rt) {
-  // M4-5：TP 路径暂不支持 PLE（PT10_GPU_PLE=1 仅单卡 fast 前向支持）；显式拒绝避免静默忽略。
-  if (const char* ple_env = std::getenv("PT10_GPU_PLE");
-      ple_env != nullptr && ple_env[0] != '\0' && std::strcmp(ple_env, "0") != 0) {
-    throw Error(Error::Code::Unsupported,
-                "gpu_forward_hc_tp: PLE is not supported on the TP path (PT10_GPU_PLE=1)",
-                "unset PT10_GPU_PLE or use the single-rank gpu_forward_hc path");
-  }
   TpFastForward ff(g, p, w, tp, rt, tokens, st, last_hidden, logits);
   try {
     ff.run();

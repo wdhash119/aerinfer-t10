@@ -1941,12 +1941,16 @@ void FastForward::run_layer(std::uint32_t l) {
   lpool_peak_ = std::max(lpool_peak_, lpool_.total_bytes());
   bd_split(bd_load);
 
+  // M5-1：PLE 层先一次性批量查表（n_tokens×heads 行 → 一次异步 H2D），token 循环内消费。
+  if (ple_on_ && ple_.has_layer(l)) {
+    ple_.prepare_layer_tokens(l, tokens_.data(), ntok_);
+  }
   for (std::size_t t = 0; t < ntok_; ++t) {
     const std::uint32_t pos = pos_base_ + static_cast<std::uint32_t>(t);
     float* stack = stacks_[t];
     // M4-5：PLE 在 PLE 层（真实 blk.1）的 attention HC read 之前向残差栈注入（opt-in）。
     if (ple_on_ && ple_.has_layer(l)) {
-      ple_.inject_token(l, static_cast<std::int32_t>(tokens_[t]), stack);
+      ple_.inject_token_prepared(l, t, stack);
     }
     kernels::gpu_hc_read_with_scratch(stack, nm_a, up_a, di_a, inj_a, streams, hidden, lowrank,
                                       1.0f, g_.eps, mixed_, xn_, lo_, gate_, inject_, nullptr);
@@ -2114,13 +2118,23 @@ void FastForward::run() {
                    static_cast<double>(state_cache_saved_bytes_) / 1048576.0,
                    static_cast<double>(sc.device_bytes) / 1048576.0, weight_hits_, ec.hits);
       if (ple_on_) {
+        const pt10::ple::gpu::PleGpuStagingStats pst = pt10::ple::gpu::ple_gpu_staging_stats();
         std::fprintf(stderr,
                      "[gpu-ple] layers=%zu weights_device=%.1f MB table_read=%.1f KB "
-                     "history=%.1f KB\n",
+                     "history=%.1f KB weight_hits=%zu bytes_saved=%.1f MB ple_cache=%.1f MB "
+                     "stage_bytes=%zu stage_grows=%llu stage_async=%llu stage_sync=%llu "
+                     "stage_waits=%llu\n",
                      ple_.layer_count(),
                      static_cast<double>(ple_.weights_device_bytes()) / 1048576.0,
                      static_cast<double>(ple_.table_bytes_read()) / 1024.0,
-                     static_cast<double>(ple_.history_bytes()) / 1024.0);
+                     static_cast<double>(ple_.history_bytes()) / 1024.0,
+                     ple_.weight_hits(),
+                     static_cast<double>(ple_.weight_bytes_saved()) / 1048576.0,
+                     static_cast<double>(pt10::model::gpu_ple_cache_stats().device_bytes) /
+                         1048576.0,
+                     pst.stage_bytes, (unsigned long long)pst.grow_count,
+                     (unsigned long long)pst.async_calls, (unsigned long long)pst.sync_calls,
+                     (unsigned long long)pst.wait_count);
       }
       std::fflush(stderr);
     }

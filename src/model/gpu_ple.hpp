@@ -1,10 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
-// src/model/gpu_ple.hpp — M4-5 PLE 接入单卡 GPU fast 前向的内部运行时（owner: worker-ple）。
+// src/model/gpu_ple.hpp — M4-5 PLE 接入 GPU fast 前向的内部运行时（owner: worker-ple）。
 //
-// 设计（看板 T-14）：
+// 设计（看板 T-14；M5-1 / T-16 扩展）：
+//   * 单卡 fast（gpu_forward_fast.cu）与多 rank TP（gpu_forward_tp_fast.cu，各 rank replicated、
+//     无新增集合通信）共用本运行时。
 //   * 开关：环境变量 PT10_GPU_PLE=1 启用（默认关；PLE 会改变 logits，故 opt-in 以保既有
 //     golden 与 Engine TP e2e）。启用条件：profile.has_ple() 且存在 layer_has_ple 层
 //     （真实 [1] → blk.1 在 attention HC read 之前向 4 流残差栈注入）。
+//   * M5-1 权重冷/热缓存与原 dtype 上传不变；40.2 MB/层进进程级 256 MiB 预算权重缓存（键=
+//     device+权重表+张量地址/字节/几何/dtype/内容抽样摘要），第二次调用命中并计入
+//     weight_hits/bytes_saved；预算不足回退当次 PleGpuWeightBuffer。
+//   * M5-1 查表：layer 内一次批量 gather n_tokens×heads 行（真实 prefill 6,528 B）到常驻
+//     pinned/device staging（PleGpuRowStaging）+ 一次 async H2D + decode kernel，token 循环消费
+//     （去每 token cudaMalloc/cudaMemcpy/sync/cudaFree）。
 //   * 权重：GgufWeightTable::raw_view 取 mmap 原始字节（ple_key/ple_value BF16、norm F32、
 //     ple_conv1d F16），经 src/ple/ple_gpu 的 PleGpuWeightBuffer 原 dtype 上传（kernel 内解码，
 //     不转 F32 层缓存）；通用 WeightTable（合成测试）走 find() 的 F32 矩阵上传。
@@ -44,6 +52,18 @@ namespace pt10::model {
 /// PT10_GPU_PLE 是否启用（未设/空/"0" 为关；其余非空值视为开，文档口径 =1）。
 bool gpu_ple_env_enabled();
 
+/// M5-1：进程级 PLE 权重缓存诊断（40.2 MB/层，跨 gpu_forward_hc / TP 调用命中）。
+struct GpuPleCacheStats {
+  std::uint64_t hits = 0;        ///< 缓存命中次数（按层统计，含单卡/TP）
+  std::uint64_t misses = 0;      ///< 未命中/上传次数
+  std::uint64_t bytes_saved = 0; ///< 命中时免于 H2D 的 host 源字节累计
+  std::size_t device_bytes = 0;  ///< 当前缓存占用显存（字节）
+  std::size_t budget_bytes = 0;  ///< 缓存显存预算（字节）
+};
+GpuPleCacheStats gpu_ple_cache_stats();
+/// 测试用：只清零 hits/misses/bytes_saved 计数，不清缓存条目。
+void gpu_ple_cache_reset_stats();
+
 /// 单卡 fast 前向的 PLE 运行时（每次 gpu_forward_hc 调用 begin → 每 token inject → commit）。
 /// 非线程安全；生命周期 = 单次 forward 调用（设备缓冲随对象析构释放）。
 class GpuPleRuntime {
@@ -65,6 +85,12 @@ class GpuPleRuntime {
   /// 推进内部 ngram context 副本（commit_to_state 才提交到 host 状态）。
   void inject_token(std::uint32_t layer, std::int32_t token, float* dev_stack);
 
+  /// M5-1：层内批量查表（一次 host gather n_tokens×heads 行 → 一次异步 H2D → decode）；
+  /// 推进内部 ngram context 副本（commit_to_state 才提交）。必须在 token 注入前对该层调用。
+  void prepare_layer_tokens(std::uint32_t layer, const int* tokens, std::size_t n_tokens);
+  /// M5-1：用 prepare_layer_tokens 已解码的第 token_index 个 emb 注入 dev_stack。
+  void inject_token_prepared(std::uint32_t layer, std::size_t token_index, float* dev_stack);
+
   /// finish 成功后调用：把 device history D2H 并写入 st.ple（含 ngram_previous）。
   void commit_to_state(GpuModelState& st);
 
@@ -73,7 +99,8 @@ class GpuPleRuntime {
   std::size_t table_bytes_read() const noexcept { return table_bytes_read_; }
   std::size_t history_bytes() const noexcept;
   std::size_t layer_count() const noexcept { return layers_.size(); }
-
+  std::size_t weight_hits() const noexcept { return weight_hits_; }
+  std::size_t weight_bytes_saved() const noexcept { return weight_bytes_saved_; }
  private:
   struct Layer {
     std::uint32_t layer = 0;
@@ -88,7 +115,11 @@ class GpuPleRuntime {
     pt10::ple::PleNgramConstants constants;
     pt10::ple::PleNgramContext context;  ///< 工作副本（逐 token 推进；commit 时提交）
     pt10::ple::gpu::PleGpuInjector injector;
-    pt10::ple::gpu::PleGpuWeightBuffer weights;
+    pt10::ple::gpu::PleGpuWeights weights_view{};  ///< device 权重视图（进程缓存或 fallback）
+    std::size_t weights_bytes = 0;                  ///< 本层权重 device 字节
+    std::unique_ptr<pt10::ple::gpu::PleGpuWeightBuffer> fallback_weights;  ///< 预算不足时回退
+    pt10::ple::gpu::PleGpuBuffer emb_batch;         ///< [n_tokens, embed_dim] device
+    std::size_t prepared_tokens = 0;                ///< emb_batch 已准备 token 数
   };
 
   Layer* find_layer(std::uint32_t layer) noexcept;
@@ -100,6 +131,9 @@ class GpuPleRuntime {
   std::uint64_t table_cols_ = 0;
   std::size_t table_entry_bytes_ = 0;
   std::size_t table_bytes_read_ = 0;
+  std::uint64_t weight_epoch_ = 0;
+  std::size_t weight_hits_ = 0;
+  std::size_t weight_bytes_saved_ = 0;
 };
 
 }  // namespace pt10::model

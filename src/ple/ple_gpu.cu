@@ -401,64 +401,291 @@ bool PleGpuWeightBuffer::upload(const PleGpuParams& params, const PleGpuWeightsS
 PleGpuWeights PleGpuWeightBuffer::view() const noexcept { return weights_; }
 
 // ---------------------------------------------------------------------------
+// M5-1：独立 weight 上传/释放（供进程级 PLE 权重缓存复用）
+// ---------------------------------------------------------------------------
+
+void free_weights_device(PleGpuWeights* w) {
+  if (w == nullptr) return;
+  const void* ptrs[6] = {w->key.data,       w->value.data,   w->norm_key.data,
+                         w->norm_query.data, w->norm_conv.data, w->conv.data};
+  for (int i = 0; i < 6; ++i) {
+    if (ptrs[i] != nullptr) (void)cudaFree(const_cast<void*>(ptrs[i]));
+  }
+  *w = PleGpuWeights{};
+}
+
+bool upload_weights_device(const PleGpuParams& params, const PleGpuWeightsSource& host,
+                           PleGpuWeights* out, std::size_t* device_bytes, std::string& err) {
+  err.clear();
+  if (device_bytes != nullptr) *device_bytes = 0;
+  if (out == nullptr) return fail(err, "upload_weights_device: null out");
+  *out = PleGpuWeights{};
+  if (params.streams == 0 || params.hidden == 0 || params.embed_dim == 0 || params.taps == 0 ||
+      params.dilation == 0) {
+    return fail(err, "upload_weights_device: zero dimension");
+  }
+  const std::uint64_t width = static_cast<std::uint64_t>(params.streams) * params.hidden;
+  const std::uint64_t elems[6] = {
+      width * params.embed_dim,                                       // key
+      static_cast<std::uint64_t>(params.hidden) * params.embed_dim,   // value
+      width,                                                          // norm_key
+      width,                                                          // norm_query
+      width,                                                          // norm_conv
+      width * params.taps,                                            // conv
+  };
+  const PleGpuTensor* src[6] = {&host.key,       &host.value,   &host.norm_key,
+                                &host.norm_query, &host.norm_conv, &host.conv};
+  PleGpuTensor* dst[6] = {&out->key,       &out->value,   &out->norm_key,
+                          &out->norm_query, &out->norm_conv, &out->conv};
+  std::size_t used = 0;
+  for (int i = 0; i < 6; ++i) {
+    if (src[i]->data == nullptr) {
+      free_weights_device(out);
+      return fail(err, "upload_weights_device: null host weight pointer");
+    }
+    if (!dtype_valid(src[i]->dtype)) {
+      free_weights_device(out);
+      return fail(err, "upload_weights_device: invalid dtype");
+    }
+    const std::size_t es = dtype_bytes(src[i]->dtype);
+    const std::uint64_t bytes64 = elems[i] * es;
+    if (bytes64 == 0 || bytes64 > (static_cast<std::uint64_t>(1) << 40)) {
+      free_weights_device(out);
+      return fail(err, "upload_weights_device: weight size overflow");
+    }
+    const std::size_t bytes = static_cast<std::size_t>(bytes64);
+    void* d = nullptr;
+    cudaError_t e = cudaMalloc(&d, bytes);
+    if (e != cudaSuccess) {
+      free_weights_device(out);
+      return fail(err, std::string("upload_weights_device: cudaMalloc: ") + cudaGetErrorString(e));
+    }
+    e = cudaMemcpy(d, src[i]->data, bytes, cudaMemcpyHostToDevice);
+    if (e != cudaSuccess) {
+      (void)cudaFree(d);
+      free_weights_device(out);
+      return fail(err, std::string("upload_weights_device: cudaMemcpy: ") + cudaGetErrorString(e));
+    }
+    dst[i]->data = d;
+    dst[i]->dtype = src[i]->dtype;
+    used += bytes;
+  }
+  if (device_bytes != nullptr) *device_bytes = used;
+  return true;
+}
+
+// ---------------------------------------------------------------------------
 // 查表
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// M5-1：常驻 row staging（pinned host + device；按需增长，不按调用释放）
+// ---------------------------------------------------------------------------
+namespace {
+
+struct RowStaging {
+  int device = -1;
+  unsigned char* host_pinned = nullptr;
+  unsigned char* dev_stage = nullptr;
+  std::size_t bytes = 0;
+  void* event_raw = nullptr;  ///< cudaEvent_t（copy 完成事件；复用 host 缓冲前等待）
+  bool pending = false;
+  std::uint64_t async_calls = 0;
+  std::uint64_t sync_calls = 0;
+  std::uint64_t grow_count = 0;
+  std::uint64_t wait_count = 0;
+
+  cudaEvent_t ev() const { return reinterpret_cast<cudaEvent_t>(event_raw); }
+
+  void hard_release() {
+    if (event_raw != nullptr) {
+      (void)cudaEventSynchronize(ev());
+      (void)cudaEventDestroy(ev());
+      event_raw = nullptr;
+    }
+    if (host_pinned != nullptr) {
+      (void)cudaFreeHost(host_pinned);
+      host_pinned = nullptr;
+    }
+    if (dev_stage != nullptr) {
+      (void)cudaFree(dev_stage);
+      dev_stage = nullptr;
+    }
+    bytes = 0;
+    pending = false;
+  }
+
+  bool ensure_event(std::string& err) {
+    if (event_raw != nullptr) return true;
+    cudaEvent_t e = nullptr;
+    const cudaError_t ce = cudaEventCreateWithFlags(&e, cudaEventDisableTiming);
+    if (ce != cudaSuccess) {
+      return fail(err, std::string("row staging: cudaEventCreate: ") + cudaGetErrorString(ce));
+    }
+    event_raw = reinterpret_cast<void*>(e);
+    return true;
+  }
+
+  /// 等上一次异步 H2D 完成（通常已由后续 kernel/最终同步完成，query 即可）。
+  bool wait_pending(std::string& err) {
+    if (!pending) return true;
+    if (event_raw == nullptr) {
+      pending = false;
+      return true;
+    }
+    cudaError_t q = cudaEventQuery(ev());
+    if (q == cudaErrorNotReady) {
+      (void)cudaGetLastError();  // 清非致命状态；cudaErrorNotReady 不是粘性错误
+      ++wait_count;
+      q = cudaEventSynchronize(ev());
+    }
+    if (q != cudaSuccess) {
+      pending = false;
+      return fail(err, std::string("row staging: event wait: ") + cudaGetErrorString(q));
+    }
+    pending = false;
+    return true;
+  }
+
+  bool ensure(int dev, std::size_t need, std::string& err) {
+    if (device != dev) {
+      hard_release();
+      device = dev;
+    }
+    if (need <= bytes) return true;
+    if (!wait_pending(err)) return false;
+    if (host_pinned != nullptr) {
+      (void)cudaFreeHost(host_pinned);
+      host_pinned = nullptr;
+    }
+    if (dev_stage != nullptr) {
+      (void)cudaFree(dev_stage);
+      dev_stage = nullptr;
+    }
+    bytes = 0;
+    const std::size_t alloc = (need + 255u) / 256u * 256u;
+    void* hp = nullptr;
+    cudaError_t e = cudaMallocHost(&hp, alloc);
+    if (e != cudaSuccess) {
+      return fail(err, std::string("row staging: cudaMallocHost: ") + cudaGetErrorString(e));
+    }
+    void* dp = nullptr;
+    e = cudaMalloc(&dp, alloc);
+    if (e != cudaSuccess) {
+      (void)cudaFreeHost(hp);
+      return fail(err, std::string("row staging: cudaMalloc: ") + cudaGetErrorString(e));
+    }
+    host_pinned = static_cast<unsigned char*>(hp);
+    dev_stage = static_cast<unsigned char*>(dp);
+    bytes = alloc;
+    ++grow_count;
+    return true;
+  }
+};
+
+RowStaging& row_staging() {
+  // 进程级常驻（故意 leak，避免 CUDA runtime 卸载后的析构顺序问题，同 T-8 缓存约定）。
+  static RowStaging* s = new RowStaging();
+  return *s;
+}
+
+bool lookup_rows_raw_impl(const void* host_base, std::uint64_t rows, std::uint64_t cols,
+                          std::size_t entry_bytes, const std::uint64_t* row_ids, std::size_t n,
+                          float* dev_out, bool sync, const char* fn, std::string& err) {
+  err.clear();
+  if (n == 0) return true;
+  if (host_base == nullptr || row_ids == nullptr || dev_out == nullptr) {
+    return fail(err, std::string(fn) + ": null host_base/row_ids/dev_out");
+  }
+  if (rows == 0 || cols == 0 || cols % 32 != 0 || entry_bytes != (cols / 32) * 34) {
+    return fail(err, std::string(fn) +
+                          ": table geometry is not Q8_0 (cols%32==0, entry=cols/32*34)");
+  }
+  if (entry_bytes != 0 && n > (static_cast<std::size_t>(-1)) / entry_bytes) {
+    return fail(err, std::string(fn) + ": row count * entry_bytes overflow");
+  }
+  for (std::size_t i = 0; i < n; ++i) {
+    if (row_ids[i] >= rows) {
+      return fail(err, std::string(fn) + ": row out of range: " + std::to_string(row_ids[i]));
+    }
+  }
+  int dev = -1;
+  if (cudaGetDevice(&dev) != cudaSuccess) {
+    return fail(err, std::string(fn) + ": cudaGetDevice failed");
+  }
+  RowStaging& st = row_staging();
+  const std::size_t stage_bytes = n * entry_bytes;
+  if (!st.ensure(dev, stage_bytes, err)) return false;
+  // 上一次异步 H2D 可能仍在读 pinned host 缓冲；复用前轻量等待（通常已完成）。
+  if (!st.wait_pending(err)) return false;
+  const auto* host = static_cast<const unsigned char*>(host_base);
+  for (std::size_t i = 0; i < n; ++i) {
+    std::memcpy(st.host_pinned + i * entry_bytes, host + row_ids[i] * entry_bytes, entry_bytes);
+  }
+  cudaError_t e = cudaMemcpyAsync(st.dev_stage, st.host_pinned, stage_bytes,
+                                  cudaMemcpyHostToDevice, 0);
+  if (e != cudaSuccess) {
+    return fail(err, std::string(fn) + ": cudaMemcpyAsync H2D: " + cudaGetErrorString(e));
+  }
+  if (!st.ensure_event(err)) return false;
+  e = cudaEventRecord(st.ev(), 0);
+  if (e != cudaSuccess) {
+    return fail(err, std::string(fn) + ": cudaEventRecord: " + cudaGetErrorString(e));
+  }
+  st.pending = true;
+  const int threads = 128;
+  decode_q8_0_rows_kernel<<<static_cast<unsigned int>(n), threads>>>(
+      st.dev_stage, static_cast<long long>(entry_bytes), static_cast<long long>(cols),
+      static_cast<long long>(n), dev_out);
+  e = cudaGetLastError();
+  if (e != cudaSuccess) {
+    return fail(err, std::string(fn) + ": kernel launch: " + cudaGetErrorString(e));
+  }
+  if (sync) {
+    ++st.sync_calls;
+    e = cudaStreamSynchronize(0);
+    if (e != cudaSuccess) {
+      return fail(err, std::string(fn) + ": sync: " + cudaGetErrorString(e));
+    }
+  } else {
+    ++st.async_calls;
+  }
+  return true;
+}
+
+}  // namespace
 
 bool lookup_rows_raw_device(const void* host_base, std::uint64_t rows, std::uint64_t cols,
                             std::size_t entry_bytes, const std::uint64_t* row_ids,
                             std::size_t n, float* dev_out, std::string& err) {
-  err.clear();
-  if (n == 0) return true;
-  if (host_base == nullptr || row_ids == nullptr || dev_out == nullptr) {
-    return fail(err, "lookup_rows_raw_device: null host_base/row_ids/dev_out");
-  }
-  if (rows == 0 || cols == 0 || cols % 32 != 0 || entry_bytes != (cols / 32) * 34) {
-    return fail(err,
-                "lookup_rows_raw_device: table geometry is not Q8_0 (cols%32==0, entry=cols/32*34)");
-  }
-  for (std::size_t i = 0; i < n; ++i) {
-    if (row_ids[i] >= rows) {
-      return fail(err, "lookup_rows_raw_device: row out of range: " + std::to_string(row_ids[i]));
-    }
-  }
-  const auto* host = static_cast<const unsigned char*>(host_base);
+  return lookup_rows_raw_impl(host_base, rows, cols, entry_bytes, row_ids, n, dev_out, true,
+                              "lookup_rows_raw_device", err);
+}
 
-  // 只复制选中行的原始字节（每行 entry_bytes）；不整表 decode/上传。
-  const std::size_t stage_bytes = n * entry_bytes;
-  std::vector<unsigned char> staged(stage_bytes);
-  for (std::size_t i = 0; i < n; ++i) {
-    std::memcpy(staged.data() + i * entry_bytes, host + row_ids[i] * entry_bytes, entry_bytes);
-  }
-  unsigned char* d_rows = nullptr;
-  cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&d_rows), stage_bytes);
-  if (e != cudaSuccess) {
-    return fail(err, std::string("lookup_rows_raw_device: cudaMalloc: ") + cudaGetErrorString(e));
-  }
-  bool ok = true;
-  e = cudaMemcpy(d_rows, staged.data(), stage_bytes, cudaMemcpyHostToDevice);
-  if (e != cudaSuccess) {
-    ok = fail(err, std::string("lookup_rows_raw_device: cudaMemcpy H2D: ") +
-                       cudaGetErrorString(e));
-  }
-  if (ok) {
-    const int threads = 128;
-    decode_q8_0_rows_kernel<<<static_cast<unsigned int>(n), threads>>>(
-        d_rows, static_cast<long long>(entry_bytes), static_cast<long long>(cols),
-        static_cast<long long>(n), dev_out);
-    e = cudaGetLastError();
-    if (e != cudaSuccess) {
-      ok = fail(err, std::string("lookup_rows_raw_device: kernel launch: ") +
-                         cudaGetErrorString(e));
-    }
-  }
-  if (ok) {
-    e = cudaStreamSynchronize(0);
-    if (e != cudaSuccess) {
-      ok = fail(err, std::string("lookup_rows_raw_device: sync: ") + cudaGetErrorString(e));
-    }
-  }
-  (void)cudaFree(d_rows);
-  return ok;
+bool lookup_rows_raw_device_async(const void* host_base, std::uint64_t rows, std::uint64_t cols,
+                                  std::size_t entry_bytes, const std::uint64_t* row_ids,
+                                  std::size_t n, float* dev_out, std::string& err) {
+  return lookup_rows_raw_impl(host_base, rows, cols, entry_bytes, row_ids, n, dev_out, false,
+                              "lookup_rows_raw_device_async", err);
+}
+
+PleGpuStagingStats ple_gpu_staging_stats() {
+  RowStaging& s = row_staging();
+  PleGpuStagingStats out;
+  out.async_calls = s.async_calls;
+  out.sync_calls = s.sync_calls;
+  out.grow_count = s.grow_count;
+  out.wait_count = s.wait_count;
+  out.stage_bytes = s.bytes;
+  return out;
+}
+
+void ple_gpu_staging_stats_reset() {
+  RowStaging& s = row_staging();
+  s.async_calls = 0;
+  s.sync_calls = 0;
+  s.grow_count = 0;
+  s.wait_count = 0;
 }
 
 bool lookup_rows_device(const PleTable& table, const std::uint64_t* row_ids, std::size_t n,

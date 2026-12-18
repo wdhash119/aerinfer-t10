@@ -4,7 +4,9 @@
 
 > 第四轮补充（worker-ple，看板 T-14 / M4-5，2026-12-18）：新增 §1.10 记录 PLE opt-in（`PT10_GPU_PLE=1`）
 > 接入单卡 GPU 前向的实测结果与 golden 未变回归；§1.7 与 §2 中「PLE 表尚未进入前向」旧句已更新为
-> 「opt-in 已接、默认关、TP 不支持」。
+> 「opt-in 已接、默认关」。
+> 第五轮补充（worker-ple，看板 T-16 / M5-1，2026-12-18）：新增 §1.11 记录 PLE 补全（TP 路径 PLE 支持、
+> PLE 权重跨调用缓存、常驻 staging 批量异步查表）；§1.7/§2/§3 中「TP 不支持 / 尚未进入前向」旧句同步更新。
 口径：**只收有命令与输出行支撑的实测**，每个数字标注来源（哪个 worker / 看板消息 / 哪条命令）与当时的负载条件。
 未亲手复测、只是移交声明或仍缺实现的内容一律列在「未验」，不混入「已验」。
 
@@ -323,7 +325,7 @@ worker 纯命令循环；`pt10-serve --topology SPEC` 透传，空 spec 保持�
   真实 bundle 的这两个 metadata 键恒为 0，因此现网行为不变；旧测已改为「一致 desc 被接受」。
 - 仍未接：RK4V4 `encode/decode` 按 v1 计划抛 `Unsupported`。PLE 表已于 M4-5（T-14，2026-12-18）**opt-in**
   接进单卡 GPU 前向（`PT10_GPU_PLE=1`，默认关；`GgufWeightTable::raw_view` 选行，不整表 decode；
-  TP 路径在 `PT10_GPU_PLE=1` 时抛 `Unsupported`），见 §1.10。
+  M5-1 / T-16 起多 rank TP 同样支持 PLE，各 rank replicated，见 §1.10/§1.11）。
 
 ### 1.8 M2 收口：真实 Engine 接 HTTP / 单卡与 4 卡真权重前向（移交记录 + T-4 本轮核对）
 
@@ -436,6 +438,61 @@ worker 纯命令循环；`pt10-serve --topology SPEC` 透传，空 spec 保持�
   （+`.peak`）、`t14-real-default.log`、`t14-tp-ple-reject.log`、`t14-test-model.log`、`t14-ple-*.log`。
   实现与限制见 `.context/pt10-2026-12/m4-ple-integration-report.md`。
 
+### 1.11 M5-1：PLE 补全——TP 路径 PLE + 权重跨调用缓存 + 常驻 staging 批量异步查表（worker-ple / T-16 本轮实测）
+
+- 改动（`/public/src/pt10-ple` clean 构建 59/59 ALL OK；相对 HEAD 933fc8f 严格限 ownedScope 8 文件）：
+  - **TP 路径 PLE**（`gpu_forward_tp_fast.cu`）：移除 `PT10_GPU_PLE=1` 的 `Unsupported` 拒绝；复用
+    `GpuPleRuntime`，在 `layer_has_ple` 层 attention HC read 前按单卡一致语义注入；各 rank replicated
+    计算（无新增集合通信，ngram/history 状态各 rank 一致），状态仅在 `finish()` 成功后
+    `commit_to_state`。
+  - **PLE 权重进程级缓存**（`gpu_ple.{hpp,cu}` + `ple_gpu.{hpp,cu}` 的 `upload_weights_device`）：
+    256 MiB 预算，键=device+权重表指针+各张量地址/字节/几何/dtype/内容抽样摘要，调用期间固定、
+    设备切换失效、预算不足回退当次 `PleGpuWeightBuffer`；`[gpu-ple]` 输出 `weight_hits` / `bytes_saved` / `ple_cache`。
+  - **查表 staging 常驻/批量异步**（`ple_gpu.{hpp,cu}` `PleGpuRowStaging` + `lookup_rows_raw_device_async`）：
+    进程常驻 pinned host gather + device staging（按需增长，复用前 event query/等待），层内一次
+    批量 gather `n_tokens×heads` 行（真实 prefill 48×136 B=6,528 B）→ 一次 `cudaMemcpyAsync` H2D +
+    decode kernel，token 循环消费；不再每 token `cudaMalloc`/`cudaMemcpy`/`cudaStreamSynchronize`/`cudaFree`；
+    旧同步 API 保留兼容（共用常驻 staging）。加载权重时补充校验 `n_bytes == rows*cols*dtype_size`。
+- 合成（与 longctx 在 GPU0 并发期间用 GPU1/2 跑正确性，非计时窗口；日志 `m5-synth-note.txt`）：
+  - `pt10_test_gpu_model`：0 failed（rc=77），synthetic-ple 多步 0.000e+00、reset 0.000e+00、
+    GPU(PLE) vs CPU(PLE) logits 1.788e-07/hidden 1.192e-07/history 7.153e-07；新增缓存/ staging 断言：
+    第 1 次调用 hits=0 misses=1 bytes_saved=0 device_bytes=331264、staging async=1 sync=0 grows=1
+    bytes=1792；3 次 decode 后 hits=3 misses=1 bytes_saved=993792、staging async=4 sync=0 grows=1。
+  - `pt10_test_gpu_model_tp` 默认 2-rank/4-rank PASS（rounds=22，5.960e-08 / 1.192e-07）；
+    `PT10_GPU_PLE=1` 合成 2-rank PASS（rounds=22，logits max|tp-single|=5.960e-08 hidden=2.980e-08，
+    vs CPU logits=1.788e-07 hidden=1.192e-07，多步 5.960e-08/2.980e-08，off/on diff=0.8702）；
+    4-rank PASS（rounds=22，logits 2.980e-08、hidden 2.980e-08–5.960e-08，vs CPU 1.788e-07/1.192e-07，
+    多步 2.980e-08–5.960e-08）；无缓存断言失败；TP2 `PT10_GPU_STATS=1` 日志显示第 2 次调用起
+    `weight_hits=1 bytes_saved=0.3 MB`、`stage_async` 递增且 `stage_sync=0`。
+  - `pt10_test_model` 668 passed/0 failed；`pt10_test_ple` ALL PASS；`pt10_test_ple_gpu` 默认 rc=77 ALL PASS
+    （真实表部分需 `PT10_REAL_WEIGHTS=1`，本轮未重跑）。
+- 真实单卡 PLE（独占 GPU0 锁，四卡跑前 0 MiB → 跑后 0 MiB；含合成用例后唯一一次 40 层 3-token +
+  `PT10_REAL_DECODE_STEP=1`）：prefill **1129.1 ms**（T-14 为 1189.6 ms），decode 步 **553.1 ms**
+  （T-14 为 605.6 ms）；logits `nan=0 inf=0 min=-9.4318 max=8.3547 mean=-0.51023`、hidden
+  `mean=0.03462 max|.|=10.5698`、top-1=96021、top-10 `96021 111267 40354 76356 200676 82405 83678 98434 96598 53009`
+  与 T-14 逐项一致；state ngram_prev=[3,2]/history=73,728；decode logits[4960]=2.0278、pos=4。
+  `[gpu-ple]` prefill：weights=40.2 MB、table_read=6.4 KB、history=288.0 KB、weight_hits=0、
+  ple_cache=40.5 MB、stage_bytes=6656、stage_grows=2（含合成）、stage_async=6（含合成 5）、stage_sync=0、
+  stage_waits=0；decode 步：weight_hits=1、**bytes_saved=40.2 MB**、table_read=2.1 KB、stage_async=7、
+  stage_sync=0、stage_grows 不变、stage_waits=0。采样（~0.15 s）GPU0 峰值 **827 MiB**、
+  进程 Anonymous 峰值 **177,744 KB≈173.6 MiB**。
+- 真实 TP4 PLE（独占四卡、仅 1 次实际前向；首次尝试在 `begin` 前因测试宿主误传合成表 env 失败未进入前向，
+  已修测试后重跑）：PASS rc=0，top-1=**96021**、top-10 **10/10** 与单卡 PLE 一致、nan=inf=0、
+  logits `min=-9.4317 max=8.3547 mean=-0.51020`、hidden `mean=0.03462 max=10.5696`；
+  `rounds=154`、`exchange_bytes=4,505,088` 不变；wall 1077–1099 ms（rank0 1091，layers_wall
+  1022.1–1028.1 ms + final 36.7–36.8 ms）、每卡 GPU 采样峰值 **393/397/397/397 MiB**、
+  进程树 Anonymous 峰值 **459,884 KB≈449.1 MiB**；与单卡 PLE 的二进制 dump 对比：logits max|Δ|=
+  **2.236e-04**（rel 2.371e-05）、hidden max|Δ|=**2.968e-04**（rel 2.808e-05），均 ≤1e-3；
+  四 rank PLE state 均 initialized=1/ngram=[3,2]/history=73,728；每 rank `[gpu-ple]`
+  weights=40.2 MB/table_read=6.4 KB/history=288.0 KB/weight_hits=0/bytes_saved=0（仅 1 次前向）/
+  ple_cache=40.2 MB/stage_bytes=6656/stage_grows=1/stage_async=1/stage_sync=0。
+- 限制 / 备注：PLE 权重缓存为独立进程级 256 MiB 预算（不并入 T-8 1.5 GiB 权重缓存；TP 路径本身无
+  T-8 权重缓存）；TP 路径 `bytes_uploaded` 统计不含 PLE 缓存上传的 40.2 MB；默认无 PLE 路径代码路径不变
+  （合成默认 PASS；真实默认 golden 未在本轮重跑，T-14 实测 10/10/top-1=4960 仍为基线，verifier 可复跑）；
+  Engine/HTTP 端 PLE e2e 仍未验证；`pt10_test_ple_gpu` 真实表部分未重跑。
+- 日志：`/public/src/pt10-ple/logs/m5-*.log`（+`.peak`、`m5-real-*.bin`），本地证据
+  `.context/pt10-2026-12/evidence/m5-ple/logs/`。实现与证据分级见 `.context/pt10-2026-12/m5-ple-report.md`。
+
 ---
 
 ## 2. 未验（无实测结果 / 仍缺实现，禁止当成已完成）
@@ -448,7 +505,7 @@ worker 纯命令循环；`pt10-serve --topology SPEC` 透传，空 spec 保持�
 | ~~35B 四卡端到端出 token（M2 目标）~~ | **已完成（移交记录，§1.8）**：M2-6 `36017d7` 4 卡 TP4 真实 bundle 40 层 3-token top-10 10/10、top-1=4960、`rounds=154`、`4,505,088 B/rank`、墙钟 260.19 s、每卡 1513 MiB；单卡同口径 144.3 s / 2077 MiB（`2b744b7`）。M3 目标是性能重构（144.3 s → ≤15 s），不属未验 | — |
 | ~~tokenizer `--gguf` 真实路径~~ | **已关闭**：T-17 已落盘 `Tokenizer::from_gguf`，verifier-api2 真实 `--gguf` 起服并跑通两族 API（见 §1.5） | — |
 | ~~API 接真 Engine（`pt10_engine`）~~ | **已关闭（M2-5 `68c329e`，移交记录见 §1.8）**：`pt10-serve --gguf <bundle>`（不带 `--mock-model`）走 `Engine::create` 真引擎，前向由 `PT10_ENGINE_BACKEND=cpu|gpu|auto` 选择；`--mock-model` 路径保留。**多 rank TP 已接（T-10 / M4-4，见 §1.9）**：`pt10-serve --topology tp2|tp4` 或 `Engine::create(..., TopologyHandle{"tp2"}, ...)`，真实 TP2 e2e 19/0、147 断言无 GPU 单测；仍开口仅 PP send/recv、lm_head root-only gather、失败超时（见 `docs/ENGINE_TP.md` §7） | — |
-| PLE 表接入前向 | **opt-in 已接（M4-5 / T-14，2026-12-18）**：`PT10_GPU_PLE=1` 单卡 GPU fast 在 PLE 层 attention HC read 前注入（`src/model/gpu_ple.{hpp,cu}` + `gpu_forward_fast.cu`），状态 `GpuModelState::ple` 跨调用持久，`reset()` 清空；真实表只 mmap 选行 136 B/行不整表 decode。默认关（无 PLE golden 未变）；多 rank TP 在 `PT10_GPU_PLE=1` 时明确 `Unsupported`；实测见 §1.10。CPU 参考钩子仅测试用（`GgufWeightTable` 本身不枚举 PLE 张量，测试经 raw_view 包装供给权重） | — |
+| PLE 表接入前向 | **opt-in 已接（M4-5 / T-14；M5-1 / T-16 补全）**：`PT10_GPU_PLE=1` 单卡 fast 与多 rank TP 均在 PLE 层 attention HC read 前注入（`src/model/gpu_ple.{hpp,cu}` + `gpu_forward_fast.cu`/`gpu_forward_tp_fast.cu`，TP 各 rank replicated 无新增集合通信），状态 `GpuModelState::ple` 跨调用持久，`reset()` 清空；真实表只 mmap 选行 136 B/行不整表 decode。M5-1 起 PLE 权重 40.2 MB 进进程级缓存（第二次调用命中 bytes_saved=40.2 MB），查表改常驻 staging 批量异步（stage_sync=0）。默认关（无 PLE golden 未变）；真实 TP4 PLE top-1=96021/top10 10/10/rounds=154/bytes=4,505,088 不变；实测见 §1.10/§1.11。Engine/HTTP 端 PLE e2e 仍未验；CPU 参考钩子仅测试用 | — |
 | ~~T-2 `upload()`/`load_layer()` GPU 路径~~ | **已关闭**：`PT10_GGUF_GPU_SMOKE=1` 实测 3507/0（+51 站点），真实 Q4_K 3-D 144 MiB 上卡头/尾各 1 MiB + 4608 B 行切片逐字节一致（见 §1.3；verifier-loader T-5 = PASS） | — |
 | `split.tensors.count` 一致性校验 | **v0 有意不做**（协调器裁决）。观测：text 片无任何 `split.*` 键（911 张量），ple 片声明 `split.count=2/no=1/tensors.count=912`（实有 1 张量），bundle 合计 912 = 911+1。正确口径需跨片求和，本层无此契约 | 已登记缺口（见 §1.3） |
 | T-2 `unsloth-UD-Q8_K_XL` 分片、`-of-` 分片目录运行时断言 | T-2 自述未断言（manifest bundle 与 text 单文件已实测） | w-loader |
@@ -489,9 +546,9 @@ M2 收口后（§1.8，M2-5/M2-2b/M2-6 移交记录）：真实权重整模前�
    `--mock-model` 路径保留。~~多 rank TP Engine~~ → **已完成（T-10 / M4-4，§1.9）**：`--topology tp2|tp4`
    + fork worker + 控制帧 + `gpu_forward_hc_tp`，空 spec 保持单进程；边界（PP、root-only lm_head、失败
    超时）见 `docs/ENGINE_TP.md` §7。
-6. **PLE 接入前向**（仍开口）：`open_from_bundle` 已接真 `GgufBundle`（见 §1.7），但表本身尚未进入前向。
-   需要 Profile 侧表维度/hash 参数：`ple.table_rows/cols` 从 text 分片读出恒为 0，
-   表维度只能从 ple 分片的 `per_layer_token_embd.weight` 目录取（cols=128、rows=160,003,584、entry=136 B）。
+6. ~~**PLE 接入前向**~~ → **已落地**：M4-5（T-14）opt-in 单卡接入；M5-1（T-16）补 TP 路径 PLE、
+   PLE 权重跨调用缓存与常驻 staging 批量异步查表（见 §1.10/§1.11）。表维度来自 ple 分片目录
+   （cols=128、rows=160,003,584、entry=136 B），前向经 `GgufWeightTable::raw_view` 按行读取，不整表 decode。
 7. ~~**TP 4-rank**~~ → **已关闭**（见 §1.6）；仍开口：2TP+2PP 的 send/recv 选 A 推迟到 M2（协调器裁决）。
 8. **`split.tensors.count` 一致性校验**：v0 有意不做（协调器裁决，已登记缺口，见 §1.3）。
 9. **Phase 1 黄金门的去向**：`tests/integration/golden/qwen4_bundle_golden.txt` + `oracle/shale_dequant_oracle.hpp`

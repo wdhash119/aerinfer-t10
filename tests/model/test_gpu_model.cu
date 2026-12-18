@@ -509,11 +509,41 @@ void test_synthetic_ple() {
         s_off.ple.layers.size());
 
   // 2) 开 PT10_GPU_PLE=1：一次 {1,2,3} prefill
+  // M5-1：清零 PLE 权重缓存 / staging 计数，验证首次 miss + 批量异步查表（无 per-token sync）。
+  gpu_ple_cache_reset_stats();
+  pt10::ple::gpu::ple_gpu_staging_stats_reset();
+  const std::size_t embed_dim = static_cast<std::size_t>(16) * kTableCols;
+  const std::size_t ple_expected_bytes =
+      (static_cast<std::size_t>(g.hc_width) * embed_dim +
+       static_cast<std::size_t>(p.hidden) * embed_dim + 3 * static_cast<std::size_t>(g.hc_width) +
+       static_cast<std::size_t>(g.hc_width) * p.ple.conv_kernel) *
+      sizeof(float);
   env.set("PT10_GPU_PLE", "1");
   GpuModelState s1;
   init_synth_state(p, g, s1);
   std::vector<float> h1, l1;
   gpu_forward_hc(g, p, weights, {1, 2, 3}, s1, &h1, &l1);
+  {
+    const GpuPleCacheStats cs = gpu_ple_cache_stats();
+    const pt10::ple::gpu::PleGpuStagingStats ps = pt10::ple::gpu::ple_gpu_staging_stats();
+    std::printf("[synthetic-ple] cache after 1st call: hits=%llu misses=%llu bytes_saved=%llu "
+                "device_bytes=%zu | staging async=%llu sync=%llu grows=%llu bytes=%zu\n",
+                (unsigned long long)cs.hits, (unsigned long long)cs.misses,
+                (unsigned long long)cs.bytes_saved, cs.device_bytes,
+                (unsigned long long)ps.async_calls, (unsigned long long)ps.sync_calls,
+                (unsigned long long)ps.grow_count, ps.stage_bytes);
+    CHECK(cs.hits == 0 && cs.misses == 1, "PLE cache 1st call hits=%llu misses=%llu",
+          (unsigned long long)cs.hits, (unsigned long long)cs.misses);
+    CHECK(cs.bytes_saved == 0, "PLE cache 1st call bytes_saved=%llu",
+          (unsigned long long)cs.bytes_saved);
+    CHECK(cs.device_bytes >= ple_expected_bytes,
+          "PLE cache device_bytes=%zu < expected %zu", cs.device_bytes, ple_expected_bytes);
+    CHECK(ps.async_calls == 1 && ps.sync_calls == 0,
+          "PLE staging 1st call async=%llu sync=%llu", (unsigned long long)ps.async_calls,
+          (unsigned long long)ps.sync_calls);
+    CHECK(ps.grow_count == 1 && ps.stage_bytes >= static_cast<std::size_t>(3) * 16 * 34,
+          "PLE staging grow=%llu bytes=%zu", (unsigned long long)ps.grow_count, ps.stage_bytes);
+  }
   const std::size_t hist_len = static_cast<std::size_t>(p.ple.conv_kernel - 1) * 3;
   const std::size_t hist_floats = hist_len * g.hc_width;
   CHECK(s1.ple.initialized && s1.ple.layers.size() == 1, "PLE-on state initialized layers=%zu",
@@ -550,6 +580,26 @@ void test_synthetic_ple() {
   CHECK(h_split <= 1e-5, "PLE multistep hidden diverge: %.3e", h_split);
   CHECK(hstate_split <= 1e-5, "PLE multistep history state diverge: %.3e", hstate_split);
   CHECK(ngram_split_eq, "PLE multistep ngram context differs");
+  {
+    // M5-1：第二次及之后调用命中 PLE 权重缓存（免 H2D bytes_saved），staging 常驻复用。
+    const GpuPleCacheStats cs = gpu_ple_cache_stats();
+    const pt10::ple::gpu::PleGpuStagingStats ps = pt10::ple::gpu::ple_gpu_staging_stats();
+    std::printf("[synthetic-ple] cache after 3 decode calls: hits=%llu misses=%llu "
+                "bytes_saved=%llu | staging async=%llu sync=%llu grows=%llu\n",
+                (unsigned long long)cs.hits, (unsigned long long)cs.misses,
+                (unsigned long long)cs.bytes_saved, (unsigned long long)ps.async_calls,
+                (unsigned long long)ps.sync_calls, (unsigned long long)ps.grow_count);
+    CHECK(cs.hits == 3 && cs.misses == 1, "PLE cache hits=%llu misses=%llu",
+          (unsigned long long)cs.hits, (unsigned long long)cs.misses);
+    CHECK(cs.bytes_saved == 3 * ple_expected_bytes,
+          "PLE cache bytes_saved=%llu expected=%zu", (unsigned long long)cs.bytes_saved,
+          3 * ple_expected_bytes);
+    CHECK(ps.async_calls == 4 && ps.sync_calls == 0,
+          "PLE staging decode async=%llu sync=%llu", (unsigned long long)ps.async_calls,
+          (unsigned long long)ps.sync_calls);
+    CHECK(ps.grow_count == 1, "PLE staging reallocated %llu times",
+          (unsigned long long)ps.grow_count);
+  }
 
   // 4) reset 后新序列 == 全新状态
   GpuModelState s3 = s1;
@@ -923,6 +973,27 @@ void diag_hc_read(const arch::Profile& p, const GpuModelGeom& g, const WeightTab
   std::printf("[diag-hc] eps=%.3e\n", g.eps);
 }
 
+/// M5-1：可选二进制 dump（PT10_REAL_DUMP=路径）：[u64 n_logits][float logits][u64 n_hidden][float hidden]。
+void dump_real_vectors(const char* path, const std::vector<float>& logits,
+                       const std::vector<float>& hidden) {
+  if (path == nullptr || path[0] == '\0') return;
+  std::ofstream f(path, std::ios::binary);
+  if (!f) {
+    std::printf("[real] WARN: cannot open dump path %s\n", path);
+    return;
+  }
+  const std::uint64_t n1 = static_cast<std::uint64_t>(logits.size());
+  const std::uint64_t n2 = static_cast<std::uint64_t>(hidden.size());
+  f.write(reinterpret_cast<const char*>(&n1), sizeof(n1));
+  f.write(reinterpret_cast<const char*>(logits.data()),
+          static_cast<std::streamsize>(n1 * sizeof(float)));
+  f.write(reinterpret_cast<const char*>(&n2), sizeof(n2));
+  f.write(reinterpret_cast<const char*>(hidden.data()),
+          static_cast<std::streamsize>(n2 * sizeof(float)));
+  std::printf("[real] dumped logits(%llu)+hidden(%llu) to %s\n",
+              static_cast<unsigned long long>(n1), static_cast<unsigned long long>(n2), path);
+}
+
 bool test_real_golden() {
   const std::string path = real_manifest_path();
   if (!std::filesystem::exists(path)) {
@@ -1109,6 +1180,9 @@ bool test_real_golden() {
       CHECK(ps.history.size() == (std::size_t)(p.ple.conv_kernel - 1) * 3 * g.hc_width,
             "[ple] history size %zu mismatch", ps.history.size());
     }
+    if (const char* dump_path = std::getenv("PT10_REAL_DUMP")) {
+      dump_real_vectors(dump_path, logits, hidden);
+    }
     if (std::getenv("PT10_REAL_DECODE_STEP")) {
       std::vector<float> h2, l2;
       auto t2 = std::chrono::steady_clock::now();
@@ -1222,6 +1296,9 @@ bool test_real_golden() {
   // 本测试只保留一次整模前向 vs golden，以及默认的合成结构验证）。
   // M4-2：可选的第二步 decode（PT10_REAL_DECODE_STEP=1）合并在唯一一次真实运行里，
   // 验证跨调用状态缓存 + lm_head 缓存命中；默认关闭以免影响单次 3-token 墙钟口径。
+  if (const char* dump_path = std::getenv("PT10_REAL_DUMP")) {
+    dump_real_vectors(dump_path, logits, hidden);
+  }
   if (std::getenv("PT10_REAL_DECODE_STEP")) {
     std::vector<float> h2, l2;
     auto t2 = std::chrono::steady_clock::now();

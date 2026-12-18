@@ -114,6 +114,14 @@ class PleGpuBuffer {
   std::size_t size_ = 0;
 };
 
+/// M5-1 additive：独立分配并上传 PLE block 全部权重到 device（保留 dtype 原始字节；不转换），
+/// 成功时写 out/device_bytes（调用方负责后续 free_weights_device）。失败时释放已分配并返回 false。
+/// 供进程级权重缓存复用（不依赖 PleGpuWeightBuffer 的生命周期）。
+bool upload_weights_device(const PleGpuParams& params, const PleGpuWeightsSource& host,
+                           PleGpuWeights* out, std::size_t* device_bytes, std::string& err);
+/// 释放 upload_weights_device 分配的 6 个 device 张量并把 *w 置空。
+void free_weights_device(PleGpuWeights* w);
+
 /// 一次性上传 PLE block 全部权重到 device（保留 dtype 的原始字节；不转换）。
 class PleGpuWeightBuffer {
  public:
@@ -155,6 +163,28 @@ bool lookup_rows_device(const PleTable& table, const std::uint64_t* row_ids, std
 bool lookup_rows_raw_device(const void* host_base, std::uint64_t rows, std::uint64_t cols,
                             std::size_t entry_bytes, const std::uint64_t* row_ids,
                             std::size_t n, float* dev_out, std::string& err);
+
+/// M5-1 additive：常驻 staging 的批量异步查表（替代每 token 临时 cudaMalloc/cudaMemcpy/
+/// cudaStreamSynchronize/cudaFree）。进程级常驻 pinned host gather 缓冲 + device staging 缓冲
+/// （按需增长、不按调用释放）：把 n 行 Q8_0 原始字节 gather 到 pinned 缓冲后一次
+/// cudaMemcpyAsync H2D，再 launch decode kernel；**不 cudaStreamSynchronize**。返回时只保证
+/// launch 无错，dev_out 在 default stream (0) 上与后续 kernel 按序可见（调用方负责最终同步）。
+/// 同一进程内顺序复用安全：若上一次异步 H2D 尚未完成，复用 pinned/device staging 前会等待
+/// 对应 event；设备切换时自动释放重建。校验几何/行号/指针与同步版本一致。
+bool lookup_rows_raw_device_async(const void* host_base, std::uint64_t rows, std::uint64_t cols,
+                                  std::size_t entry_bytes, const std::uint64_t* row_ids,
+                                  std::size_t n, float* dev_out, std::string& err);
+
+/// staging 诊断计数（M5-1；测试/PT10_GPU_STATS 证据：常驻复用、无每 token 重分配）。
+struct PleGpuStagingStats {
+  std::uint64_t async_calls = 0;  ///< 异步查表调用次数
+  std::uint64_t sync_calls = 0;   ///< 同步查表调用次数（旧同步 API）
+  std::uint64_t grow_count = 0;   ///< staging 缓冲分配/扩容次数
+  std::uint64_t wait_count = 0;   ///< 复用前等待上一次 H2D event 的次数
+  std::size_t stage_bytes = 0;    ///< 当前 device staging 容量（字节）
+};
+PleGpuStagingStats ple_gpu_staging_stats();
+void ple_gpu_staging_stats_reset();
 
 /// 设备端 n-gram 查表：row id 在 host 用 ple_ngram_row_ids 计算并推进 context（EOS 截断
 /// 语义与 CPU 完全一致），再从表里只取选中行解码到 dev_out（device）。
