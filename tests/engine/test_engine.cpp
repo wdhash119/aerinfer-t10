@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <random>
 #include <string>
 #include <string_view>
@@ -133,6 +134,8 @@ void test_engine_create_and_info() {
     CHECK(threw);
   }
   {
+    // 真实路径选路（M2-5）：不存在的 .gguf -> 走真实 bundle 路径，由 pt10_gguf 抛 Error{Io}
+    // （旧行为是 Engine 自己抛 Error{Unsupported}）。
     EngineConfig cfg;
     cfg.model_path = "models/qwen4.gguf";
     bool threw = false;
@@ -140,11 +143,55 @@ void test_engine_create_and_info() {
     try {
       (void)Engine::create(cfg, TopologyHandle{}, tok);
     } catch (const Error& e) {
-      threw = e.code() == Error::Code::Unsupported;
+      threw = e.code() == Error::Code::Io;
       message = e.what();
     }
     CHECK(threw);
-    CHECK(message.find("pt10_gguf") != std::string::npos);
+    CHECK(message.find("bundle path does not exist") != std::string::npos);
+  }
+  {
+    // 既非 synthetic:* 也不是 .gguf / .gguf-bundle / 目录 -> InvalidArgument（不进入 bundle 打开）
+    EngineConfig cfg;
+    cfg.model_path = "models/not-a-model.bin";
+    bool threw = false;
+    try {
+      (void)Engine::create(cfg, TopologyHandle{}, tok);
+    } catch (const Error& e) {
+      threw = e.code() == Error::Code::InvalidArgument;
+    }
+    CHECK(threw);
+  }
+  {
+    // 空 model_path -> InvalidArgument
+    EngineConfig cfg;
+    bool threw = false;
+    try {
+      (void)Engine::create(cfg, TopologyHandle{}, tok);
+    } catch (const Error& e) {
+      threw = e.code() == Error::Code::InvalidArgument;
+    }
+    CHECK(threw);
+  }
+  {
+    // 目录形态：目录里没有 .gguf -> 仍走真实路径，pt10_gguf 抛 Error{Io}
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "pt10_test_engine_empty_dir";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    EngineConfig cfg;
+    cfg.model_path = dir.string();
+    bool threw = false;
+    std::string message;
+    try {
+      (void)Engine::create(cfg, TopologyHandle{}, tok);
+    } catch (const Error& e) {
+      threw = e.code() == Error::Code::Io;
+      message = e.what();
+    }
+    CHECK(threw);
+    CHECK(message.find("no .gguf") != std::string::npos);
+    fs::remove_all(dir, ec);
   }
 }
 

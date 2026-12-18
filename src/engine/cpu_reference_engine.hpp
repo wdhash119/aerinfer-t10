@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // CPU 参考引擎（内部工厂）：用合成权重驱动 model::CpuReferenceModel，提供 Engine 接口的
 // decode 循环（prefill / 单步、采样、stop、取消、Usage/RequestTelemetry）。
-// 真权重加载需要 T-2（pt10_gguf）与 T-3（pt10_kernels），本轮不接线。
+// 真实 bundle（GgufWeightTable + 真实前向）走 real_engine.hpp 的 create_real_engine；
+// 两者共用 engine.cpp 里的同一个 ReferenceEngine decode 循环。
 #pragma once
 
 #include <cstdint>

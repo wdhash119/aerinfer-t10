@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
-// pt10-serve：v0 CLI 只接 MockEngine（--mock-model）；--gguf 提供真实分词器
-//（引擎本体仍是 mock，真实引擎接入留给 T-8）。
+// pt10-serve：v0 CLI。
+//   --mock-model           MockEngine（降级/回归路径；无 --gguf 时的默认）。
+//   --gguf PATH            真实分词器来源；PATH 可以是单个 .gguf 或 bundle（.gguf-bundle
+//                          manifest / 目录，取 primary/text 分片）。
+//                          不给 --mock-model 时，--gguf 同时作为真实模型路径启动真实 Engine
+//                          （pt10_engine 的 Engine::create：GgufWeightTable + 真实前向；
+//                          前向默认 GPU 整模（若编入），可用 PT10_ENGINE_BACKEND=cpu 回退）。
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -23,17 +30,20 @@ namespace {
 void usage() {
   std::fprintf(stderr,
                "pt10-serve [options]\n"
-               "  --mock-model            用 MockEngine 起服务（v0 唯一引擎）\n"
+               "  --mock-model            用 MockEngine 起服务（降级/回归；无 --gguf 时默认）\n"
                "  --mock-pieces A,B,C     MockEngine 输出片段（逗号分隔）\n"
-               "  --model-id NAME         注册名（默认 mock-model）\n"
-               "  --gguf PATH             真实分词器来源（GGUF 单文件；需要 pt10_gguf）\n"
+               "  --model-id NAME         注册名（默认 mock-model；真实引擎默认 pt10-real）\n"
+               "  --gguf PATH             真实模型/分词器来源：.gguf 文件或 bundle（manifest/目录）。\n"
+               "                          不给 --mock-model 时启动真实 Engine（pt10_engine）；\n"
+               "                          给了 --mock-model 时只换分词器\n"
                "  --bind ADDR             默认 127.0.0.1\n"
                "  --port N                默认 8080；0 = 随机\n"
                "  --api-key K             可重复；空 = 不校验\n"
                "  --max-concurrency N     默认 1\n"
                "  --default-max-tokens N  默认 1024\n"
                "  --no-anthropic-version  不强制 anthropic-version 头\n"
-               "  --delay-us N            MockEngine 每 token 延迟（微秒）\n");
+               "  --delay-us N            MockEngine 每 token 延迟（微秒）\n"
+               "环境变量：PT10_ENGINE_BACKEND=cpu|gpu|auto（真实引擎前向选择，默认 auto）\n");
 }
 
 // 无 --gguf 时给 MockEngine 用的最小分词器：每个字节一个 token，ChatML 风格模板。
@@ -109,15 +119,32 @@ class ByteTokenizer final : public pt10::Tokenizer {
   }
 };
 
+bool ends_with(const std::string& s, const char* suffix) {
+  const std::size_t n = std::strlen(suffix);
+  return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
+}
+
+#ifdef PT10_HAS_GGUF
+// --gguf 指向单个 .gguf 时直接用它；指向 bundle（.gguf-bundle manifest 或含分片的目录）时
+// 取 bundle 的 primary 分片（text GGUF）做分词器来源——GgufBundle::open 三种形态都接受。
+std::string resolve_tokenizer_gguf(const std::string& path) {
+  std::error_code ec;
+  if (ends_with(path, ".gguf") && !std::filesystem::is_directory(path, ec)) return path;
+  pt10::GgufBundle bundle = pt10::GgufBundle::open(path);
+  return bundle.primary().path();
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
   pt10::api::ServerConfig cfg;
-  std::string model_id = "mock-model";
+  std::string model_id_flag;
   std::string gguf_path;
   std::vector<std::string> pieces;
   int delay_us = 0;
   int max_concurrency = 1;
+  bool mock_flag = false;
 
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -128,7 +155,7 @@ int main(int argc, char** argv) {
       }
       return argv[++i];
     };
-    if (a == "--mock-model") { /* v0 只有 mock：标志位仅表明意图 */ }
+    if (a == "--mock-model") mock_flag = true;
     else if (a == "--mock-pieces") {
       const std::string v = next("--mock-pieces");
       std::size_t start = 0;
@@ -138,7 +165,7 @@ int main(int argc, char** argv) {
         if (c == std::string::npos) break;
         start = c + 1;
       }
-    } else if (a == "--model-id") model_id = next("--model-id");
+    } else if (a == "--model-id") model_id_flag = next("--model-id");
     else if (a == "--gguf") gguf_path = next("--gguf");
     else if (a == "--bind") cfg.bind_address = next("--bind");
     else if (a == "--port") cfg.port = uint16_t(std::strtoul(next("--port").c_str(), nullptr, 10));
@@ -155,42 +182,78 @@ int main(int argc, char** argv) {
     }
   }
 
-  pt10::MockEngineConfig mec;
-  mec.pieces = pieces.empty() ? mec.pieces : pieces;
-  mec.delay_us_per_token = delay_us;
-  mec.model = model_id;
-  mec.max_concurrency = std::max(1, max_concurrency);
+  // --gguf 且未 --mock-model => 真实 Engine；否则 MockEngine（--gguf 只换分词器）。
+  const bool real_mode = !gguf_path.empty() && !mock_flag;
+  const std::string model_id =
+      !model_id_flag.empty() ? model_id_flag : (real_mode ? "pt10-real" : "mock-model");
 
-  pt10::api::ModelRegistry registry;
-  registry.add(model_id, pt10::MockEngine::create(mec));
-
-  auto server = pt10::api::HttpServer::create(cfg, registry);
-
-#ifndef PT10_HAS_GGUF
-  if (!gguf_path.empty()) {
-    std::fprintf(stderr, "warning: --gguf ignored (built without pt10_gguf)\n");
-  }
-#endif
+  // 分词器：容器在 registry 之前构造、晚于 Engine 销毁（Engine 只借它的指针/引用外部持有）。
+  std::shared_ptr<pt10::Tokenizer> tokenizer;
   bool tok_set = false;
 #ifdef PT10_HAS_GGUF
   if (!gguf_path.empty()) {
     // GgufFile::open 按值返回 GgufFile（include/pt10/gguf.hpp:55），不是指针；
     // from_gguf 取 const GgufFile&，只读 vocab 并复制进 BpeTokenizer，GgufFile 生命周期到此为止。
-    auto file = pt10::GgufFile::open(gguf_path);
-    std::shared_ptr<pt10::Tokenizer> shared_tok(pt10::Tokenizer::from_gguf(file).release());
-    server->set_tokenizer(shared_tok);
-    std::fprintf(stderr, "tokenizer loaded from %s (vocab %zu)\n", gguf_path.c_str(),
-                 shared_tok->vocab_size());
+    const std::string tokenizer_file = resolve_tokenizer_gguf(gguf_path);
+    auto file = pt10::GgufFile::open(tokenizer_file);
+    tokenizer.reset(pt10::Tokenizer::from_gguf(file).release());
+    std::fprintf(stderr, "tokenizer loaded from %s (vocab %zu)\n", tokenizer_file.c_str(),
+                 tokenizer->vocab_size());
     tok_set = true;
+  }
+#else
+  if (!gguf_path.empty()) {
+    std::fprintf(stderr, "warning: --gguf ignored (built without pt10_gguf)\n");
   }
 #endif
   if (!tok_set) {
-    server->set_tokenizer(std::make_shared<ByteTokenizer>());
+    tokenizer = std::make_shared<ByteTokenizer>();
     std::fprintf(stderr, "tokenizer: built-in byte tokenizer (only with --mock-model)\n");
   }
 
-  std::fprintf(stderr, "pt10-serve listening on %s:%u (model '%s', %zu api key(s))\n",
-               cfg.bind_address.c_str(), cfg.port, model_id.c_str(), cfg.api_keys.size());
+  pt10::api::ModelRegistry registry;
+  bool real_engine = false;
+#ifdef PT10_HAS_ENGINE
+  if (real_mode) {
+    if (!tok_set) {
+      std::fprintf(stderr, "error: --gguf real engine requires a real tokenizer (needs pt10_gguf)\n");
+      return 2;
+    }
+    pt10::EngineConfig ecfg;
+    ecfg.model_path = gguf_path;
+    ecfg.max_concurrency = std::max<std::uint32_t>(1u, static_cast<std::uint32_t>(max_concurrency));
+    auto eng = pt10::Engine::create(ecfg, pt10::TopologyHandle{}, *tokenizer);
+    const pt10::Engine::Info info = eng->info();
+    std::fprintf(stderr,
+                 "engine: real bundle %s (kind=%d, vocab=%u, context=%u, topology=%s, model=%s)\n",
+                 gguf_path.c_str(), static_cast<int>(info.kind), info.vocab, info.context,
+                 info.topology.c_str(), info.model.c_str());
+    registry.add(model_id, std::move(eng));
+    real_engine = true;
+  }
+#else
+  if (real_mode) {
+    std::fprintf(stderr,
+                 "error: --gguf without --mock-model requires pt10_engine (not built); "
+                 "pass --mock-model for the mock engine path\n");
+    return 2;
+  }
+#endif
+  if (!real_engine) {
+    pt10::MockEngineConfig mec;
+    mec.pieces = pieces.empty() ? mec.pieces : pieces;
+    mec.delay_us_per_token = delay_us;
+    mec.model = model_id;
+    mec.max_concurrency = std::max(1, max_concurrency);
+    registry.add(model_id, pt10::MockEngine::create(mec));
+  }
+
+  auto server = pt10::api::HttpServer::create(cfg, registry);
+  server->set_tokenizer(tokenizer);
+
+  std::fprintf(stderr, "pt10-serve listening on %s:%u (model '%s', %s, %zu api key(s))\n",
+               cfg.bind_address.c_str(), cfg.port, model_id.c_str(),
+               real_engine ? "real-engine" : "mock-engine", cfg.api_keys.size());
   server->start(/*block=*/true);
   server->stop();
   return 0;

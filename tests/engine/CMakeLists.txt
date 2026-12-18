@@ -13,3 +13,20 @@ else()
 endif()
 target_compile_options(pt10_test_engine PRIVATE -Wall -Wextra)
 add_test(NAME engine COMMAND pt10_test_engine)
+
+# pt10_test_engine_real — 真实 Engine 端到端（M2-5，opt-in）。
+# 需要真实 bundle（WS-DEVGUET；env PT10_BUNDLE 可换路径）+ 真实分词器（pt10_tokenizer/pt10_gguf）。
+# bundle 缺失或 PT10_REAL_ENGINE 未设时 SKIP（退出码 77，CTest SKIP_RETURN_CODE=77）；
+# 整模前向一次很贵（CPU 参考 40 层约 9 分钟，GPU 后端视后端），故用标签 real-weights 隔离，
+# 不属常规 ctest 快路。
+add_executable(pt10_test_engine_real test_engine_real.cpp)
+if(TARGET pt10_tokenizer)
+  target_link_libraries(pt10_test_engine_real PRIVATE pt10_engine pt10_tokenizer pt10_model pt10_arch)
+  if(TARGET pt10_gguf)
+    target_link_libraries(pt10_test_engine_real PRIVATE pt10_gguf)
+  endif()
+  target_compile_options(pt10_test_engine_real PRIVATE -Wall -Wextra)
+  add_test(NAME engine_real COMMAND pt10_test_engine_real)
+  set_tests_properties(engine_real PROPERTIES SKIP_RETURN_CODE 77)
+  set_tests_properties(engine_real PROPERTIES LABELS "real-weights")
+endif()

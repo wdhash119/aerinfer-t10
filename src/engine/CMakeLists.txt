@@ -1,5 +1,6 @@
-# pt10_engine：Engine 门面 + CPU 参考 decode 循环（采样/stop/取消/Usage/Telemetry），纯主机侧。
-# 真实 GGUF 加载（T-2）与 GPU 内核（T-3）尚未接线，本轮 Engine::create 只支持 synthetic:<moe|dense>。
+# pt10_engine：Engine 门面 + decode 循环（采样/stop/取消/Usage/Telemetry）。
+# Engine::create 支持 synthetic:<moe|dense>（合成权重 CPU 参考）与真实 bundle
+# （.gguf / .gguf-bundle / 目录 → GgufWeightTable + 真实前向，见 real_engine.hpp）。
 add_library(pt10_engine STATIC
   sampler.cpp
   engine.cpp
@@ -8,3 +9,10 @@ target_include_directories(pt10_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(pt10_engine PUBLIC pt10_api pt10_arch pt10_model)
 target_compile_features(pt10_engine PUBLIC cxx_std_17)
 target_compile_options(pt10_engine PRIVATE -Wall -Wextra)
+
+# M2-2b GPU 整模型前向（src/model/gpu_model.cu）编入本构建时，真实引擎可用
+# PT10_ENGINE_BACKEND=gpu（或默认 auto=GPU）；否则真实引擎只有 CPU 参考前向。
+# 判定条件与 src/model/CMakeLists.txt 挂 gpu_model.cu 的条件一致（EXISTS + pt10_kernels）。
+if(TARGET pt10_kernels AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/../model/gpu_model.cu)
+  target_compile_definitions(pt10_engine PRIVATE PT10_ENGINE_HAS_GPU_MODEL=1)
+endif()
