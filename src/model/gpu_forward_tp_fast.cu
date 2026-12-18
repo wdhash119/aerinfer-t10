@@ -18,8 +18,13 @@
 //       FullAttn attn_output ColSplit -> allreduce(hidden)（每 token·层）；
 //       MoE owns_expert + shared 合并 -> 1 次 allreduce(hidden)（每 token·层）；
 //       lm_head RowSplit 本地行 gemv -> tp_allgather_rows 拼回全 vocab（1 次）。
-//     GDN 全 Replicated 无通信；final HC replicated；dense FullAttn only（稀疏 QSA
-//     触发时与旧 TP 一样抛 Unsupported）。
+//     GDN 全 Replicated 无通信；final HC replicated。
+//   * M6-2 QSA 稀疏：indexer 权重（q_proj/k_proj/norm，小张量）在各 rank 以 replicated
+//     方式整份上传并本地计算，所有 rank 得到相同的 indexer K 状态与块选择（无新增集合
+//     通信，短 prompt rounds/bytes 不变）；indexer K 状态随 FullAttn KV 一样跨调用
+//     H2D/D2H 持久（含 pos_base>0 续接与 reset）；n_pos > qsa_topk 时走
+//     gpu_qsa_select_blocks + 逐位置 mask 传入 gpu_full_attn（与单卡 fast 同公式），
+//     n_pos <= qsa_topk 保持稠密（数值与集合计数不变）。
 //   * M5-1 PLE：PT10_GPU_PLE=1 且 profile.has_ple() 时各 rank 以 replicated 方式在
 //     layer_has_ple 层 attention HC read 之前注入 PLE（复用 gpu_ple 模块与进程级权重缓存/
 //     批量异步查表）；不新增集合通信，各 rank ngram/history 状态一致，失败不提交状态。
@@ -232,13 +237,26 @@ struct FullW {
   DevWeight attn_k;
   DevWeight attn_v;
   DevWeight attn_o;
+  DevWeight idx_q;
+  DevWeight idx_k;
   const float* q_norm = nullptr;
   const float* k_norm = nullptr;
+  const float* idx_q_norm = nullptr;
+  const float* idx_k_norm = nullptr;
   float* qgate = nullptr;
   float* q_buf = nullptr;
   float* gate_buf = nullptr;
   float* attn_out = nullptr;
   float* y = nullptr;
+  float* idx_q_buf = nullptr;
+  float* qsa_scores = nullptr;
+  int* qsa_picked = nullptr;
+  std::int64_t* qsa_count = nullptr;
+  unsigned char* pos_mask = nullptr;
+  std::uint32_t qsa_nblocks_max = 0;
+  std::vector<int> h_picked;
+  std::vector<std::int64_t> h_count;
+  std::vector<unsigned char> h_mask;
   std::uint32_t heads_local = 0;
   std::uint32_t q_head_base = 0;
   std::uint32_t kv_heads_local = 0;
@@ -418,6 +436,7 @@ class TpFastForward {
   struct StateDev {
     float* conv_hist = nullptr;
     float* ssm = nullptr;
+    float* indexer_keys = nullptr;  ///< [max_pos, idx_dim]（g_.indexer 时）
   };
   StateDev sd_;
 
@@ -934,6 +953,25 @@ void TpFastForward::load_mixer(std::uint32_t l, bool full, const std::string& pr
     w.k_norm = load_f32_vec(adapter_->tensor_name(p_, l, arch::TensorRole::AttnKNorm), hd,
                             lpool_, "attn_k_norm.weight", true);
 
+    // M6-2：QSA indexer 权重按 replicated 整份上传（不按 shard plan 的 RowSplit 切）：小张量，
+    // 各 rank 本地算出完全相同的块选择，且零新增集合通信。量化权重仍走 gemv_quant，无 F32 回退。
+    if (g_.indexer) {
+      if (g_.idx_heads == 0 || g_.idx_dim == 0) {
+        throw Error(Error::Code::Contract, "gpu_model tp: qsa indexer geometry zero",
+                    "layer=" + std::to_string(l));
+      }
+      const std::uint64_t idx_dim = g_.idx_dim;
+      const std::string idx_qn = adapter_->tensor_name(p_, l, arch::TensorRole::QsaIndexNorm);
+      w.idx_q = load_full(adapter_->tensor_name(p_, l, arch::TensorRole::QsaIndexQ),
+                          static_cast<std::uint64_t>(g_.idx_heads) * idx_dim, hidden, lpool_,
+                          "indexer.q_proj.weight");
+      w.idx_k = load_full(adapter_->tensor_name(p_, l, arch::TensorRole::QsaIndexK), idx_dim,
+                          hidden, lpool_, "indexer.k_proj.weight");
+      w.idx_q_norm = load_f32_vec(idx_qn, idx_dim, lpool_, "indexer.q_norm.weight", true);
+      w.idx_k_norm = load_f32_vec(indexer_k_norm_name(idx_qn), idx_dim, lpool_,
+                                  "indexer.k_norm.weight", true);
+    }
+
     w.qgate = lalloc(2 * q_dim_local, "tp_full_qgate");
     w.q_buf = lalloc(q_dim_local, "tp_full_q_buf");
     w.gate_buf = lalloc(q_dim_local, "tp_full_gate_buf");
@@ -947,6 +985,21 @@ void TpFastForward::load_mixer(std::uint32_t l, bool full, const std::string& pr
     w.rep_values = lalloc(static_cast<std::size_t>(max_pos_) * rep_elems, "tp_rep_values");
     if (w.kv_local_dim != kv_elems) {
       throw Error(Error::Code::Internal, "gpu_model tp: kv_local_dim mismatch");
+    }
+    if (g_.indexer) {
+      w.idx_q_buf = lalloc(static_cast<std::size_t>(g_.idx_heads) * g_.idx_dim, "tp_full_idx_q");
+      const std::uint32_t compress = g_.idx_compress > 0 ? g_.idx_compress : 1;
+      w.qsa_nblocks_max = (max_pos_ - 1) / compress + 1;
+      w.qsa_scores = lalloc(w.qsa_nblocks_max, "tp_full_qsa_scores");
+      w.qsa_picked =
+          static_cast<int*>(lpool_.alloc(w.qsa_nblocks_max * sizeof(int), "tp_full_qsa_picked"));
+      w.qsa_count = static_cast<std::int64_t*>(
+          lpool_.alloc(sizeof(std::int64_t), "tp_full_qsa_count"));
+      w.pos_mask =
+          static_cast<unsigned char*>(lpool_.alloc(max_pos_, "tp_full_pos_mask"));
+      w.h_picked.assign(w.qsa_nblocks_max, 0);
+      w.h_count.assign(1, 0);
+      w.h_mask.assign(max_pos_, 0);
     }
   } else {
     GdnW& w = gdn_;
@@ -1105,6 +1158,22 @@ void TpFastForward::prepare_state(std::uint32_t l, bool full) {
       h2d(w.kv_values, fs.values.data(), n * sizeof(float), "tp kv values H2D");
       launch_expand_kv(w, 0, pos_base_);
     }
+    if (g_.indexer) {
+      const std::size_t ni = static_cast<std::size_t>(pos_base_) * g_.idx_dim;
+      if (fs.indexer_keys.size() != ni) {
+        throw Error(Error::Code::Contract,
+                    "gpu_model tp: full-attn indexer KV cache size mismatch",
+                    "layer=" + std::to_string(l) +
+                        " got=" + std::to_string(fs.indexer_keys.size()) +
+                        " expected=" + std::to_string(ni));
+      }
+      sd_.indexer_keys =
+          lalloc(static_cast<std::size_t>(max_pos_) * g_.idx_dim, "tp_indexer_keys");
+      if (ni > 0) {
+        h2d(sd_.indexer_keys, fs.indexer_keys.data(), ni * sizeof(float),
+            "tp indexer keys H2D");
+      }
+    }
   } else {
     const std::size_t nh = static_cast<std::size_t>(g_.conv_k - 1) * g_.conv_ch;
     const std::size_t ns =
@@ -1145,7 +1214,16 @@ void TpFastForward::writeback_state(std::uint32_t l, bool full) {
     ck(cudaMemcpyAsync(fs.values.data(), w.kv_values, n * sizeof(float), cudaMemcpyDeviceToHost,
                        0),
        "tp kv values D2H");
-    // dense-only TP：与旧 TP 一致，indexer_keys 不参与也不改写（保持调用方原值）。
+    if (g_.indexer) {
+      const std::size_t ni = static_cast<std::size_t>(max_pos_) * g_.idx_dim;
+      fs.indexer_keys.assign(ni, 0.0f);
+      ck(cudaMemcpyAsync(fs.indexer_keys.data(), sd_.indexer_keys, ni * sizeof(float),
+                         cudaMemcpyDeviceToHost, 0),
+         "tp indexer keys D2H");
+    } else {
+      // 与单卡 fast state_cache_commit 对齐：非 indexer profile 清空 indexer_keys。
+      fs.indexer_keys.clear();
+    }
   } else {
     GpuModelState::GdnSlot& gs = st_.gdn[l];
     const std::size_t nh = static_cast<std::size_t>(g_.conv_k - 1) * g_.conv_ch;
@@ -1197,12 +1275,6 @@ void TpFastForward::full_attn_step(std::uint32_t pos, const float* xn, float* ou
   const std::uint32_t hd = g_.head_dim;
   const std::uint32_t n_pos = pos + 1;
   const std::int64_t ipos = static_cast<std::int64_t>(pos);
-  // dense only：与旧 TP 同条件（n_pos > qsa_index_topk 抛 Unsupported）。
-  if (g_.indexer && g_.qsa_topk > 0 && n_pos > g_.qsa_topk) {
-    throw Error(Error::Code::Unsupported,
-                "gpu_model tp: sparse QSA path not wired (dense only; n_pos > qsa_index_topk)",
-                "n_pos=" + std::to_string(n_pos) + " topk=" + std::to_string(g_.qsa_topk));
-  }
   if (w.q_head_base + w.heads_local > n_heads) {
     throw Error(Error::Code::Internal, "gpu_model tp: local q heads overflow");
   }
@@ -1215,15 +1287,61 @@ void TpFastForward::full_attn_step(std::uint32_t pos, const float* xn, float* ou
                                  g_.rope_theta, ipos, nullptr);
   gemv_dev(w.attn_v, xn, w.kv_values + static_cast<std::size_t>(pos) * w.kv_local_dim);
 
+  // M6-2：indexer q/k（replicated 全权重，各 rank 本地计算，与单卡 fast 同序同公式）；
+  // indexer K 每个 token 都写入本地状态缓存（供跨阈值/多步 decode 使用）。
+  if (g_.indexer) {
+    const std::uint32_t idx_heads = g_.idx_heads;
+    const std::uint32_t idx_dim = g_.idx_dim;
+    float* ik_slot = sd_.indexer_keys + static_cast<std::size_t>(pos) * idx_dim;
+    gemv_dev(w.idx_q, xn, w.idx_q_buf);
+    gemv_dev(w.idx_k, xn, ik_slot);
+    kernels::gpu_rmsnorm(w.idx_q_buf, w.idx_q_norm, idx_heads, idx_dim, g_.eps, w.idx_q_buf,
+                         nullptr);
+    kernels::gpu_rope_partial_neox(w.idx_q_buf, nullptr, idx_heads, 0, idx_dim, idx_dim,
+                                   g_.rope_theta, ipos, nullptr);
+    kernels::gpu_rmsnorm(ik_slot, w.idx_k_norm, 1, idx_dim, g_.eps, ik_slot, nullptr);
+    kernels::gpu_rope_partial_neox(nullptr, ik_slot, 0, 1, idx_dim, idx_dim, g_.rope_theta,
+                                   ipos, nullptr);
+  }
+
   glue::deinterleave_qgate(w.qgate, w.q_buf, w.gate_buf, w.heads_local, hd, nullptr);
   kernels::gpu_rmsnorm(w.q_buf, w.q_norm, w.heads_local, hd, g_.eps, w.q_buf, nullptr);
   kernels::gpu_rope_partial_neox(w.q_buf, nullptr, w.heads_local, 0, hd, g_.rotary_dim,
                                  g_.rope_theta, ipos, nullptr);
 
+  // QSA 稀疏：仅 n_pos > qsa_topk 时启用（与单卡 fast 同条件）；各 rank 选中块一致。
+  const unsigned char* dmask = nullptr;
+  if (g_.indexer && g_.qsa_topk > 0 && n_pos > g_.qsa_topk) {
+    const std::uint32_t compress = g_.idx_compress > 0 ? g_.idx_compress : 1;
+    const std::uint32_t n_blocks = pos / compress + 1;
+    if (n_blocks > w.qsa_nblocks_max) {
+      throw Error(Error::Code::Internal, "gpu_model tp: qsa n_blocks overflow");
+    }
+    kernels::gpu_qsa_select_blocks(w.idx_q_buf, sd_.indexer_keys, n_pos, pos, g_.idx_heads,
+                                   g_.idx_dim, compress, g_.idx_budget_blocks, w.qsa_scores,
+                                   w.qsa_picked, w.qsa_count, nullptr);
+    ck(cudaMemcpyAsync(w.h_picked.data(), w.qsa_picked, n_blocks * sizeof(int),
+                       cudaMemcpyDeviceToHost, 0),
+       "tp qsa picked D2H");
+    ck(cudaMemcpyAsync(w.h_count.data(), w.qsa_count, sizeof(std::int64_t),
+                       cudaMemcpyDeviceToHost, 0),
+       "tp qsa count D2H");
+    ck(cudaStreamSynchronize(0), "tp qsa mask sync");
+    for (std::uint32_t i = 0; i < n_pos; ++i) w.h_mask[i] = 0;
+    for (std::uint32_t b = 0; b < n_blocks; ++b) {
+      if (!w.h_picked[b]) continue;
+      const std::uint32_t begin = b * compress;
+      const std::uint32_t end = std::min((b + 1) * compress, n_pos);
+      for (std::uint32_t q = begin; q < end; ++q) w.h_mask[q] = 1;
+    }
+    h2d(w.pos_mask, w.h_mask.data(), n_pos, "tp pos_mask H2D");
+    dmask = w.pos_mask;
+  }
+
   // 把本 token 的本地 KV 按 GQA 映射展开到本地 q-head 视图（历史位置已在 prepare/前步展开）。
   launch_expand_kv(w, pos, 1);
   kernels::gpu_full_attn(w.q_buf, w.rep_keys, w.rep_values, n_pos, w.heads_local,
-                         w.heads_local, hd, w.attn_out, w.gate_buf, w.y, nullptr, nullptr);
+                         w.heads_local, hd, w.attn_out, w.gate_buf, w.y, dmask, nullptr);
 
   if (w.attn_o_split) {
     const std::uint64_t offset = w.attn_o_cols_begin - w.comb_base;

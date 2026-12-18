@@ -10,9 +10,10 @@
 //   * 激活/状态 device 驻留；集合通信只在旧 TP 的 hook 点（embedding allreduce、
 //     FullAttn attn_output allreduce、MoE routed+shared 合并 allreduce、lm_head
 //     allgather），轮次/字节与旧实现一致；所有 rank 同序进入。
-//   * 语义与旧 gpu_forward_hc_tp / gpu_forward_hc_fast 对齐：dense FullAttn（稀疏
-//     QSA 触发时与旧 TP 一样抛 Unsupported）、GDN replicated 无通信、MoE owns_expert
-//     + shared 一次 allreduce、final HC replicated。
+//   * 语义与 gpu_forward_hc_tp / gpu_forward_hc_fast 对齐：FullAttn 含 M6-2 QSA 稀疏
+//     分支（indexer 权重各 rank replicated 整份上传、本地计算相同块选择，无新增集合通信；
+//     indexer K 状态跨调用持久）、GDN replicated 无通信、MoE owns_expert + shared 一次
+//     allreduce、final HC replicated。
 #pragma once
 
 #include <vector>

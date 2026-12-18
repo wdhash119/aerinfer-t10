@@ -690,6 +690,207 @@ int run_worker(int rank, int nranks, const std::string& key) {
                 tp_cpu_l, tp_cpu_h, ms_ple_lmax, ms_ple_hmax, ple_effect);
   }
 
+  // ---- M6-2：TP 路径 QSA 稀疏分支（indexer replicated + mask + 跨阈值/多步/reset）----
+  {
+    env_guard.unset("PT10_GPU_PLE");
+    arch::Profile qp = default_synthetic_profile(arch::ModelKind::Qwen4ExpMoE);
+    qp.hc_count = 4;
+    qp.hc_lowrank = qp.hidden / 8;
+    qp.attn.qsa_enabled = true;
+    qp.attn.qsa_index_topk = 2;  // n_pos > 2 触发稀疏（budget=2/4→kernel max(1,0)=1 block）
+    const GpuModelGeom qg = gpu_model_geom(qp);
+    CHECK(qg.indexer, "QSA synthetic geom indexer false");
+    CHECK(qg.idx_heads == qp.attn.qsa_index_heads && qg.idx_dim == qp.attn.qsa_index_rope_dim,
+          "QSA synthetic geom indexer dims mismatch");
+    SyntheticWeights qw(17, qp, *adapter);
+    const std::vector<int> qtoks = {1, 2, 3, 4, 5, 6};
+
+    // 1) 单卡 fast 稀疏参考（整段 6 token，pos>=2 进入稀疏；pos>=4 mask 才明显非全选）。
+    GpuModelState st_ref = make_state(qp, qg);
+    std::vector<float> ref_qh, ref_ql;
+    gpu_forward_hc(qg, qp, qw, qtoks, st_ref, &ref_qh, &ref_ql);
+    CHECK(st_ref.position == qtoks.size(), "QSA ref position %u", st_ref.position);
+
+    // 2) 单卡 dense 对照（topk=0 → g.indexer=false；验证稀疏分支确有数值效果）。
+    arch::Profile qpd = qp;
+    qpd.attn.qsa_index_topk = 0;
+    const GpuModelGeom qgd = gpu_model_geom(qpd);
+    CHECK(!qgd.indexer, "QSA dense geom unexpectedly has indexer");
+    GpuModelState st_d = make_state(qpd, qgd);
+    std::vector<float> dense_l;
+    gpu_forward_hc(qgd, qpd, qw, qtoks, st_d, nullptr, &dense_l);
+    const double ref_sparse_vs_dense = max_abs_diff_tp(ref_ql, dense_l);
+
+    // 3) TP 单次稀疏 {1..6}
+    GpuModelState st_tp = make_state(qp, qg);
+    std::vector<float> tp_qh, tp_ql;
+    const std::uint64_t rq0 = rt->exchange_rounds();
+    const std::uint64_t bq0 = rt->exchange_bytes();
+    gpu_forward_hc_tp(qg, qp, qw, qtoks, st_tp, &tp_qh, &tp_ql, pv, *rt);
+    const std::uint64_t rounds_q = rt->exchange_rounds() - rq0;
+    const std::uint64_t bytes_q = rt->exchange_bytes() - bq0;
+    const double tp_sp_l = max_abs_diff_tp(tp_ql, ref_ql);
+    const double tp_sp_h = max_abs_diff_tp(tp_qh, ref_qh);
+    double ql_scale = 0.0, qh_scale = 0.0;
+    for (float v : ref_ql) ql_scale = std::max(ql_scale, (double)std::fabs(v));
+    for (float v : ref_qh) qh_scale = std::max(qh_scale, (double)std::fabs(v));
+    const double tp_sp_lrel = ql_scale > 0 ? tp_sp_l / ql_scale : tp_sp_l;
+    const double tp_sp_hrel = qh_scale > 0 ? tp_sp_h / qh_scale : tp_sp_h;
+    CHECK(tp_sp_l <= 2e-3 || tp_sp_lrel <= 2e-3, "TP QSA sparse logits diverge: %.3e rel=%.3e",
+          tp_sp_l, tp_sp_lrel);
+    CHECK(tp_sp_h <= 2e-3 || tp_sp_hrel <= 2e-3, "TP QSA sparse hidden diverge: %.3e rel=%.3e",
+          tp_sp_h, tp_sp_hrel);
+
+    // 4) TP dense 对照（同 tokens/同权重，topk=0）：轮次/字节必须与稀疏完全一致（无新增集合），
+    //    且稀疏输出必须与 dense 明显不同（证明 TP 稀疏 mask 分支生效）。
+    GpuModelState st_tpd = make_state(qpd, qgd);
+    std::vector<float> tpd_h, tpd_l;
+    const std::uint64_t rqd0 = rt->exchange_rounds();
+    const std::uint64_t bqd0 = rt->exchange_bytes();
+    gpu_forward_hc_tp(qgd, qpd, qw, qtoks, st_tpd, &tpd_h, &tpd_l, pv, *rt);
+    const std::uint64_t rounds_qd = rt->exchange_rounds() - rqd0;
+    const std::uint64_t bytes_qd = rt->exchange_bytes() - bqd0;
+    const double tp_sp_vs_dense = max_abs_diff_tp(tp_ql, tpd_l);
+    CHECK(rounds_q == (nranks > 1 ? 43u : 0u), "TP QSA rounds=%llu expected 43",
+          (unsigned long long)rounds_q);
+    CHECK(rounds_q == rounds_qd, "TP QSA rounds=%llu != TP dense rounds=%llu",
+          (unsigned long long)rounds_q, (unsigned long long)rounds_qd);
+    CHECK(bytes_q == bytes_qd, "TP QSA bytes=%llu != TP dense bytes=%llu",
+          (unsigned long long)bytes_q, (unsigned long long)bytes_qd);
+    CHECK(tp_sp_vs_dense > 1e-5, "TP QSA sparse branch had no effect vs dense: %.3e",
+          tp_sp_vs_dense);
+    CHECK(ref_sparse_vs_dense > 1e-5, "single QSA sparse branch had no effect vs dense: %.3e",
+          ref_sparse_vs_dense);
+
+    // 5) indexer K 状态：TP 与单卡逐 full 层同 size、数值接近（replicated indexer 权重）。
+    std::size_t idx_layers = 0;
+    bool idx_sizes_ok = true;
+    double idx_max_diff = 0.0;
+    for (std::uint32_t l = 0; l < qp.n_layers; ++l) {
+      if (!qg.layer_full[l]) continue;
+      ++idx_layers;
+      const std::vector<float>& a = st_tp.full[l].indexer_keys;
+      const std::vector<float>& b = st_ref.full[l].indexer_keys;
+      if (a.size() != qtoks.size() * qg.idx_dim || b.size() != a.size()) {
+        idx_sizes_ok = false;
+        continue;
+      }
+      for (std::size_t i = 0; i < a.size(); ++i) {
+        idx_max_diff =
+            std::max(idx_max_diff, static_cast<double>(std::fabs(a[i] - b[i])));
+      }
+    }
+    CHECK(idx_layers > 0 && idx_sizes_ok, "TP QSA indexer state size mismatch layers=%zu",
+          idx_layers);
+    CHECK(idx_max_diff <= 2e-3, "TP QSA indexer_keys max diff=%.3e", idx_max_diff);
+
+    // 6) 阈值前（n_pos<=topk）：TP topk=2 profile 未触发稀疏 mask，输出必须与
+    //    TP dense profile（topk=0）一致（indexer 额外计算不得影响 dense 数值/集合）。
+    const std::vector<int> qshort = {1, 2};
+    GpuModelState st_short = make_state(qp, qg);
+    std::vector<float> tp_sl, tp_sh;
+    const std::uint64_t rs0 = rt->exchange_rounds();
+    gpu_forward_hc_tp(qg, qp, qw, qshort, st_short, &tp_sh, &tp_sl, pv, *rt);
+    const std::uint64_t rounds_short = rt->exchange_rounds() - rs0;
+    GpuModelState st_short_d = make_state(qpd, qgd);
+    std::vector<float> tp_sdl, tp_sdh;
+    gpu_forward_hc_tp(qgd, qpd, qw, qshort, st_short_d, &tp_sdh, &tp_sdl, pv, *rt);
+    const double short_diff = max_abs_diff_tp(tp_sl, tp_sdl);
+    CHECK(rounds_short == (nranks > 1 ? 15u : 0u), "TP QSA short rounds=%llu expected 15",
+          (unsigned long long)rounds_short);
+    CHECK(short_diff <= 1e-6,
+          "TP QSA threshold-before (n_pos<=topk) sparse-profile vs dense-profile diverge: %.3e",
+          short_diff);
+    {
+      bool short_idx_ok = true;
+      for (std::uint32_t l = 0; l < qp.n_layers; ++l) {
+        if (!qg.layer_full[l]) continue;
+        if (st_short.full[l].indexer_keys.size() != qshort.size() * qg.idx_dim) {
+          short_idx_ok = false;
+        }
+      }
+      CHECK(short_idx_ok, "TP QSA short indexer state size");
+    }
+
+    // 7) 多步跨阈值：{1,2}（dense）→ {3,4,5,6}（跨阈值稀疏）vs 单卡 one-shot 稀疏 &
+    //    单卡多步参考（覆盖 indexer/KV 状态 H2D/D2H 续接与 pos_base>0）。
+    GpuModelState st_ms = make_state(qp, qg);
+    std::vector<float> ms_h, ms_l;
+    const std::uint64_t rms0 = rt->exchange_rounds();
+    {
+      const std::vector<int> t12 = {1, 2};
+      const std::vector<int> t3456 = {3, 4, 5, 6};
+      gpu_forward_hc_tp(qg, qp, qw, t12, st_ms, nullptr, nullptr, pv, *rt);
+      gpu_forward_hc_tp(qg, qp, qw, t3456, st_ms, &ms_h, &ms_l, pv, *rt);
+    }
+    const std::uint64_t rounds_ms_q = rt->exchange_rounds() - rms0;
+    GpuModelState st_ref_ms = make_state(qp, qg);
+    std::vector<float> ref_ms_h, ref_ms_l;
+    {
+      const std::vector<int> t12 = {1, 2};
+      const std::vector<int> t3456 = {3, 4, 5, 6};
+      gpu_forward_hc(qg, qp, qw, t12, st_ref_ms, nullptr, nullptr);
+      gpu_forward_hc(qg, qp, qw, t3456, st_ref_ms, &ref_ms_h, &ref_ms_l);
+    }
+    const double ms_vs_ref_l = max_abs_diff_tp(ms_l, ref_ql);
+    const double ms_vs_ref_h = max_abs_diff_tp(ms_h, ref_qh);
+    const double ms_vs_singlms_l = max_abs_diff_tp(ms_l, ref_ms_l);
+    const double ms_vs_singlms_h = max_abs_diff_tp(ms_h, ref_ms_h);
+    const double single_ms_vs_oneshot = max_abs_diff_tp(ref_ms_l, ref_ql);
+    CHECK(rounds_ms_q == rounds_q, "TP QSA multistep rounds=%llu != one-shot %llu",
+          (unsigned long long)rounds_ms_q, (unsigned long long)rounds_q);
+    CHECK(ms_vs_ref_l <= 2e-3 && ms_vs_ref_h <= 2e-3,
+          "TP QSA multistep vs single one-shot diverge: logits=%.3e hidden=%.3e", ms_vs_ref_l,
+          ms_vs_ref_h);
+    CHECK(ms_vs_singlms_l <= 2e-3 && ms_vs_singlms_h <= 2e-3,
+          "TP QSA multistep vs single multistep diverge: logits=%.3e hidden=%.3e",
+          ms_vs_singlms_l, ms_vs_singlms_h);
+    CHECK(single_ms_vs_oneshot <= 2e-3, "single QSA multistep vs one-shot diverge: %.3e",
+          single_ms_vs_oneshot);
+    {
+      bool ms_idx_ok = true;
+      for (std::uint32_t l = 0; l < qp.n_layers; ++l) {
+        if (!qg.layer_full[l]) continue;
+        if (st_ms.full[l].indexer_keys.size() != qtoks.size() * qg.idx_dim) ms_idx_ok = false;
+      }
+      CHECK(ms_idx_ok && st_ms.position == qtoks.size(),
+            "TP QSA multistep indexer/position state bad: pos=%u", st_ms.position);
+    }
+
+    // 8) reset：复用已推进到 pos=6 的 TP 状态，reset 后重跑 {1..6} 必须回到全新 one-shot。
+    st_ms.reset(qp.n_layers);
+    CHECK(st_ms.position == 0 && st_ms.full.size() == qp.n_layers,
+          "TP QSA reset state bad pos=%u", st_ms.position);
+    std::vector<float> rst_h, rst_l;
+    gpu_forward_hc_tp(qg, qp, qw, qtoks, st_ms, &rst_h, &rst_l, pv, *rt);
+    const double reset_vs_ref_l = max_abs_diff_tp(rst_l, ref_ql);
+    const double reset_vs_ref_h = max_abs_diff_tp(rst_h, ref_qh);
+    CHECK(st_ms.position == qtoks.size(), "TP QSA reset position=%u", st_ms.position);
+    CHECK(reset_vs_ref_l <= 2e-3 && reset_vs_ref_h <= 2e-3,
+          "TP QSA reset vs fresh one-shot diverge: logits=%.3e hidden=%.3e", reset_vs_ref_l,
+          reset_vs_ref_h);
+    {
+      bool rst_idx_ok = true;
+      for (std::uint32_t l = 0; l < qp.n_layers; ++l) {
+        if (!qg.layer_full[l]) continue;
+        if (st_ms.full[l].indexer_keys.size() != qtoks.size() * qg.idx_dim) rst_idx_ok = false;
+      }
+      CHECK(rst_idx_ok, "TP QSA reset indexer state size bad");
+    }
+
+    std::printf("[rank %d] TP-QSA: rounds=%llu bytes=%llu (dense rounds=%llu bytes=%llu) | "
+                "logits max|tp-single|=%.3e rel=%.3e hidden=%.3e rel=%.3e | "
+                "tp sparse_vs_dense=%.3e (single=%.3e) | short(th<=topk) diff=%.3e | "
+                "multistep logits=%.3e hidden=%.3e vs single-multistep=%.3e/%.3e | "
+                "indexer layers=%zu maxdiff=%.3e | reset logits=%.3e hidden=%.3e\n",
+                rank, (unsigned long long)rounds_q, (unsigned long long)bytes_q,
+                (unsigned long long)rounds_qd, (unsigned long long)bytes_qd, tp_sp_l, tp_sp_lrel,
+                tp_sp_h, tp_sp_hrel, tp_sp_vs_dense, ref_sparse_vs_dense, short_diff,
+                ms_vs_ref_l, ms_vs_ref_h, ms_vs_singlms_l, ms_vs_singlms_h, idx_layers,
+                idx_max_diff, reset_vs_ref_l, reset_vs_ref_h);
+    std::fflush(stdout);
+  }
+
   rt->barrier();
   cudaDeviceSynchronize();
 
