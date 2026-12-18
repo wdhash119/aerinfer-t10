@@ -56,4 +56,24 @@ struct GpuWeightCacheInfo {
 GpuWeightCacheInfo gpu_weight_cache_info();
 void gpu_weight_cache_reset_stats();
 
+/// M7-2（T-29）进程级 routed expert 切片跨调用缓存只读计数/容量快照。
+/// 与上面的非专家权重缓存是独立实例/独立预算（PT10_GPU_EXPERT_CACHE_MB），计数互不混入；
+/// 计数为进程累计值，reset_stats 只清计数不清条目（条目保留到 LRU 驱逐/设备切换）。
+struct GpuExpertCacheInfo {
+  std::size_t hits = 0;            ///< expert_weight_hits（命中免 H2D 的切片次数）
+  std::size_t misses = 0;          ///< expert_weight_misses（未命中：入缓存或回退）
+  std::size_t bytes_saved = 0;     ///< expert_bytes_saved（命中免于 H2D 的 host 源字节）
+  std::size_t entry_bytes = 0;     ///< expert_cache_bytes（缓存张量字节合计）
+  std::size_t evictions = 0;       ///< expert_cache_evictions（LRU 驱逐条目数）
+  std::size_t evicted_bytes = 0;   ///< 被驱逐条目的张量字节
+  std::size_t fallbacks = 0;       ///< expert_fallbacks（分配失败/禁用时回退 lpool_ 次数）
+  std::size_t fallback_bytes = 0;  ///< expert_fallback_bytes（回退上传的 host 源字节）
+  std::size_t slab_bytes = 0;      ///< 已分配 slab 设备容量（含对齐/未用余量）
+  std::size_t budget_bytes = 0;    ///< 当前解析出的预算
+  std::size_t entry_count = 0;
+};
+
+GpuExpertCacheInfo gpu_expert_cache_info();
+void gpu_expert_cache_reset_stats();
+
 }  // namespace pt10::model

@@ -214,8 +214,9 @@ void gemv_dev(const DevWeight& w, const float* x, float* y) {
 }
 
 // ---------------------------------------------------------------------------
-// M4-2（T-8）/ M6-3（T-24）进程级缓存：全局权重（lm_head / output_hc_* / embedding）+ 非专家层
-// 权重（GDN / FullAttn / HC / router / 共享专家 / dense FFN）+ 模型状态（KV/GDN）。
+// M4-2（T-8）/ M6-3（T-24）/ M7-2（T-29）进程级缓存：全局权重（lm_head / output_hc_* / embedding）
+// + 非专家层权重（GDN / FullAttn / HC / router / 共享专家 / dense FFN）+ 模型状态（KV/GDN）
+// + routed expert 切片（gate/up/down_exps 按 layer+expert，独立缓存实例与独立预算）。
 //
 // 生命周期：进程级 heap 单例（故意不设静态析构，避免 CUDA runtime 卸载后的析构顺序问题；
 // 设备显存在进程退出时由 CUDA context 回收）；缓存条目只做数值键比较（device id + 权重表
@@ -229,12 +230,14 @@ void gemv_dev(const DevWeight& w, const float* x, float* y) {
 // ---------------------------------------------------------------------------
 constexpr std::size_t kStateCacheBudgetBytes = 768ull << 20;    // 768 MiB（设备状态缓存上限）
 constexpr std::size_t kEmbdRowCacheBudgetBytes = 8ull << 20;    // 8 MiB（embedding 行缓存上限）
-constexpr std::size_t kWeightCacheDefaultBudgetBytes = 4096ull << 20;  // 4 GiB
+constexpr std::size_t kWeightCacheDefaultBudgetBytes = 4096ull << 20;   // 4 GiB
+constexpr std::size_t kExpertCacheDefaultBudgetBytes = 6144ull << 20;  // 6 GiB（routed expert 切片）
 constexpr std::size_t kWeightSlabMaxBytes = 64ull << 20;               // 64 MiB
 constexpr std::size_t kWeightSlabAlign = 256;
 
-inline std::size_t weight_cache_budget_bytes() {
-  if (const char* e = std::getenv("PT10_GPU_LAYER_CACHE_MB"); e != nullptr && e[0] != '\0') {
+/// 缓存预算解析：env 为 MiB（可小数，0=禁用，非法/负→默认），上限 1e9 MiB。
+inline std::size_t cache_budget_bytes_from_env(const char* env_name, std::size_t default_bytes) {
+  if (const char* e = std::getenv(env_name); e != nullptr && e[0] != '\0') {
     char* end = nullptr;
     const double mb = std::strtod(e, &end);
     if (end != e && std::isfinite(mb) && mb >= 0.0) {
@@ -242,7 +245,17 @@ inline std::size_t weight_cache_budget_bytes() {
       return static_cast<std::size_t>(capped * 1048576.0);
     }
   }
-  return kWeightCacheDefaultBudgetBytes;
+  return default_bytes;
+}
+
+/// M6-3：非专家权重/全局权重缓存预算（PT10_GPU_LAYER_CACHE_MB，默认 4 GiB）。
+inline std::size_t weight_cache_budget_bytes() {
+  return cache_budget_bytes_from_env("PT10_GPU_LAYER_CACHE_MB", kWeightCacheDefaultBudgetBytes);
+}
+
+/// M7-2：routed expert 切片缓存预算（PT10_GPU_EXPERT_CACHE_MB，默认 6 GiB；0=禁用）。
+inline std::size_t expert_cache_budget_bytes() {
+  return cache_budget_bytes_from_env("PT10_GPU_EXPERT_CACHE_MB", kExpertCacheDefaultBudgetBytes);
 }
 
 inline std::uint64_t fnv1a_update(const void* data, std::size_t n, std::uint64_t h) {
@@ -304,6 +317,10 @@ struct WeightCache {
   int device = -1;
   std::list<WeightSlab> slabs;
   std::list<WeightCacheEntry> entries;
+  // M7-2：key → entry 的 O(1) 命中索引（std::list 元素指针稳定）。expert 缓存可积累上万个
+  // 切片条目，原先对 entries 线性扫描会使每次查找变成 O(N)（实测 decode 每步 +25–35 ms），
+  // 故所有实例统一走哈希索引；insert 登记、remove 注销（仅当指回本条目时）。
+  std::unordered_map<std::string, WeightCacheEntry*> by_key;
   std::size_t slab_bytes = 0;        ///< 已分配 slab 容量（设备占用）
   std::size_t entry_bytes = 0;       ///< 缓存张量字节合计
   std::size_t layer_entry_bytes = 0; ///< 非专家层权重张量字节合计
@@ -316,6 +333,13 @@ struct WeightCache {
 };
 
 inline WeightCache& weight_cache() {
+  static WeightCache* c = new WeightCache();
+  return *c;
+}
+
+/// M7-2：routed expert 切片缓存（与 weight_cache() 同构的独立实例：自有 mutex/slabs/entries/
+/// 预算/统计；不共享 slab 池，预算分别按 PT10_GPU_EXPERT_CACHE_MB 与 PT10_GPU_LAYER_CACHE_MB）。
+inline WeightCache& expert_cache() {
   static WeightCache* c = new WeightCache();
   return *c;
 }
@@ -344,6 +368,10 @@ inline void weight_slab_free_locked(WeightCache& c, std::list<WeightSlab>::itera
 inline void weight_cache_remove_locked(WeightCache& c, std::list<WeightCacheEntry>::iterator it,
                                        int cur_dev) {
   WeightCacheEntry& e = *it;
+  {
+    auto kit = c.by_key.find(e.key);
+    if (kit != c.by_key.end() && kit->second == &e) c.by_key.erase(kit);
+  }
   if (c.entry_bytes >= e.bytes) c.entry_bytes -= e.bytes; else c.entry_bytes = 0;
   if (e.is_layer) {
     if (c.layer_entry_bytes >= e.bytes) c.layer_entry_bytes -= e.bytes; else c.layer_entry_bytes = 0;
@@ -387,25 +415,26 @@ inline void weight_cache_sync_device_locked(WeightCache& c, int dev) {
   c.device = dev;
 }
 
-/// 命中查找 + pin（调用方持锁）。
+/// 命中查找 + pin（调用方持锁）。O(1)：经 by_key 哈希索引取条目；orphaned（设备切换延迟
+/// 释放）条目视为未命中（随后 insert 会以同一 key 覆盖索引指向新条目）。
 inline bool weight_cache_lookup_locked(WeightCache& c, const std::string& key,
                                        std::uint64_t epoch, bool is_layer,
                                        WeightCacheEntry** out) {
-  for (auto& e : c.entries) {
-    if (e.key != key || e.orphaned) continue;
-    e.last_epoch = epoch;
-    e.last_touch = ++c.clock;
-    e.pins += 1;
-    c.hits += 1;
-    c.bytes_saved += e.source_bytes;
-    if (is_layer) {
-      c.layer_hits += 1;
-      c.layer_bytes_saved += e.source_bytes;
-    }
-    *out = &e;
-    return true;
+  auto kit = c.by_key.find(key);
+  if (kit == c.by_key.end()) return false;
+  WeightCacheEntry* e = kit->second;
+  if (e->orphaned) return false;
+  e->last_epoch = epoch;
+  e->last_touch = ++c.clock;
+  e->pins += 1;
+  c.hits += 1;
+  c.bytes_saved += e->source_bytes;
+  if (is_layer) {
+    c.layer_hits += 1;
+    c.layer_bytes_saved += e->source_bytes;
   }
-  return false;
+  *out = e;
+  return true;
 }
 
 /// 为新条目分配槽位（调用方持锁）：优先复用已有 slab 剩余空间，否则在预算内分配新 slab
@@ -523,7 +552,9 @@ inline WeightCacheEntry* weight_cache_insert_locked(WeightCache& c, const std::s
   c.misses += 1;
   if (is_layer) c.layer_misses += 1;
   c.entries.push_back(std::move(e));
-  return &c.entries.back();
+  WeightCacheEntry* ptr = &c.entries.back();
+  c.by_key[ptr->key] = ptr;
+  return ptr;
 }
 
 /// 释放 pin；orphaned 且 pin 归零的条目在此延迟释放（调用方传 pins 指针列表）。
@@ -801,6 +832,41 @@ struct RawExps {
   }
 };
 
+/// M7-2：routed expert 切片缓存键 = expert|role|dev|权重表对象|layer|expert|host 数据基址|
+/// 切片字节|dtype|cols|rows_per_expert|n_experts|内容摘要。layer/expert/role 显式入键
+/// （不同层/不同角色即使地址巧合也不串用）；摘要用于识别外部改写/地址复用。
+inline std::string make_expert_key(int dev, const WeightTable* table, std::uint32_t layer,
+                                   std::uint64_t expert, const char* role, const RawExps& r,
+                                   std::uint64_t digest) {
+  std::string k;
+  k.reserve(176);
+  k += "expert|";
+  k += role;
+  k.push_back('|');
+  k += std::to_string(dev);
+  k.push_back('|');
+  k += std::to_string(reinterpret_cast<std::uintptr_t>(table));
+  k.push_back('|');
+  k += std::to_string(layer);
+  k.push_back('|');
+  k += std::to_string(expert);
+  k.push_back('|');
+  k += std::to_string(reinterpret_cast<std::uintptr_t>(r.data));
+  k.push_back('|');
+  k += std::to_string(r.expert_bytes());
+  k.push_back('|');
+  k += std::to_string(static_cast<unsigned>(r.dtype));
+  k.push_back('|');
+  k += std::to_string(r.cols);
+  k.push_back('|');
+  k += std::to_string(r.rows_per_expert);
+  k.push_back('|');
+  k += std::to_string(r.n_experts);
+  k.push_back('|');
+  k += std::to_string(digest);
+  return k;
+}
+
 struct MoeW {
   DevWeight router;          ///< [n_experts, hidden] F32
   DevWeight shared_router;   ///< [1, hidden] F32（可空）
@@ -851,6 +917,11 @@ class FastForward {
     if (!pinned_entries_.empty()) {
       weight_cache_unpin_all(weight_cache(), pinned_entries_);
       pinned_entries_.clear();
+    }
+    // M7-2：expert 缓存 pin 与层/全局缓存分开（两个实例各自 unpin）。
+    if (!pinned_expert_entries_.empty()) {
+      weight_cache_unpin_all(expert_cache(), pinned_expert_entries_);
+      pinned_expert_entries_.clear();
     }
   }
 
@@ -977,6 +1048,14 @@ class FastForward {
   std::size_t layer_saved_bytes_ = 0;
   GpuWeightCacheInfo cache_t0_info_{};
   std::vector<WeightCacheEntry*> pinned_entries_;
+  // M7-2：routed expert 切片跨调用缓存（独立实例/预算/统计；不影响上面的层/全局缓存语义）。
+  GpuExpertCacheInfo expert_t0_info_{};
+  std::vector<WeightCacheEntry*> pinned_expert_entries_;
+  std::size_t expert_hits_ = 0;
+  std::size_t expert_misses_ = 0;
+  std::size_t expert_saved_bytes_ = 0;
+  std::size_t expert_fallbacks_ = 0;
+  std::size_t expert_fallback_bytes_ = 0;
   std::size_t embd_row_hits_ = 0;
   std::size_t embd_row_saved_bytes_ = 0;
   bool embd_full_cache_ = false;
@@ -1290,14 +1369,84 @@ void FastForward::slice_gemv(const RawExps& r, const void* dslice, const float* 
   }
 }
 
+// M7-2（T-29）：routed expert 切片跨调用 VRAM 缓存。
+//   * cache 仍是「层内」去重表（MoeW::cache_*，每层重建）：同一层同一专家多 token 复用时只查
+//     一次全局 expert 缓存；全局缓存跨调用保留，命中直接返回 device 指针（免 H2D）。
+//   * 首次调用不增额外 H2D：miss 时上传进 cache slab（而非 lpool_），仅预算不足/禁用才回退
+//     lpool_ 上传（与改动前逐字节同语义，记账计入 expert_fallbacks/expert_fallback_bytes）。
+//   * 在用保护：hit/insert 都会 pin（FastForward 析构统一 unpin）且 last_epoch==当次 epoch，
+//     本调用内不会被驱逐/设备切换释放；跨调用条目才可被 LRU 驱逐。
 const void* FastForward::expert_slice(const RawExps& r, std::uint64_t e,
                                       std::unordered_map<std::uint64_t, const void*>& cache,
                                       const char* what) {
   auto it = cache.find(e);
   if (it != cache.end()) return it->second;
   const std::size_t bytes = r.expert_bytes();
-  void* d = lpool_.alloc(bytes, what);
-  h2d(d, r.data + e * bytes, bytes, what);
+  const std::uint8_t* host_src = r.data + e * bytes;
+  void* d = nullptr;
+  bool need_upload = true;
+  const int dev = current_cuda_device();
+  const std::size_t budget = expert_cache_budget_bytes();
+  WeightCache& ec = expert_cache();
+  {
+    std::lock_guard<std::recursive_mutex> lk(ec.mu);
+    if (dev < 0 || budget == 0) {
+      // 禁用（预算 0）或无可用设备：每次回退到 lpool_ 上传（同 M6-3 权重缓存的禁用口径）。
+      ec.misses += 1;
+      ec.fallbacks += 1;
+      ec.fallback_bytes += bytes;
+      ++expert_misses_;
+      ++expert_fallbacks_;
+      expert_fallback_bytes_ += bytes;
+    } else {
+      weight_cache_sync_device_locked(ec, dev);
+      const std::uint64_t digest = host_weight_digest(host_src, bytes);
+      const std::string key = make_expert_key(dev, table_, cur_layer_, e, what, r, digest);
+      WeightCacheEntry* hit = nullptr;
+      if (weight_cache_lookup_locked(ec, key, epoch_, false, &hit)) {
+        pinned_expert_entries_.push_back(hit);
+        ++expert_hits_;
+        expert_saved_bytes_ += hit->source_bytes;
+        d = const_cast<void*>(hit->w.raw);
+        need_upload = false;
+      } else {
+        WeightSlab* slab = nullptr;
+        std::size_t off = 0;
+        void* dst = nullptr;
+        if (weight_cache_alloc_locked(ec, bytes, epoch_, budget, dev, &slab, &off, &dst)) {
+          try {
+            h2d(dst, host_src, bytes, what);
+          } catch (...) {
+            weight_cache_slot_rollback_locked(ec, slab, off, current_cuda_device());
+            throw;
+          }
+          DevWeight w;
+          w.raw = dst;
+          w.dtype = r.dtype;
+          w.rows = r.rows_per_expert;
+          w.cols = r.cols;
+          WeightCacheEntry* ent = weight_cache_insert_locked(ec, key, w, bytes, bytes, false,
+                                                              epoch_, slab, off);
+          pinned_expert_entries_.push_back(ent);
+          ++expert_misses_;
+          d = dst;
+          need_upload = false;
+        } else {
+          // 预算不足/无可驱逐条目：回退到当次调用 lpool_ 上传（语义不变）。
+          ec.misses += 1;
+          ec.fallbacks += 1;
+          ec.fallback_bytes += bytes;
+          ++expert_misses_;
+          ++expert_fallbacks_;
+          expert_fallback_bytes_ += bytes;
+        }
+      }
+    }
+  }
+  if (need_upload) {
+    d = lpool_.alloc(bytes, what);
+    h2d(d, host_src, bytes, what);
+  }
   cache.emplace(e, d);
   ++expert_slices_;
   return d;
@@ -2298,6 +2447,7 @@ void FastForward::run() {
   stats_ = std::getenv("PT10_GPU_STATS") != nullptr;
   epoch_ = ++g_call_epoch;
   cache_t0_info_ = gpu_weight_cache_info();
+  expert_t0_info_ = gpu_expert_cache_info();
 
   const std::uint32_t hidden = g_.hidden;
   const std::uint32_t hcw = g_.hc_width;
@@ -2373,6 +2523,24 @@ void FastForward::run() {
                    static_cast<double>(ci.budget_bytes) / 1048576.0, evicted_delta,
                    static_cast<double>(evicted_bytes_delta) / 1048576.0, fallback_delta,
                    static_cast<double>(fallback_bytes_delta) / 1048576.0);
+      const GpuExpertCacheInfo exi = gpu_expert_cache_info();
+      const std::size_t expert_evicted_delta = delta(exi.evictions, expert_t0_info_.evictions);
+      const std::size_t expert_evicted_bytes_delta =
+          delta(exi.evicted_bytes, expert_t0_info_.evicted_bytes);
+      std::fprintf(stderr,
+                   "[gpu-expert-cache] expert_weight_hits=%zu expert_weight_misses=%zu "
+                   "expert_bytes_saved=%.1f MB expert_cache=%.1f MB expert_cache_device=%.1f MB "
+                   "expert_cache_budget=%.1f MB expert_cache_evictions=%zu "
+                   "expert_evicted_bytes=%.1f MB expert_fallbacks=%zu "
+                   "expert_fallback_bytes=%.1f MB expert_entries=%zu\n",
+                   expert_hits_, expert_misses_,
+                   static_cast<double>(expert_saved_bytes_) / 1048576.0,
+                   static_cast<double>(exi.entry_bytes) / 1048576.0,
+                   static_cast<double>(exi.slab_bytes) / 1048576.0,
+                   static_cast<double>(exi.budget_bytes) / 1048576.0, expert_evicted_delta,
+                   static_cast<double>(expert_evicted_bytes_delta) / 1048576.0,
+                   expert_fallbacks_, static_cast<double>(expert_fallback_bytes_) / 1048576.0,
+                   exi.entry_count);
       if (ple_on_) {
         const pt10::ple::gpu::PleGpuStagingStats pst = pt10::ple::gpu::ple_gpu_staging_stats();
         std::fprintf(stderr,
@@ -2429,6 +2597,33 @@ void gpu_weight_cache_reset_stats() {
   std::lock_guard<std::recursive_mutex> lk(c.mu);
   c.hits = c.misses = c.layer_hits = c.layer_misses = 0;
   c.bytes_saved = c.layer_bytes_saved = 0;
+  c.evictions = c.evicted_bytes = 0;
+  c.fallbacks = c.fallback_bytes = 0;
+}
+
+GpuExpertCacheInfo gpu_expert_cache_info() {
+  WeightCache& c = expert_cache();
+  std::lock_guard<std::recursive_mutex> lk(c.mu);
+  GpuExpertCacheInfo info;
+  info.hits = c.hits;
+  info.misses = c.misses;
+  info.bytes_saved = c.bytes_saved;
+  info.entry_bytes = c.entry_bytes;
+  info.evictions = c.evictions;
+  info.evicted_bytes = c.evicted_bytes;
+  info.fallbacks = c.fallbacks;
+  info.fallback_bytes = c.fallback_bytes;
+  info.slab_bytes = c.slab_bytes;
+  info.budget_bytes = expert_cache_budget_bytes();
+  info.entry_count = c.entries.size();
+  return info;
+}
+
+void gpu_expert_cache_reset_stats() {
+  WeightCache& c = expert_cache();
+  std::lock_guard<std::recursive_mutex> lk(c.mu);
+  c.hits = c.misses = 0;
+  c.bytes_saved = 0;
   c.evictions = c.evicted_bytes = 0;
   c.fallbacks = c.fallback_bytes = 0;
 }

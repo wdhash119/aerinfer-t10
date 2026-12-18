@@ -875,6 +875,231 @@ void test_synthetic_weight_cache() {
   CHECK(bl <= 1e-5 && bh <= 1e-5, "wcache eviction diverge: logits=%.3e hidden=%.3e", bl, bh);
 }
 
+// ---------------------------------------------------------------------------
+// M7-2（T-29）：routed expert 切片跨调用 VRAM 缓存。每阶段都用「同一张表 + 禁用
+// （PT10_GPU_EXPERT_CACHE_MB=0）」的结果作数值参考（关闭缓存时全部回退 lpool_）：
+//   (a) 禁用参考：hits=0、misses==fallbacks、bytes_saved=0、budget=0；
+//   (b) 默认 6 GiB：同表同序列连续两次 forward → 首调全 miss（与禁用同次数）、第二次全命中，
+//       数值与禁用逐项一致；缓存占用/slab/预算口径核对；
+//   (b2) 新表同状态多步 {1,2}→{3}：step1 全 miss、step2 跨 token 命中（hits_add>0）；
+//   (c) 外部改写 gate_exps（layer 0 全部专家首元素）→ 仅被改角色切片 miss、其余命中，
+//       输出与禁用（同改写表）一致且相对改写前有可测影响；
+//   (d) 几何/表切换（moe.intermediate 16→32 + 新 seed）：全部 miss、数值与禁用一致；
+//   (e) 小预算 0.04 MiB：回退路径触发、slab 不超预算、多步数值与禁用一致；
+//   (f) 小预算 0.08 MiB：换新表 → 旧条目被 LRU 驱逐、hits=0、数值与禁用一致。
+// ---------------------------------------------------------------------------
+void test_synthetic_expert_cache() {
+  std::printf("[synthetic-ecache] routed expert 跨调用缓存：命中/失效/小预算回退/逐出\n");
+  arch::Profile p = default_synthetic_profile(arch::ModelKind::Qwen4ExpMoE);
+  p.hc_count = 4;
+  p.hc_lowrank = p.hidden / 8;
+  if (!p.has_hc()) {
+    std::printf("[synthetic-ecache] SKIP: 合成 Profile 无 HC\n");
+    return;
+  }
+  const GpuModelGeom g = gpu_model_geom(p);
+  auto adapter = arch::create_adapter(p.kind);
+  EnvGuard env;
+  env.save("PT10_GPU_EXPERT_CACHE_MB");
+  const std::vector<int> toks1 = {1, 2};
+  const std::vector<int> toks2 = {3};
+  const std::vector<int> toks_all = {1, 2, 3};
+
+  // (a) 同表禁用参考（预算 0 → 全部回退 lpool_，缓存条目/命中不参与）。
+  EditableSyntheticWeights w1(101, p, *adapter);
+  env.set("PT10_GPU_EXPERT_CACHE_MB", "0");
+  gpu_expert_cache_reset_stats();
+  std::vector<float> h_ref, l_ref;
+  run_synth_once(p, g, w1, toks_all, nullptr, h_ref, l_ref);
+  const GpuExpertCacheInfo off = gpu_expert_cache_info();
+  std::printf("[synthetic-ecache] disabled: hits=%zu misses=%zu fallbacks=%zu fallback_bytes=%zu "
+              "bytes_saved=%zu budget=%zu\n",
+              off.hits, off.misses, off.fallbacks, off.fallback_bytes, off.bytes_saved,
+              off.budget_bytes);
+  CHECK(off.hits == 0 && off.fallbacks > 0 && off.fallbacks == off.misses,
+        "ecache disabled: hits=%zu misses=%zu fallbacks=%zu", off.hits, off.misses, off.fallbacks);
+  CHECK(off.bytes_saved == 0 && off.budget_bytes == 0,
+        "ecache disabled: bytes_saved=%zu budget=%zu", off.bytes_saved, off.budget_bytes);
+
+  // (b) 默认预算（6 GiB）：同表同序列连续两次 forward（都从初始状态开始 → 路由一致）。
+  env.unset("PT10_GPU_EXPERT_CACHE_MB");
+  gpu_expert_cache_reset_stats();
+  std::vector<float> h_b1, l_b1, h_b2, l_b2;
+  run_synth_once(p, g, w1, toks_all, nullptr, h_b1, l_b1);
+  const GpuExpertCacheInfo c1 = gpu_expert_cache_info();
+  run_synth_once(p, g, w1, toks_all, nullptr, h_b2, l_b2);
+  const GpuExpertCacheInfo c2 = gpu_expert_cache_info();
+  const double b1_l = max_abs_diff(l_b1, l_ref), b1_h = max_abs_diff(h_b1, h_ref);
+  const double b2_l = max_abs_diff(l_b2, l_ref), b2_h = max_abs_diff(h_b2, h_ref);
+  std::printf("[synthetic-ecache] default: first(hits=%zu misses=%zu fallbacks=%zu) "
+              "second(hits_add=%zu misses_add=%zu saved_add=%zu B) cache=%.1f MB device=%.1f MB "
+              "budget=%.1f MB entries=%zu diff1 logits=%.3e hidden=%.3e diff2 logits=%.3e "
+              "hidden=%.3e\n",
+              c1.hits, c1.misses, c1.fallbacks, c2.hits - c1.hits, c2.misses - c1.misses,
+              c2.bytes_saved - c1.bytes_saved,
+              static_cast<double>(c2.entry_bytes) / 1048576.0,
+              static_cast<double>(c2.slab_bytes) / 1048576.0,
+              static_cast<double>(c2.budget_bytes) / 1048576.0, c2.entry_count, b1_l, b1_h, b2_l,
+              b2_h);
+  CHECK(c1.hits == 0 && c1.fallbacks == 0 && c1.misses == off.misses,
+        "ecache first call: hits=%zu misses=%zu (disabled misses=%zu) fallbacks=%zu", c1.hits,
+        c1.misses, off.misses, c1.fallbacks);
+  CHECK(c2.hits - c1.hits == c1.misses && c2.misses == c1.misses,
+        "ecache second call should hit every first-call slice: hits_add=%zu misses_first=%zu "
+        "misses_total=%zu",
+        c2.hits - c1.hits, c1.misses, c2.misses);
+  CHECK(c2.bytes_saved - c1.bytes_saved == c1.misses * 2048 && c2.entry_bytes > 0,
+        "ecache second call saved_add=%zu (expect %zu) entry=%zu", c2.bytes_saved - c1.bytes_saved,
+        c1.misses * 2048, c2.entry_bytes);
+  CHECK(c2.slab_bytes >= c2.entry_bytes && c2.slab_bytes <= c2.budget_bytes,
+        "ecache slab=%zu entry=%zu budget=%zu", c2.slab_bytes, c2.entry_bytes, c2.budget_bytes);
+  CHECK(c2.budget_bytes == (6144ull << 20), "ecache default budget=%zu", c2.budget_bytes);
+  CHECK(b1_l <= 1e-5 && b1_h <= 1e-5 && b2_l <= 1e-5 && b2_h <= 1e-5,
+        "ecache cached vs disabled diverge: b1 %.3e/%.3e b2 %.3e/%.3e", b1_l, b1_h, b2_l, b2_h);
+
+  // (b2) 新表同状态多步 {1,2}→{3}：step1 全 miss，step2（token 3）跨 token 命中。
+  EditableSyntheticWeights w2(107, p, *adapter);
+  env.set("PT10_GPU_EXPERT_CACHE_MB", "0");
+  std::vector<float> h_mr, l_mr;
+  run_synth_once(p, g, w2, toks1, &toks2, h_mr, l_mr);
+  env.unset("PT10_GPU_EXPERT_CACHE_MB");
+  gpu_expert_cache_reset_stats();
+  GpuModelState s_multi;
+  init_synth_state(p, g, s_multi);
+  std::vector<float> h_m, l_m;
+  gpu_forward_hc(g, p, w2, toks1, s_multi, &h_m, &l_m);
+  const GpuExpertCacheInfo m1 = gpu_expert_cache_info();
+  gpu_forward_hc(g, p, w2, toks2, s_multi, &h_m, &l_m);
+  const GpuExpertCacheInfo m2 = gpu_expert_cache_info();
+  const double m_l = max_abs_diff(l_m, l_mr), m_h = max_abs_diff(h_m, h_mr);
+  std::printf("[synthetic-ecache] multistep: step1(hits=%zu misses=%zu) "
+              "step2(hits_add=%zu misses_add=%zu saved_add=%zu B) diff logits=%.3e hidden=%.3e\n",
+              m1.hits, m1.misses, m2.hits - m1.hits, m2.misses - m1.misses,
+              m2.bytes_saved - m1.bytes_saved, m_l, m_h);
+  CHECK(m1.hits == 0 && m1.misses > 0 && m1.fallbacks == 0,
+        "ecache multistep step1: hits=%zu misses=%zu fallbacks=%zu", m1.hits, m1.misses,
+        m1.fallbacks);
+  CHECK(m2.hits > m1.hits && m2.bytes_saved > m1.bytes_saved,
+        "ecache multistep step2 no hit: hits=%zu->%zu saved=%zu->%zu", m1.hits, m2.hits,
+        m1.bytes_saved, m2.bytes_saved);
+  CHECK(m_l <= 1e-5 && m_h <= 1e-5, "ecache multistep diverge: logits=%.3e hidden=%.3e", m_l,
+        m_h);
+
+  // (c) 外部改写：w2 的 gate_exps（layer 0，全部专家首元素）+0.5 → 该角色摘要变化。
+  const std::string gate_exps_name = adapter->tensor_name(p, 0, arch::TensorRole::MoeExpGateUp);
+  Matrix* gx = w2.mutable_find(gate_exps_name);
+  CHECK(gx != nullptr && !gx->data.empty() && gx->rows % 10 == 0,
+        "ecache edit target missing: %s", gate_exps_name.c_str());
+  std::size_t edited = 0;
+  if (gx != nullptr && !gx->data.empty() && gx->rows % 10 == 0) {
+    const std::size_t per_expert = static_cast<std::size_t>(gx->rows / 10) * gx->cols;
+    for (std::size_t e = 0; e < 10 && (e + 1) * per_expert <= gx->data.size(); ++e) {
+      gx->data[e * per_expert] += 0.5f;
+      ++edited;
+    }
+  }
+  gpu_expert_cache_reset_stats();
+  std::vector<float> h_ed, l_ed;
+  run_synth_once(p, g, w2, toks_all, nullptr, h_ed, l_ed);
+  const GpuExpertCacheInfo ce = gpu_expert_cache_info();
+  env.set("PT10_GPU_EXPERT_CACHE_MB", "0");
+  std::vector<float> h_edr, l_edr;
+  run_synth_once(p, g, w2, toks_all, nullptr, h_edr, l_edr);
+  env.unset("PT10_GPU_EXPERT_CACHE_MB");
+  const double ed_l = max_abs_diff(l_ed, l_edr), ed_h = max_abs_diff(h_ed, h_edr);
+  const double ed_effect = max_abs_diff(l_edr, l_mr);
+  std::printf("[synthetic-ecache] external-edit: edited=%zu hits=%zu misses=%zu "
+              "edit_effect=%.3e cached_vs_disabled logits=%.3e hidden=%.3e\n",
+              edited, ce.hits, ce.misses, ed_effect, ed_l, ed_h);
+  CHECK(edited == 10, "ecache edit touched %zu experts", edited);
+  CHECK(ce.misses > 0 && ce.hits > 0,
+        "ecache external edit: hits=%zu misses=%zu (expect only edited gate slices to miss)",
+        ce.hits, ce.misses);
+  CHECK(ed_l <= 1e-5 && ed_h <= 1e-5,
+        "ecache external edit cached vs disabled: logits=%.3e hidden=%.3e", ed_l, ed_h);
+  CHECK(ed_effect > 1e-5, "ecache external edit had no effect: %.3e", ed_effect);
+
+  // (d) 几何/表切换：moe.intermediate 16→32（切片几何/键全变）+ 新 seed。
+  arch::Profile p2 = default_synthetic_profile(arch::ModelKind::Qwen4ExpMoE);
+  p2.hc_count = 4;
+  p2.hc_lowrank = p2.hidden / 8;
+  p2.moe.intermediate = 32;
+  if (p2.has_hc()) {
+    const GpuModelGeom g2 = gpu_model_geom(p2);
+    SyntheticWeights w3(109, p2, *adapter);
+    env.set("PT10_GPU_EXPERT_CACHE_MB", "0");
+    std::vector<float> h3r, l3r;
+    run_synth_once(p2, g2, w3, toks_all, nullptr, h3r, l3r);
+    env.unset("PT10_GPU_EXPERT_CACHE_MB");
+    gpu_expert_cache_reset_stats();
+    std::vector<float> h3, l3;
+    run_synth_once(p2, g2, w3, toks_all, nullptr, h3, l3);
+    const GpuExpertCacheInfo cg = gpu_expert_cache_info();
+    const double gl = max_abs_diff(l3, l3r), gh = max_abs_diff(h3, h3r);
+    std::printf("[synthetic-ecache] geom/table-switch: hits=%zu misses=%zu diff logits=%.3e "
+                "hidden=%.3e\n",
+                cg.hits, cg.misses, gl, gh);
+    CHECK(cg.hits == 0 && cg.misses > 0 && cg.fallbacks == 0,
+          "ecache geom switch: hits=%zu misses=%zu fallbacks=%zu", cg.hits, cg.misses,
+          cg.fallbacks);
+    CHECK(gl <= 1e-5 && gh <= 1e-5, "ecache geom switch diverge: logits=%.3e hidden=%.3e", gl, gh);
+  }
+
+  // (e) 小预算回退：0.04 MiB → 部分缓存 + 回退，多步数值与禁用一致。
+  SyntheticWeights w5(113, p, *adapter);
+  env.set("PT10_GPU_EXPERT_CACHE_MB", "0");
+  std::vector<float> h5r, l5r;
+  run_synth_once(p, g, w5, toks1, &toks2, h5r, l5r);
+  env.set("PT10_GPU_EXPERT_CACHE_MB", "0.04");
+  gpu_expert_cache_reset_stats();
+  std::vector<float> h5, l5;
+  run_synth_once(p, g, w5, toks1, &toks2, h5, l5);
+  const GpuExpertCacheInfo cs = gpu_expert_cache_info();
+  env.set("PT10_GPU_EXPERT_CACHE_MB", "0");
+  const double sl = max_abs_diff(l5, l5r), sh = max_abs_diff(h5, h5r);
+  std::printf("[synthetic-ecache] small-budget(0.04MiB): hits=%zu misses=%zu fallbacks=%zu "
+              "fallback_bytes=%zu slab=%zu budget=%zu cache=%zu diff logits=%.3e hidden=%.3e\n",
+              cs.hits, cs.misses, cs.fallbacks, cs.fallback_bytes, cs.slab_bytes, cs.budget_bytes,
+              cs.entry_bytes, sl, sh);
+  CHECK(cs.budget_bytes == static_cast<std::size_t>(0.04 * 1048576.0),
+        "ecache small budget=%zu", cs.budget_bytes);
+  CHECK(cs.fallbacks > 0 && cs.fallback_bytes > 0,
+        "ecache small budget did not fallback: fallbacks=%zu", cs.fallbacks);
+  CHECK(cs.slab_bytes <= cs.budget_bytes, "ecache small budget exceeded: slab=%zu budget=%zu",
+        cs.slab_bytes, cs.budget_bytes);
+  CHECK(sl <= 1e-5 && sh <= 1e-5, "ecache small budget diverge: logits=%.3e hidden=%.3e", sl, sh);
+
+  // (f) 小预算驱逐：0.08 MiB 下先缓存表 A，再跑同几何新表 B → 驱逐 A 的旧条目。
+  env.set("PT10_GPU_EXPERT_CACHE_MB", "0.08");
+  SyntheticWeights wa(127, p, *adapter);
+  gpu_expert_cache_reset_stats();
+  std::vector<float> ha, la;
+  run_synth_once(p, g, wa, toks_all, nullptr, ha, la);
+  const GpuExpertCacheInfo ca = gpu_expert_cache_info();
+  gpu_expert_cache_reset_stats();
+  SyntheticWeights wb(131, p, *adapter);
+  std::vector<float> hb, lb;
+  run_synth_once(p, g, wb, toks_all, nullptr, hb, lb);
+  const GpuExpertCacheInfo cb = gpu_expert_cache_info();
+  env.set("PT10_GPU_EXPERT_CACHE_MB", "0");
+  std::vector<float> hbr, lbr;
+  run_synth_once(p, g, wb, toks_all, nullptr, hbr, lbr);
+  const double bl = max_abs_diff(lb, lbr), bh = max_abs_diff(hb, hbr);
+  std::printf("[synthetic-ecache] eviction(0.08MiB): A cache=%zu A hits=%zu A fallbacks=%zu B "
+              "evicted_entries=%zu evicted_bytes=%zu B fallbacks=%zu B hits=%zu "
+              "diff logits=%.3e hidden=%.3e\n",
+              ca.entry_bytes, ca.hits, ca.fallbacks, cb.evictions, cb.evicted_bytes, cb.fallbacks,
+              cb.hits, bl, bh);
+  CHECK(ca.entry_bytes > 0 && ca.fallbacks > 0,
+        "ecache eviction setup: cache=%zu fallbacks=%zu", ca.entry_bytes, ca.fallbacks);
+  CHECK(cb.evictions > 0 && cb.evicted_bytes > 0,
+        "ecache small budget replacement did not evict: evictions=%zu", cb.evictions);
+  CHECK(cb.hits == 0, "ecache new table should not hit: hits=%zu", cb.hits);
+  CHECK(cb.slab_bytes <= cb.budget_bytes, "ecache eviction slab=%zu budget=%zu", cb.slab_bytes,
+        cb.budget_bytes);
+  CHECK(bl <= 1e-5 && bh <= 1e-5, "ecache eviction diverge: logits=%.3e hidden=%.3e", bl, bh);
+}
+
 // 隐藏 lm_head 的权重视图：用于强制 finish() 失败，验证 position/host 状态回滚。
 class HideTensorWeights final : public WeightTable {
  public:
@@ -1509,25 +1734,66 @@ bool test_real_golden() {
   // 本测试只保留一次整模前向 vs golden，以及默认的合成结构验证）。
   // M4-2：可选的第二步 decode（PT10_REAL_DECODE_STEP=1）合并在唯一一次真实运行里，
   // 验证跨调用状态缓存 + lm_head 缓存命中；默认关闭以免影响单次 3-token 墙钟口径。
+  // M7-2：跨运行逐位对比用（cache 开/关/小预算轮）—— 对 prompt 输出做 FNV-1a 64 位哈希。
+  auto vec_hash64 = [](const std::vector<float>& v) {
+    std::uint64_t h = 1469598103934665603ull;
+    for (float f : v) {
+      std::uint32_t u = 0;
+      std::memcpy(&u, &f, sizeof(u));
+      h ^= static_cast<std::uint64_t>(u);
+      h *= 1099511628211ull;
+    }
+    return h;
+  };
+  std::printf("[real] prompt hashes: logits=%016llx hidden=%016llx\n",
+              static_cast<unsigned long long>(vec_hash64(logits)),
+              static_cast<unsigned long long>(vec_hash64(hidden)));
   if (const char* dump_path = std::getenv("PT10_REAL_DUMP")) {
     dump_real_vectors(dump_path, logits, hidden);
   }
-  if (std::getenv("PT10_REAL_DECODE_STEP")) {
-    std::vector<float> h2, l2;
-    auto t2 = std::chrono::steady_clock::now();
-    gpu_forward_hc(g, p, wt, {4960}, st, &h2, &l2);
-    auto t3 = std::chrono::steady_clock::now();
-    const double ms2 = std::chrono::duration<double, std::milli>(t3 - t2).count();
-    int nan2 = 0, inf2 = 0;
-    for (float v : l2) {
-      if (std::isnan(v)) ++nan2;
-      if (std::isinf(v)) ++inf2;
+  // M4-2 的第二步 decode（PT10_REAL_DECODE_STEP=1 单步）；M7-2 支持多步：
+  // PT10_REAL_DECODE_STEPS=N 连续 N 个 greedy decode token（第一步 token 仍为 4960），
+  // 每步打印墙钟/位置/argmax/logits 哈希，用于 cache 开/关/小预算的同流程对比。
+  int decode_steps = 0;
+  if (const char* e = std::getenv("PT10_REAL_DECODE_STEPS")) {
+    decode_steps = std::atoi(e);
+  } else if (std::getenv("PT10_REAL_DECODE_STEP")) {
+    decode_steps = 1;
+  }
+  if (decode_steps > 0) {
+    int next_token = 4960;
+    double decode_total_ms = 0.0;
+    for (int s = 0; s < decode_steps; ++s) {
+      std::vector<float> h2, l2;
+      auto t2 = std::chrono::steady_clock::now();
+      gpu_forward_hc(g, p, wt, {next_token}, st, &h2, &l2);
+      auto t3 = std::chrono::steady_clock::now();
+      const double ms2 = std::chrono::duration<double, std::milli>(t3 - t2).count();
+      decode_total_ms += ms2;
+      int nan2 = 0, inf2 = 0;
+      for (float v : l2) {
+        if (std::isnan(v)) ++nan2;
+        if (std::isinf(v)) ++inf2;
+      }
+      const std::size_t argmax = l2.empty() ? 0 : top_k(l2, 1)[0];
+      double lsum2 = 0.0;
+      for (float v : l2) lsum2 += v;
+      std::printf("[real] decode step %d/%d token=%d: %.1f ms pos=%u argmax=%zu "
+                  "logit[argmax]=%.4f logits[%zu] nan=%d inf=%d logits[4960]=%.4f sum=%.4f "
+                  "logits_hash=%016llx hidden_hash=%016llx\n",
+                  s + 1, decode_steps, next_token, ms2, st.position, argmax,
+                  l2.size() > argmax ? l2[argmax] : 0.0f, l2.size(), nan2, inf2,
+                  l2.size() > 4960 ? l2[4960] : 0.0f, lsum2,
+                  static_cast<unsigned long long>(vec_hash64(l2)),
+                  static_cast<unsigned long long>(vec_hash64(h2)));
+      CHECK(st.position == 3u + static_cast<std::uint32_t>(s) + 1u,
+            "decode step %d position %u != %u", s + 1, st.position, 4u + static_cast<unsigned>(s));
+      CHECK(l2.size() == p.vocab, "decode step %d logits size %zu != vocab %u", s + 1, l2.size(),
+            p.vocab);
+      CHECK(nan2 == 0 && inf2 == 0, "decode step %d logits nan=%d inf=%d", s + 1, nan2, inf2);
+      next_token = static_cast<int>(argmax);
     }
-    std::printf("[real] decode step token=4960: %.1f ms pos=%u logits[%zu] nan=%d inf=%d\n", ms2,
-                st.position, l2.size(), nan2, inf2);
-    CHECK(st.position == 4, "decode step position %u != 4", st.position);
-    CHECK(l2.size() == p.vocab, "decode step logits size %zu != vocab %u", l2.size(), p.vocab);
-    CHECK(nan2 == 0 && inf2 == 0, "decode step logits nan=%d inf=%d", nan2, inf2);
+    std::printf("[real] decode total: %d steps %.1f ms\n", decode_steps, decode_total_ms);
   }
   return false;
 }
@@ -1540,6 +1806,7 @@ int main() {
   test_synthetic_multistep();
   test_synthetic_ple();
   test_synthetic_weight_cache();
+  test_synthetic_expert_cache();
   test_synthetic_qsa_sparse();
   test_synthetic_dense_ffn();
   test_synthetic_state_cache_edges();
