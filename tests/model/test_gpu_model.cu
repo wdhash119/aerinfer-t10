@@ -1582,6 +1582,110 @@ void test_synthetic_moe_batch() {
   env.unset("PT10_GPU_MOE_BATCH");
 }
 
+// ---------------------------------------------------------------------------
+// M9-1（T-48）：单卡长上下文预填批处理（HC/GDN/FullAttn 跨 token 批处理 + 权重复用）。
+// 覆盖 ntok=16/32 强制 on/off 逐位对拍、chunked 续算（16+16 vs 32）、QSA 稀疏小合成。
+// PLE batch 与 dense 层的批处理等价性由既有 test_synthetic_ple / test_synthetic_moe_batch (h) 覆盖。
+// ---------------------------------------------------------------------------
+void test_synthetic_prefill_batch() {
+  const int fail_before = g_fail;
+  std::printf("[synthetic-prefill-batch] M9-1 HC/GDN/FullAttn 批处理逐位对拍\n");
+  arch::Profile p = default_synthetic_profile(arch::ModelKind::Qwen4ExpMoE);
+  p.hc_count = 4;
+  p.hc_lowrank = p.hidden / 8;
+  if (!p.has_hc()) return;
+  const GpuModelGeom g = gpu_model_geom(p);
+  auto adapter = arch::create_adapter(p.kind);
+  SyntheticWeights weights(43, p, *adapter);
+  std::uint32_t moe_layers = 0;
+  for (std::uint32_t l = 0; l < p.n_layers; ++l) {
+    if (g.layer_moe[l]) ++moe_layers;
+  }
+  EnvGuard env;
+  env.save("PT10_GPU_MOE_BATCH");
+  env.save("PT10_GPU_EXPERT_CACHE_MB");
+  env.save("PT10_GPU_LAYER_CACHE_MB");
+
+  auto make_toks = [](int n, int start) {
+    std::vector<int> ts;
+    ts.reserve(static_cast<std::size_t>(n));
+    for (int i = 0; i < n; ++i) ts.push_back(1 + ((start + i) % 50));
+    return ts;
+  };
+  auto run_batch_cmp = [&](const arch::Profile& pp, const GpuModelGeom& gg,
+                           const WeightTable& ww, const std::vector<int>& ts) {
+    env.set("PT10_GPU_MOE_BATCH", "0");
+    GpuModelState s0;
+    init_synth_state(pp, gg, s0);
+    std::vector<float> h0, l0;
+    gpu_forward_hc(gg, pp, ww, ts, s0, &h0, &l0);
+    env.set("PT10_GPU_MOE_BATCH", "1");
+    gpu_moe_batch_reset_stats();
+    GpuModelState s1;
+    init_synth_state(pp, gg, s1);
+    std::vector<float> h1, l1;
+    gpu_forward_hc(gg, pp, ww, ts, s1, &h1, &l1);
+    const GpuMoeBatchInfo bi = gpu_moe_batch_info();
+    const double dl = max_abs_diff(l0, l1), dh = max_abs_diff(h0, h1);
+    const double ds = synth_state_diff(pp, gg, s0, s1);
+    std::printf("[synthetic-prefill-batch] ntok=%zu force1 vs 0: batch_layers=%llu "
+                "diff logits=%.3e hidden=%.3e state=%.3e\n",
+                ts.size(), (unsigned long long)bi.batch_layers, dl, dh, ds);
+    CHECK(bi.batch_layers == moe_layers, "prefill batch layers=%llu expected=%u",
+          (unsigned long long)bi.batch_layers, moe_layers);
+    CHECK(dl == 0.0 && dh == 0.0 && ds == 0.0,
+          "prefill batch ntok=%zu diverge: logits=%.3e hidden=%.3e state=%.3e", ts.size(),
+          dl, dh, ds);
+    return s1;
+  };
+
+  // (1) ntok=16 / 32：强制批处理 vs 旧逐 token 路径逐位一致。
+  for (int nt : {16, 32}) {
+    const std::vector<int> ts = make_toks(nt, 0);
+    (void)run_batch_cmp(p, g, weights, ts);
+  }
+
+  // (2) chunked 续算：forced batch 16+16 与一次 32 forced0 逐位一致（状态续算语义）。
+  {
+    const std::vector<int> t32 = make_toks(32, 0);
+    env.set("PT10_GPU_MOE_BATCH", "0");
+    GpuModelState sref;
+    init_synth_state(p, g, sref);
+    std::vector<float> href, lref;
+    gpu_forward_hc(g, p, weights, t32, sref, &href, &lref);
+    env.set("PT10_GPU_MOE_BATCH", "1");
+    GpuModelState sm;
+    init_synth_state(p, g, sm);
+    std::vector<float> h1, l1, h2, l2;
+    gpu_forward_hc(g, p, weights, make_toks(16, 0), sm, &h1, &l1);
+    gpu_forward_hc(g, p, weights, make_toks(16, 16), sm, &h2, &l2);
+    const double dl = max_abs_diff(lref, l2), dh = max_abs_diff(href, h2);
+    const double ds = synth_state_diff(p, g, sref, sm);
+    std::printf("[synthetic-prefill-batch] chunked 16+16 vs one-shot 32 (force1/0): "
+                "diff logits=%.3e hidden=%.3e state=%.3e pos=%u\n", dl, dh, ds, sm.position);
+    CHECK(sm.position == 32, "prefill chunked position=%u", sm.position);
+    CHECK(dl == 0.0 && dh == 0.0 && ds == 0.0,
+          "prefill chunked diverge: logits=%.3e hidden=%.3e state=%.3e", dl, dh, ds);
+  }
+
+  // (3) QSA 稀疏小合成（qsa_topk=2：ntok=12 全部触发稀疏选择/掩码路径）。
+  {
+    arch::Profile pq = p;
+    pq.attn.qsa_enabled = true;
+    pq.attn.qsa_index_topk = 2;
+    const GpuModelGeom gq = gpu_model_geom(pq);
+    const std::vector<int> tq = make_toks(12, 0);
+    (void)run_batch_cmp(pq, gq, weights, tq);
+  }
+
+  env.unset("PT10_GPU_MOE_BATCH");
+  if (g_fail == fail_before) {
+    std::printf("[synthetic-prefill-batch] PASS\n");
+  } else {
+    std::printf("[synthetic-prefill-batch] FAILED (%d new failures)\n", g_fail - fail_before);
+  }
+}
+
 // 隐藏 lm_head 的权重视图：用于强制 finish() 失败，验证 position/host 状态回滚。
 class HideTensorWeights final : public WeightTable {
  public:
@@ -2345,6 +2449,7 @@ int main() {
   test_synthetic_weight_cache();
   test_synthetic_expert_cache();
   test_synthetic_moe_batch();
+  test_synthetic_prefill_batch();
   test_synthetic_qsa_sparse();
   test_synthetic_dense_ffn();
   test_synthetic_state_cache_edges();

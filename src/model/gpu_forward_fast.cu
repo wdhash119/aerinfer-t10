@@ -33,6 +33,7 @@
 #include "gpu_model.hpp"
 #include "gpu_ops.hpp"
 #include "gpu_ple.hpp"
+#include "gpu_prefill_batch.hpp"
 #include "kernels.hpp"
 #include "pt10/arch.hpp"
 #include "pt10/types.hpp"
@@ -1001,6 +1002,9 @@ class FastForward {
   void ensure_batch_buffers();
   void moe_batch_step(std::uint32_t l);
   void dense_batch_step();
+  // M9-1（T-48）：批处理 mixer 阶段（HC/GDN/FullAttn 跨 token 批处理，逐位一致）。
+  void gdn_batch_step();
+  void full_attn_batch_step();
   const void* expert_slice(const RawExps& r, std::uint64_t e,
                            std::unordered_map<std::uint64_t, const void*>& cache,
                            const char* what);
@@ -1126,7 +1130,35 @@ class FastForward {
     std::vector<std::int32_t> h_assign_row;
     std::vector<float> h_wslot;
   };
+  // M9-1（T-48）：批处理 HC/GDN/FullAttn 阶段缓冲（ppool_ 惰性一次分配；HC 与 mixer 阶段
+  // 对同一 scratch 区域按阶段复用，见 ensure_batch_buffers）。
+  struct PrefillBufs {
+    float** stacks_dev = nullptr;  ///< device 端 float*[ntok] 残差栈指针表
+    std::vector<float*> h_stacks;  ///< 上传用 host 影子（生命周期覆盖调用）
+    float* mixed = nullptr;        ///< [ntok, hidden] HC read(attn) 输出 / mixer 输入
+    float* mixer_out = nullptr;    ///< [ntok, hidden] mixer 输出
+    float* inject_a = nullptr;     ///< [ntok, streams] HC attn inject
+    float* xn = nullptr;           ///< HC scratch [ntok, width]
+    float* lo = nullptr;           ///< HC scratch [ntok, lowrank]
+    float* gate = nullptr;         ///< HC scratch [ntok, width]
+    float* qkvz = nullptr;         ///< GDN scratch [ntok, 2kd+2vd]
+    float* ba = nullptr;           ///< GDN scratch [ntok, 2*v_heads]
+    float* alpha = nullptr;        ///< GDN scratch [ntok, v_heads]
+    float* beta = nullptr;         ///< GDN scratch [ntok, v_heads]
+    float* conv_out = nullptr;     ///< GDN scratch [ntok, conv_ch]
+    float* qrep = nullptr;         ///< GDN scratch [ntok, v_heads, hd_k]
+    float* krep = nullptr;         ///< GDN scratch [ntok, v_heads, hd_k]
+    float* head_out = nullptr;     ///< GDN scratch [ntok, v_heads, hd_v]
+    float* gated = nullptr;        ///< GDN scratch [ntok, vd]
+    float* qgate = nullptr;        ///< FullAttn scratch [ntok, 2*q_dim]
+    float* q_buf = nullptr;        ///< FullAttn scratch [ntok, q_dim]
+    float* gate_buf = nullptr;     ///< FullAttn scratch [ntok, q_dim]
+    float* y = nullptr;            ///< FullAttn scratch [ntok, q_dim]
+    float* idx_q = nullptr;        ///< FullAttn scratch [ntok, idx_heads*idx_dim]
+    float* attn_out = nullptr;     ///< FullAttn 单 token 注意力输出 scratch [q_dim]
+  };
   MoeBatchBufs batch_;
+  PrefillBufs pre_;
   bool moe_batch_on_ = false;
   MoeBatchMode moe_batch_mode_ = MoeBatchMode::kAuto;
   const char* moe_batch_mode_name_ = "auto";
@@ -1520,6 +1552,67 @@ void FastForward::ensure_batch_buffers() {
       ppool_.alloc(ntok * top_k * sizeof(std::int32_t), "moe_batch_assign_row"));
   bb.h_sel_e.resize(ntok * top_k);
   bb.h_sel_w.resize(ntok * top_k);
+
+  // M9-1（T-48）：批处理 HC/GDN/FullAttn 阶段缓冲。mid phase scratch 按阶段复用：
+  // HC read(attn: xn/lo/gate) → mixer(GDN 或 FullAttn 中间缓冲) → HC read(ffn: xn/lo/gate)
+  // 三组生命周期互斥，共用 max(HC, GDN, FullAttn) 的 scratch 区；mixed/mixer_out/inject_a
+  // 跨阶段保留。N=2056 实测额外设备显存 ≈ 338 MB（scratch 303 MB + 2*ntok*hidden）。
+  {
+    PrefillBufs& pb = pre_;
+    const std::size_t ntok_sz = ntok;
+    const std::size_t width = g_.hc_width;
+    const std::size_t lowrank = g_.hc_lowrank;
+    const std::size_t hidden_sz = hidden;
+    const std::size_t streams_sz = streams;
+    const std::size_t kd = g_.kd;
+    const std::size_t vd = g_.vd;
+    const std::size_t conv_ch = g_.conv_ch;
+    const std::size_t v_heads = g_.gdn_v_heads;
+    const std::size_t hd_v = g_.gdn_hd_v;
+    const std::size_t hd_k = g_.gdn_hd_k;
+    const std::size_t q_dim = g_.q_dim;
+    const std::size_t idx_total =
+        g_.indexer ? static_cast<std::size_t>(g_.idx_heads) * g_.idx_dim : 0;
+    const std::size_t hc_floats = ntok_sz * (2 * width + lowrank);
+    const std::size_t gdn_floats =
+        ntok_sz * ((2 * kd + 2 * vd) + conv_ch + 2 * v_heads * hd_k + v_heads * hd_v + vd +
+                   2 * v_heads + v_heads + v_heads);
+    const std::size_t fa_floats = ntok_sz * (5 * q_dim + idx_total) + q_dim;
+    std::size_t scratch_floats = std::max(hc_floats, std::max(gdn_floats, fa_floats));
+    if (scratch_floats == 0) scratch_floats = 1;
+    pb.mixed = palloc(ntok_sz * hidden_sz, "prefill_mixed");
+    pb.mixer_out = palloc(ntok_sz * hidden_sz, "prefill_mixer_out");
+    pb.inject_a = palloc(ntok_sz * streams_sz, "prefill_inject_a");
+    float* scratch = palloc(scratch_floats, "prefill_scratch");
+    // HC scratch 视图
+    pb.xn = scratch;
+    pb.lo = pb.xn + ntok_sz * width;
+    pb.gate = pb.lo + ntok_sz * lowrank;
+    // GDN scratch 视图
+    pb.qkvz = scratch;
+    pb.conv_out = pb.qkvz + ntok_sz * (2 * kd + 2 * vd);
+    pb.qrep = pb.conv_out + ntok_sz * conv_ch;
+    pb.krep = pb.qrep + ntok_sz * v_heads * hd_k;
+    pb.head_out = pb.krep + ntok_sz * v_heads * hd_k;
+    pb.gated = pb.head_out + ntok_sz * vd;
+    pb.ba = pb.gated + ntok_sz * vd;
+    pb.alpha = pb.ba + ntok_sz * 2 * v_heads;
+    pb.beta = pb.alpha + ntok_sz * v_heads;
+    // FullAttn scratch 视图
+    pb.qgate = scratch;
+    pb.q_buf = pb.qgate + ntok_sz * 2 * q_dim;
+    pb.gate_buf = pb.q_buf + ntok_sz * q_dim;
+    pb.y = pb.gate_buf + ntok_sz * q_dim;
+    pb.idx_q = pb.y + ntok_sz * q_dim;
+    pb.attn_out = pb.idx_q + ntok_sz * idx_total;
+    // 残差栈指针表（device 端 float*[ntok]；不改变 bytes_uploaded_ 记账口径）
+    pb.stacks_dev =
+        static_cast<float**>(ppool_.alloc(ntok_sz * sizeof(float*), "prefill_stack_ptrs"));
+    pb.h_stacks = stacks_;
+    ck(cudaMemcpyAsync(pb.stacks_dev, pb.h_stacks.data(), ntok_sz * sizeof(float*),
+                       cudaMemcpyHostToDevice, 0),
+       "prefill stack pointers H2D");
+  }
   bb.allocated = true;
 }
 
@@ -1532,6 +1625,136 @@ void FastForward::dense_batch_step() {
   glue::silu_mul(bb.ge, bb.ue, bb.pe, static_cast<std::int64_t>(ntok * d.width), nullptr);
   gemv_dev_multi(d.down, bb.pe, static_cast<std::int64_t>(ntok), bb.out);
   ++dense_batch_layers_;
+}
+
+// M9-1（T-48）：批处理 GDN mixer（30 层）。token 无关投影用 gemv_dev_multi 跨 token 复用权重；
+// conv1d+历史移位与 state 递推在 kernel 内按 token 升序顺序推进（语义同旧逐 token 调用）；
+// 其余 l2norm/gate/expand/out_norm 按 (token, head) 并行批量执行，逐位一致。
+void FastForward::gdn_batch_step() {
+  GdnW& w = gdn_;
+  const long long ntok = static_cast<long long>(ntok_);
+  const std::uint32_t kd = g_.kd;
+  const std::uint32_t vd = g_.vd;
+  const std::uint32_t conv_ch = g_.conv_ch;
+  const std::uint32_t K = g_.conv_k;
+  const std::uint32_t v_heads = g_.gdn_v_heads;
+  const std::uint32_t k_heads = g_.gdn_k_heads;
+  const std::uint32_t hd_k = g_.gdn_hd_k;
+  const std::uint32_t hd_v = g_.gdn_hd_v;
+  const long long qkvz_rows = 2ll * kd + 2ll * vd;
+  const long long qk_stride = static_cast<long long>(v_heads) * hd_k;
+  const long long hv_stride = static_cast<long long>(v_heads) * hd_v;
+  gemv_dev_multi(w.qkvz, pre_.mixed, ntok, pre_.qkvz);
+  gemv_dev_multi(w.beta_alpha, pre_.mixed, ntok, pre_.ba);
+  prefill::gdn_conv_silu_batch(pre_.qkvz, qkvz_rows, sd_.conv_hist, w.conv_w, w.conv_b, conv_ch,
+                               K, ntok, pre_.conv_out, conv_ch, nullptr);
+  prefill::gdn_gate_batch(pre_.ba, w.a_log, w.dt_bias, v_heads, ntok, pre_.alpha, pre_.beta,
+                          nullptr);
+  const float qk_scale = 1.0f / std::sqrt(static_cast<float>(hd_k));
+  prefill::l2norm_scaled_batch(pre_.conv_out, conv_ch, 0, k_heads, hd_k, 1.0e-6f, qk_scale, ntok,
+                               nullptr);
+  prefill::l2norm_scaled_batch(pre_.conv_out, conv_ch, kd, k_heads, hd_k, 1.0e-6f, 1.0f, ntok,
+                               nullptr);
+  prefill::expand_heads_batch(pre_.conv_out, conv_ch, 0, k_heads, v_heads, hd_k, ntok,
+                              pre_.qrep, nullptr);
+  prefill::expand_heads_batch(pre_.conv_out, conv_ch, kd, k_heads, v_heads, hd_k, ntok,
+                              pre_.krep, nullptr);
+  prefill::gdn_state_step_batch(pre_.qrep, pre_.krep, pre_.conv_out, 2ll * kd, qk_stride,
+                                qk_stride, conv_ch, pre_.alpha, pre_.beta, sd_.ssm, v_heads, hd_v,
+                                hd_k, ntok, pre_.head_out, hv_stride, nullptr);
+  prefill::gdn_out_norm_batch(pre_.head_out, hv_stride, pre_.qkvz, 2ll * kd + vd, qkvz_rows,
+                              w.ssm_norm, v_heads, hd_v, g_.eps, ntok, pre_.gated, vd, nullptr);
+  gemv_dev_multi(w.ssm_out, pre_.gated, ntok, pre_.mixer_out);
+}
+
+// M9-1（T-48）：批处理 FullAttn mixer（10 层）。投影批量写入连续 token 行（K/V、indexer K
+// 直接落 KV cache 的 pos_base_+t 槽位）；norm/RoPE/deinterleave 批处理；attention 本体仍逐
+// token 调未改动的 kernels::gpu_full_attn（q/gate/y 指向批缓冲行，attn_out 单 token scratch
+// 顺序复用），QSA 稀疏触发条件/mask 构造/统计语义不变；最后 attn_o 批量投影到 mixer_out。
+void FastForward::full_attn_batch_step() {
+  FullW& w = full_;
+  const long long ntok = static_cast<long long>(ntok_);
+  const std::uint64_t kv_dim = g_.kv_dim;
+  const std::uint32_t n_heads = g_.n_heads;
+  const std::uint32_t n_kv_heads = g_.n_kv_heads;
+  const std::uint32_t hd = g_.head_dim;
+  const std::uint32_t q_dim = g_.q_dim;
+  const std::uint32_t idx_heads = g_.idx_heads;
+  const std::uint32_t idx_dim = g_.idx_dim;
+  const long long q_dim_ll = q_dim;
+  const long long idx_stride = static_cast<long long>(idx_heads) * idx_dim;
+  const long long pos_base_ll = static_cast<long long>(pos_base_);
+
+  gemv_dev_multi(w.attn_q, pre_.mixed, ntok, pre_.qgate);
+  float* keys_base = sd_.keys + static_cast<std::size_t>(pos_base_) * kv_dim;
+  float* values_base = sd_.values + static_cast<std::size_t>(pos_base_) * kv_dim;
+  gemv_dev_multi(w.attn_k, pre_.mixed, ntok, keys_base);
+  gemv_dev_multi(w.attn_v, pre_.mixed, ntok, values_base);
+  if (g_.indexer) {
+    gemv_dev_multi(w.idx_q, pre_.mixed, ntok, pre_.idx_q);
+    gemv_dev_multi(w.idx_k, pre_.mixed, ntok,
+                   sd_.indexer_keys + static_cast<std::size_t>(pos_base_) * idx_dim);
+  }
+  prefill::rmsnorm_batch(keys_base, static_cast<long long>(kv_dim), w.k_norm, n_kv_heads, hd,
+                         g_.eps, ntok, keys_base, static_cast<long long>(kv_dim), nullptr);
+  prefill::rope_batch(keys_base, static_cast<long long>(kv_dim), n_kv_heads, hd, g_.rotary_dim,
+                      g_.rope_theta, pos_base_ll, ntok, nullptr);
+  if (g_.indexer) {
+    float* ik_base = sd_.indexer_keys + static_cast<std::size_t>(pos_base_) * idx_dim;
+    prefill::rmsnorm_batch(pre_.idx_q, idx_stride, w.idx_q_norm, idx_heads, idx_dim, g_.eps, ntok,
+                           pre_.idx_q, idx_stride, nullptr);
+    prefill::rope_batch(pre_.idx_q, idx_stride, idx_heads, idx_dim, idx_dim, g_.rope_theta,
+                        pos_base_ll, ntok, nullptr);
+    prefill::rmsnorm_batch(ik_base, idx_dim, w.idx_k_norm, 1, idx_dim, g_.eps, ntok, ik_base,
+                           idx_dim, nullptr);
+    prefill::rope_batch(ik_base, idx_dim, 1, idx_dim, idx_dim, g_.rope_theta, pos_base_ll, ntok,
+                        nullptr);
+  }
+  prefill::deinterleave_qgate_batch(pre_.qgate, 2ll * q_dim_ll, pre_.q_buf, pre_.gate_buf,
+                                    q_dim_ll, n_heads, hd, ntok, nullptr);
+  prefill::rmsnorm_batch(pre_.q_buf, q_dim_ll, w.q_norm, n_heads, hd, g_.eps, ntok, pre_.q_buf,
+                         q_dim_ll, nullptr);
+  prefill::rope_batch(pre_.q_buf, q_dim_ll, n_heads, hd, g_.rotary_dim, g_.rope_theta,
+                      pos_base_ll, ntok, nullptr);
+
+  for (long long t = 0; t < ntok; ++t) {
+    const std::uint32_t pos = pos_base_ + static_cast<std::uint32_t>(t);
+    const std::uint32_t n_pos = pos + 1;
+    const unsigned char* dmask = nullptr;
+    if (g_.indexer && g_.qsa_topk > 0 && n_pos > g_.qsa_topk) {
+      const std::uint32_t compress = g_.idx_compress > 0 ? g_.idx_compress : 1;
+      const std::uint32_t n_blocks = pos / compress + 1;
+      if (n_blocks > w.qsa_nblocks_max) {
+        throw Error(Error::Code::Internal, "gpu_model: qsa n_blocks overflow");
+      }
+      const float* idx_q_t = pre_.idx_q + static_cast<std::size_t>(t) * idx_stride;
+      kernels::gpu_qsa_select_blocks(idx_q_t, sd_.indexer_keys, n_pos, pos, g_.idx_heads,
+                                     g_.idx_dim, compress, g_.idx_budget_blocks, w.qsa_scores,
+                                     w.qsa_picked, w.qsa_count, nullptr);
+      ck(cudaMemcpyAsync(w.h_picked.data(), w.qsa_picked, n_blocks * sizeof(int),
+                         cudaMemcpyDeviceToHost, 0),
+         "qsa picked D2H");
+      ck(cudaMemcpyAsync(w.h_count.data(), w.qsa_count, sizeof(std::int64_t),
+                         cudaMemcpyDeviceToHost, 0),
+         "qsa count D2H");
+      ck(cudaStreamSynchronize(0), "qsa mask sync");
+      for (std::uint32_t i = 0; i < n_pos; ++i) w.h_mask[i] = 0;
+      for (std::uint32_t b = 0; b < n_blocks; ++b) {
+        if (!w.h_picked[b]) continue;
+        const std::uint32_t begin = b * compress;
+        const std::uint32_t end = std::min((b + 1) * compress, n_pos);
+        for (std::uint32_t q = begin; q < end; ++q) w.h_mask[q] = 1;
+      }
+      h2d(w.pos_mask, w.h_mask.data(), n_pos, "pos_mask H2D");
+      dmask = w.pos_mask;
+    }
+    const float* q_row = pre_.q_buf + static_cast<std::size_t>(t) * q_dim_ll;
+    const float* gate_row = pre_.gate_buf + static_cast<std::size_t>(t) * q_dim_ll;
+    float* y_row = pre_.y + static_cast<std::size_t>(t) * q_dim_ll;
+    kernels::gpu_full_attn(q_row, sd_.keys, sd_.values, n_pos, n_heads, n_kv_heads, hd,
+                           pre_.attn_out, gate_row, y_row, dmask, nullptr);
+  }
+  gemv_dev_multi(w.attn_o, pre_.y, ntok, pre_.mixer_out);
 }
 
 void FastForward::moe_batch_step(std::uint32_t l) {
@@ -2646,43 +2869,42 @@ void FastForward::run_layer(std::uint32_t l) {
     ple_.prepare_layer_tokens(l, tokens_.data(), ntok_);
   }
   if (moe_batch_on_) {
-    // ---- M8-2（T-37）批处理层：phase1 逐 token mixer+HC read(ffn) → phase2 批量 FFN
-    // → phase3 逐 token HC write。HC/attention/GDN/PLE 的 token 顺序与状态语义不变。
+    // ---- M9-1（T-48）批处理层：HC/GDN/FullAttn 全部跨 token 批处理 + 权重跨 token 复用。
+    // phase A: (PLE 注入) → 批量 HC read(attn)；phase B: 批量 mixer(GDN/FullAttn) →
+    // 批量 HC write(attn) + 批量 HC read(ffn)（输出直落 Xb/inject_f）；phase C: 批量 FFN；
+    // phase D: 批量 HC write(ffn)。每个 token 的算术/归约顺序与逐 token 路径逐位一致。
     ensure_batch_buffers();
-    for (std::size_t t = 0; t < ntok_; ++t) {
-      const std::uint32_t pos = pos_base_ + static_cast<std::uint32_t>(t);
-      float* stack = stacks_[t];
-      if (ple_on_ && ple_.has_layer(l)) {
-        ple_.inject_token_prepared(l, t, stack);
+    if (ple_on_ && ple_.has_layer(l)) {
+      for (std::size_t t = 0; t < ntok_; ++t) {
+        ple_.inject_token_prepared(l, t, stacks_[t]);
       }
-      kernels::gpu_hc_read_with_scratch(stack, nm_a, up_a, di_a, inj_a, streams, hidden, lowrank,
-                                        1.0f, g_.eps, mixed_, xn_, lo_, gate_, inject_, nullptr);
-      bd_split(bd_hc);
-      if (cur_full_) {
-        full_attn_step(pos, mixed_, mixer_out_);
-      } else {
-        gdn_step(mixed_, mixer_out_);
-      }
-      bd_split(bd_mixer);
-      kernels::gpu_hc_write(stack, mixer_out_, inject_, streams, hidden, nullptr);
-      // phase1 末：ffn 输入直接落到 Xb[t]，ffn HC inject 落到 inject_f[t]（phase3 用）。
-      kernels::gpu_hc_read_with_scratch(stack, nm_f, up_f, di_f, inj_f, streams, hidden, lowrank,
-                                        1.0f, g_.eps, batch_.xb + t * hidden, xn_, lo_, gate_,
-                                        batch_.inject_f + t * streams, nullptr);
-      bd_split(bd_hc);
-      ++cur_ntok_;
     }
+    prefill::hc_read_batch(pre_.stacks_dev, nm_a, up_a, di_a, inj_a, streams, hidden, lowrank,
+                           1.0f, g_.eps, static_cast<long long>(ntok_), pre_.mixed, pre_.xn,
+                           pre_.lo, pre_.gate, pre_.inject_a, nullptr);
+    bd_split(bd_hc);
+    if (cur_full_) {
+      full_attn_batch_step();
+    } else {
+      gdn_batch_step();
+    }
+    bd_split(bd_mixer);
+    prefill::hc_write_batch(pre_.stacks_dev, pre_.mixer_out, pre_.inject_a, streams, hidden,
+                            static_cast<long long>(ntok_), nullptr);
+    prefill::hc_read_batch(pre_.stacks_dev, nm_f, up_f, di_f, inj_f, streams, hidden, lowrank,
+                           1.0f, g_.eps, static_cast<long long>(ntok_), batch_.xb, pre_.xn,
+                           pre_.lo, pre_.gate, batch_.inject_f, nullptr);
+    bd_split(bd_hc);
     if (g_.layer_moe[l]) {
       moe_batch_step(l);
     } else {
       dense_batch_step();
     }
     bd_split(bd_moe);
-    for (std::size_t t = 0; t < ntok_; ++t) {
-      kernels::gpu_hc_write(stacks_[t], batch_.out + t * hidden,
-                            batch_.inject_f + t * streams, streams, hidden, nullptr);
-    }
+    prefill::hc_write_batch(pre_.stacks_dev, batch_.out, batch_.inject_f, streams, hidden,
+                            static_cast<long long>(ntok_), nullptr);
     bd_split(bd_hc);
+    cur_ntok_ += ntok_;
   } else {
     for (std::size_t t = 0; t < ntok_; ++t) {
       const std::uint32_t pos = pos_base_ + static_cast<std::uint32_t>(t);

@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: Apache-2.0
+// src/model/gpu_prefill_batch.hpp — M9-1（T-48）单卡预填批处理内核接口。
+//
+// 把 HC read/write、GDN 与 FullAttn 的逐 token 阶段按「跨 token 批处理 + 权重跨 token 复用」
+// 重新实现，每个 (token, 行/流) 的算术与归约顺序精确复现既有单 token kernel（256 线程树归约
+// 等价映射到 32 lane warp 的 8 段局部部分和 + 5 级 shuffle 树），结果逐位一致。
+// 仅被 src/model/gpu_forward_fast.cu 的批处理路径调用；缓冲由调用方（ppool_）提供。
+#ifndef PT10_MODEL_GPU_PREFILL_BATCH_HPP
+#define PT10_MODEL_GPU_PREFILL_BATCH_HPP
+
+#include <cstddef>
+
+namespace pt10::model::prefill {
+
+/// 批 HC read：对 ntok 个 token 的 stack 指针（stacks_dev 为 device 端 float* 数组，长度 ntok）
+/// 顺序执行 xn → lo → gate → mixed → inject 五个批处理 kernel。
+/// 输出布局：mixed/xn/gate [ntok, width]（width=streams*hidden），lo [ntok, lowrank]，
+/// inject_out [ntok, streams]。算术与 kernels::gpu_hc_read_with_scratch 逐位一致。
+void hc_read_batch(const float* const* stacks_dev, const float* norm, const float* up,
+                   const float* down, const float* inject_rows, long long streams, long long hidden,
+                   long long lowrank, float offset, float eps, long long ntok, float* mixed,
+                   float* xn, float* lo, float* gate, float* inject_out, void* stream);
+
+/// 批 HC write：对每个 token 的 stack[c,d] += y[t,d]*inject[t,c]（与 kernels::gpu_hc_write 同表达式）。
+void hc_write_batch(const float* const* stacks_dev, const float* y, const float* inject,
+                    long long streams, long long hidden, long long ntok, void* stream);
+
+/// 批 GDN conv1d+SiLU 与历史移位（逐 token 顺序语义；hist 原地更新，最终与旧路径逐位相同）。
+/// qkvz 布局 [ntok, qkvz_stride]（前 conv_ch 列有效）；conv_out [ntok, conv_out_stride]。
+void gdn_conv_silu_batch(const float* qkvz, long long qkvz_stride, float* hist, const float* w,
+                         const float* bias, long long conv_ch, long long K, long long ntok,
+                         float* conv_out, long long conv_out_stride, void* stream);
+
+/// 批 GDN 门控：ba [ntok, 2*v_heads] → alpha/beta [ntok, v_heads]。
+void gdn_gate_batch(const float* ba, const float* a_log, const float* dt_bias, long long v_heads,
+                    long long ntok, float* alpha_out, float* beta_out, void* stream);
+
+/// 批 L2 norm（原地）：对每个 token 的 base+t*token_stride+offset 起 rows 行 cols 列做归一化。
+void l2norm_scaled_batch(float* base, long long token_stride, long long offset, long long rows,
+                         long long cols, float eps, float scale, long long ntok, void* stream);
+
+/// 批 expand_heads：src[t, src_offset + src_heads*hd] → dst[t, dst_heads*hd]（GQA 复制）。
+void expand_heads_batch(const float* src, long long token_stride, long long src_offset,
+                        long long src_heads, long long dst_heads, long long head_dim,
+                        long long ntok, float* dst, void* stream);
+
+/// 批 GDN 状态递推（逐 token 顺序；原地更新 ssm，输出 out[t, v_heads, hd_v]）。
+void gdn_state_step_batch(const float* q, const float* k, const float* v, long long v_offset,
+                          long long q_stride, long long k_stride, long long v_stride,
+                          const float* alpha, const float* beta, float* ssm, long long v_heads,
+                          long long hd_v, long long hd_k, long long ntok, float* out,
+                          long long out_stride, void* stream);
+
+/// 批 GDN 输出 gated RMSNorm：v_out/z → y。
+void gdn_out_norm_batch(const float* v_out, long long v_stride, const float* z, long long z_offset,
+                        long long z_stride, const float* ssm_norm, long long v_heads,
+                        long long hd_v, float eps, long long ntok, float* y, long long y_stride,
+                        void* stream);
+
+/// 批 RMSNorm：x/y 可按 token/行 stride 指定（支持原地 x==y，如 K/V、indexer q/k）。
+void rmsnorm_batch(const float* x, long long x_stride, const float* weight, long long rows,
+                   long long cols, float eps, long long ntok, float* y, long long y_stride,
+                   void* stream);
+
+/// 批 partial RoPE（split-half NeoX）：每 token 位置 pos_base+t，逐 token/head 与旧 kernel
+/// 同表达式（powf/cosf/sinf 同顺序）。
+void rope_batch(float* base, long long token_stride, long long rows_per_token, long long head_dim,
+                long long rotary_dim, float theta, long long pos_base, long long ntok,
+                void* stream);
+
+/// 批 deinterleave qgate：src [ntok, 2*q_dim] → q/gate [ntok, q_dim]（q_dim=heads*head_dim）。
+void deinterleave_qgate_batch(const float* src, long long src_stride, float* q, float* gate,
+                              long long q_stride, long long heads, long long head_dim,
+                              long long ntok, void* stream);
+
+}  // namespace pt10::model::prefill
+
+#endif  // PT10_MODEL_GPU_PREFILL_BATCH_HPP

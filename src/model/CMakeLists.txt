@@ -37,6 +37,10 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/gpu_model.cu)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/gpu_forward_fast.cu)
     target_sources(pt10_model PRIVATE gpu_forward_fast.cu)
   endif()
+  # M9-1（T-48）：单卡预填批处理内核（HC / GDN / FullAttn 跨 token 批处理）。
+  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/gpu_prefill_batch.cu)
+    target_sources(pt10_model PRIVATE gpu_prefill_batch.cu)
+  endif()
   # M4-1：TP 设备驻留前向管线（gpu_forward_tp_fast.cu）。
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/gpu_forward_tp_fast.cu)
     target_sources(pt10_model PRIVATE gpu_forward_tp_fast.cu)
