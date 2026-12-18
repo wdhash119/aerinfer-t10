@@ -14,6 +14,15 @@
 //     分支（indexer 权重各 rank replicated 整份上传、本地计算相同块选择，无新增集合通信；
 //     indexer K 状态跨调用持久）、GDN replicated 无通信、MoE owns_expert + shared 一次
 //     allreduce、final HC replicated。
+//   * 语义与 gpu_forward_hc_tp / gpu_forward_hc_fast 对齐：FullAttn 含 M6-2 QSA 稀疏
+//     分支（indexer 权重各 rank replicated 整份上传、本地计算相同块选择，无新增集合通信；
+//     indexer K 状态跨调用持久）、GDN replicated 无通信、MoE owns_expert + shared 一次
+//     allreduce、final HC replicated。
+//   * M8-3（T-38）MoE 预填批处理：PT10_GPU_MOE_BATCH 未设/auto 时 ntok >= 8 启用，
+//     0 强制旧逐 token 路径，1 强制批量；批量时每层 router/route 一次 D2H+sync、owned 专家
+//     按 token 分组批量 gemv + gather/scatter，共享专家批量，整块 [ntok*hidden] 分块
+//     allreduce（受 exchange pool 容量约束，所有 rank 分块一致）。默认 3-token 与合成
+//     短序列仍走旧路径（rounds/bytes/数值不变）。
 #pragma once
 
 #include <cstddef>

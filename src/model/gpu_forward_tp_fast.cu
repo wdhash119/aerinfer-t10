@@ -28,6 +28,14 @@
 //   * M5-1 PLE：PT10_GPU_PLE=1 且 profile.has_ple() 时各 rank 以 replicated 方式在
 //     layer_has_ple 层 attention HC read 之前注入 PLE（复用 gpu_ple 模块与进程级权重缓存/
 //     批量异步查表）；不新增集合通信，各 rank ngram/history 状态一致，失败不提交状态。
+//   * M8-3 MoE 预填批处理：PT10_GPU_MOE_BATCH=（未设/auto → ntok_>=8 批量；0 旧路径；
+//     1 强制批量）。批量时每层所有 token 先完成 attention/GDN 与 HC 读写，把 ffn 输入
+//     Xb[ntok,hidden] 与逆流 inject 存下；router 多 token gemv → gpu_moe_route_multi 一次
+//     D2H+sync/层；host 按 owned 专家分组上传 assign_tok/assign_w；每 owned 专家一次
+//     expert_slice + gather + 批量 gate/up/down + silu + scatter_add 到本地 partial
+//     out[ntok,hidden]；共享专家按旧 TP 等价规则批量加入；整块 [ntok*hidden] 分块
+//     allreduce（受 exchange pool 容量约束，所有 rank 分块一致）→ 逐 token hc_write。
+//     默认短序列（ntok<8 且未强制）走旧逐 token 路径，rounds/bytes/数值不变。
 #include "gpu_tp_dev.hpp"
 
 #include <cuda_runtime.h>
@@ -189,6 +197,32 @@ void gemv_dev(const DevWeight& w, const float* x, float* y) {
   } else {
     throw Error(Error::Code::Internal, "gpu_model tp: gemv on empty device weight");
   }
+}
+
+// M8-3：多 token 批量 gemv（X[m,cols] 行主 → Y[m,rows] 行主，M8-1 批量内核）。
+void gemv_multi_dev(const DevWeight& w, const float* x, std::int64_t m, float* y) {
+  if (w.raw != nullptr) {
+    kernels::gpu_gemv_quant_multi(w.raw, w.dtype, static_cast<std::int64_t>(w.rows),
+                                  static_cast<std::int64_t>(w.cols), x, m, y, nullptr);
+  } else if (w.f32 != nullptr) {
+    kernels::gpu_gemv_f32_multi(w.f32, static_cast<std::int64_t>(w.rows),
+                                static_cast<std::int64_t>(w.cols), x, m, y, nullptr);
+  } else {
+    throw Error(Error::Code::Internal, "gpu_model tp: gemv_multi on empty device weight");
+  }
+}
+
+// M8-3（T-38）：PT10_GPU_MOE_BATCH 解析。未设/空/"auto"/无法识别 → auto；"0" → 旧路径；
+// "1" → 强制批量（合成对拍）。默认 auto 阈值 8（短 3-token 真实/合成 2/4-rank 仍走旧路径）。
+enum class MoeBatchMode { Auto, Off, On };
+constexpr std::size_t kMoeBatchThreshold = 8;
+
+MoeBatchMode parse_moe_batch_mode() {
+  const char* e = std::getenv("PT10_GPU_MOE_BATCH");
+  if (e == nullptr || e[0] == '\0' || std::strcmp(e, "auto") == 0) return MoeBatchMode::Auto;
+  if (std::strcmp(e, "0") == 0) return MoeBatchMode::Off;
+  if (std::strcmp(e, "1") == 0) return MoeBatchMode::On;
+  return MoeBatchMode::Auto;
 }
 
 // ---------------------------------------------------------------------------
@@ -738,6 +772,10 @@ class TpFastForward {
   void gdn_step(const float* xn, float* out);
   void full_attn_step(std::uint32_t pos, const float* xn, float* out);
   void moe_step(const float* xn, float* out);
+  void moe_batch_step(const float* Xb, float* out_b);
+  void allreduce_batch(float* buf, std::size_t n_floats);
+  void slice_gemv_multi(const RawExps& r, const void* dslice, const float* x, std::int64_t m,
+                        float* y) const;
   void slice_gemv(const RawExps& r, const void* dslice, const float* x, float* y) const;
   const void* expert_slice(const RawExps& r, std::uint64_t e,
                            std::unordered_map<std::uint64_t, const void*>& cache,
@@ -791,6 +829,12 @@ class TpFastForward {
   std::size_t bytes_uploaded_ = 0;
   std::size_t expert_slices_ = 0;
   std::size_t route_syncs_ = 0;
+  // M8-3：MoE 预填批处理开关/统计。
+  MoeBatchMode moe_batch_mode_ = MoeBatchMode::Auto;
+  bool moe_batch_enabled_ = false;
+  std::size_t moe_batch_layers_ = 0;
+  std::size_t moe_batch_calls_ = 0;
+  std::size_t moe_batch_tokens_ = 0;
   std::size_t lpool_peak_ = 0;
   std::size_t ppool_bytes_ = 0;
   std::uint64_t rounds_start_ = 0;
@@ -1209,6 +1253,19 @@ void TpFastForward::slice_gemv(const RawExps& r, const void* dslice, const float
   } else {
     kernels::gemv_quant(dslice, r.dtype, static_cast<std::int64_t>(r.rows_per_expert),
                         static_cast<std::int64_t>(r.cols), x, y, nullptr);
+  }
+}
+
+void TpFastForward::slice_gemv_multi(const RawExps& r, const void* dslice, const float* x,
+                                     std::int64_t m, float* y) const {
+  if (r.dtype == DType::F32) {
+    kernels::gpu_gemv_f32_multi(static_cast<const float*>(dslice),
+                                static_cast<std::int64_t>(r.rows_per_expert),
+                                static_cast<std::int64_t>(r.cols), x, m, y, nullptr);
+  } else {
+    kernels::gpu_gemv_quant_multi(dslice, r.dtype,
+                                  static_cast<std::int64_t>(r.rows_per_expert),
+                                  static_cast<std::int64_t>(r.cols), x, m, y, nullptr);
   }
 }
 
@@ -1882,6 +1939,192 @@ void TpFastForward::moe_step(const float* xn, float* out) {
   }
 }
 
+// M8-3：整块 partial_out[ntok*hidden] 的分块 allreduce。RankRuntime 的 allreduce 需要
+// 交换池容纳 4*tp*chunk 字节（one-shot 为 4*tp*bytes）；长 ntok 时单次整块会超出
+// 测试/Engine 当前 32 MiB 交换池，因此按 options().exchange_pool_bytes 保守分块，所有
+// rank 用相同参数（ntok/hidden/tp/pool 一致）得到相同的分块序列，不死锁。单小块
+// （如真实 3-token 强制批量 24 KiB）仍为 1 次调用。
+void TpFastForward::allreduce_batch(float* buf, std::size_t n_floats) {
+  if (n_floats == 0) return;
+  const std::size_t tp = tp_.tp() > 0 ? tp_.tp() : 1u;
+  const std::size_t pool = rt_.options().exchange_pool_bytes;
+  // 每块保证 4*tp*chunk_bytes <= pool/2（chunk 取 4 float 的倍数）。
+  std::size_t max_floats = (pool / (8u * tp)) / sizeof(float);
+  max_floats = (max_floats / 4u) * 4u;
+  if (max_floats < 4u) max_floats = 4u;
+  std::size_t off = 0;
+  while (off < n_floats) {
+    const std::size_t n = std::min<std::size_t>(max_floats, n_floats - off);
+    parallel::tp_allreduce_sum(rt_, buf + off, n);
+    off += n;
+  }
+}
+
+// M8-3（T-38）：TP 路径 MoE 预填批处理。
+//   Xb [ntok, hidden]（ffn 输入 mixed，由调用方在 token 遍历阶段写入）→
+//   out_b [ntok, hidden]：本地 routed partial（仅 owned 专家）+ shared（按旧 TP 规则）
+//   合并后整块做一次（或按交换池分块）设备 allreduce，与旧逐 token 路径语义等价：
+//     * 旧：每 token out = Σ_{slot i, owned e_i} w_i * expert_e_i(x) + (shared_split ? sh*σ : 0)
+//           一次 allreduce(hidden)，再对 Replicated shared 加 sh*σ；
+//     * 新：每 owned 专家 e 收集选择它的 token（同 token 内同一专家仅得一次，由 router top-k
+//           保证），gather→gate/up/silu/down→scatter_add(scale=slot 权重) 到 out_b 对应 token 行；
+//       shared 同样批量加入（split 时在 allreduce 前，replicated 时在 allreduce 后）。
+//   数值差异仅来自 fp32 累加顺序（旧按 slot 顺序逐专家 add_scaled，新按专家索引顺序 scatter_add
+//   累加局部专家输出），不改变任何集合参与的 rank 集合/顺序/长度：所有 rank 都做相同的
+//   1 次（或相同分块数）allreduce(ntok*hidden)。
+void TpFastForward::moe_batch_step(const float* Xb, float* out_b) {
+  MoeW& m = moe_;
+  const arch::MoeDesc& md = p_.moe;
+  const std::uint32_t hidden = g_.hidden;
+  const std::uint32_t top_k = md.experts_per_token;
+  const std::uint64_t n_experts = md.n_experts;
+  const std::int64_t mtok = static_cast<std::int64_t>(ntok_);
+  const std::int64_t tk = static_cast<std::int64_t>(top_k);
+
+  // 1) router logits [ntok, n_experts] → route_multi → 一次 D2H + stream sync/层。
+  float* batch_logits = lalloc(ntok_ * n_experts, "tp_moe_batch_logits");
+  gemv_multi_dev(m.router, Xb, mtok, batch_logits);
+  std::int32_t* d_sel =
+      static_cast<std::int32_t*>(lpool_.alloc(ntok_ * top_k * sizeof(std::int32_t),
+                                              "tp_moe_batch_sel"));
+  float* d_selw = lalloc(ntok_ * top_k, "tp_moe_batch_selw");
+  // route_multi 与 gpu_moe_route 一致：未写槽位不修改，先填 -1 哨兵（group 过滤可能 < top_k）。
+  ck(cudaMemsetAsync(d_sel, 0xFF, ntok_ * top_k * sizeof(std::int32_t), 0),
+     "tp moe batch sel memset");
+  kernels::gpu_moe_route_multi(batch_logits, mtok, static_cast<std::int64_t>(n_experts), tk,
+                               md.score_function == "sigmoid", static_cast<std::int64_t>(md.n_group),
+                               static_cast<std::int64_t>(md.topk_group), md.renormalize, d_sel,
+                               d_selw, nullptr);
+  std::vector<std::int32_t> h_sel(ntok_ * top_k);
+  std::vector<float> h_selw(ntok_ * top_k);
+  ck(cudaMemcpyAsync(h_sel.data(), d_sel, h_sel.size() * sizeof(std::int32_t),
+                     cudaMemcpyDeviceToHost, 0),
+     "tp moe batch expert D2H");
+  ck(cudaMemcpyAsync(h_selw.data(), d_selw, h_selw.size() * sizeof(float),
+                     cudaMemcpyDeviceToHost, 0),
+     "tp moe batch weight D2H");
+  ck(cudaStreamSynchronize(0), "tp moe batch route sync");
+  ++route_syncs_;
+
+  // 2) host 按 owned 专家分组（保持每 token 各 slot 权重；跳过 e<0 与非 owns_expert）。
+  std::vector<std::uint32_t> counts(n_experts, 0);
+  for (std::size_t t = 0; t < ntok_; ++t) {
+    for (std::uint32_t k = 0; k < top_k; ++k) {
+      const std::int32_t e = h_sel[t * top_k + k];
+      if (e < 0) continue;
+      if (static_cast<std::uint64_t>(e) >= n_experts) {
+        throw Error(Error::Code::Contract, "gpu_model tp: moe batch route expert out of range",
+                    std::to_string(e));
+      }
+      if (!tp_.owns_expert(static_cast<std::uint32_t>(e))) continue;
+      // gpu_moe_route/top-k 不会选重复专家；若路由语义被破坏则 scatter_add 唯一 idx
+      // 假定失效，显式拒绝（各 rank 路由相同，抛错前未进入集合）。
+      for (std::uint32_t k2 = 0; k2 < k; ++k2) {
+        if (h_sel[t * top_k + k2] == e) {
+          throw Error(Error::Code::Internal,
+                      "gpu_model tp: moe batch duplicate expert in route",
+                      "token=" + std::to_string(t) + " expert=" + std::to_string(e));
+        }
+      }
+      counts[e]++;
+    }
+  }
+  std::vector<std::uint32_t> offsets(n_experts + 1, 0);
+  std::uint32_t max_c = 0;
+  for (std::uint64_t e = 0; e < n_experts; ++e) {
+    offsets[e + 1] = offsets[e] + counts[e];
+    max_c = std::max(max_c, counts[e]);
+  }
+  const std::size_t total = offsets[n_experts];
+  std::vector<std::int32_t> h_atok(total, 0);
+  std::vector<float> h_aw(total, 0.0f);
+  {
+    std::vector<std::uint32_t> cursor(offsets.begin(), offsets.end() - 1);
+    for (std::size_t t = 0; t < ntok_; ++t) {
+      for (std::uint32_t k = 0; k < top_k; ++k) {
+        const std::int32_t e = h_sel[t * top_k + k];
+        if (e < 0) continue;
+        if (!tp_.owns_expert(static_cast<std::uint32_t>(e))) continue;
+        const std::uint32_t pos = cursor[e]++;
+        h_atok[pos] = static_cast<std::int32_t>(t);
+        h_aw[pos] = h_selw[t * top_k + k];
+      }
+    }
+  }
+  std::int32_t* d_atok = nullptr;
+  float* d_aw = nullptr;
+  if (total > 0) {
+    d_atok = static_cast<std::int32_t*>(lpool_.alloc(total * sizeof(std::int32_t),
+                                                     "tp_moe_batch_assign_tok"));
+    d_aw = lalloc(total, "tp_moe_batch_assign_w");
+    h2d(d_atok, h_atok.data(), total * sizeof(std::int32_t), "tp moe batch assign_tok H2D");
+    h2d(d_aw, h_aw.data(), total * sizeof(float), "tp moe batch assign_w H2D");
+  }
+
+  // 3) 清空输出，逐 owned 专家批量计算并 scatter_add 回本地 partial。
+  glue::zero_fill(out_b, mtok * hidden, nullptr);
+  float* Xg = nullptr;
+  float* bG = nullptr;
+  float* bU = nullptr;
+  float* bP = nullptr;
+  float* bY = nullptr;
+  if (max_c > 0) {
+    Xg = lalloc(static_cast<std::size_t>(max_c) * hidden, "tp_moe_batch_xg");
+    bG = lalloc(static_cast<std::size_t>(max_c) * m.exp_w, "tp_moe_batch_g");
+    bU = lalloc(static_cast<std::size_t>(max_c) * m.exp_w, "tp_moe_batch_u");
+    bP = lalloc(static_cast<std::size_t>(max_c) * m.exp_w, "tp_moe_batch_prod");
+    bY = lalloc(static_cast<std::size_t>(max_c) * hidden, "tp_moe_batch_y");
+  }
+  for (std::uint64_t e = 0; e < n_experts; ++e) {
+    const std::uint32_t me = counts[e];
+    if (me == 0) continue;  // 只保留了 owns_expert 的分组
+    const std::uint64_t ue = e;
+    const std::uint32_t off = offsets[e];
+    const std::int64_t me_i = static_cast<std::int64_t>(me);
+    const std::int32_t* dtok = d_atok + off;
+    const float* daw = d_aw + off;
+    const void* dg = expert_slice(m.gate_exps, ue, m.cache_gate, "tp_exp_gate");
+    const void* du = expert_slice(m.up_exps, ue, m.cache_up, "tp_exp_up");
+    const void* dd = expert_slice(m.down_exps, ue, m.cache_down, "tp_exp_down");
+    kernels::gpu_gather_rows_f32(Xb, mtok, hidden, dtok, me_i, Xg, nullptr);
+    slice_gemv_multi(m.gate_exps, dg, Xg, me_i, bG);
+    slice_gemv_multi(m.up_exps, du, Xg, me_i, bU);
+    glue::silu_mul(bG, bU, bP, me_i * static_cast<std::int64_t>(m.exp_w), nullptr);
+    slice_gemv_multi(m.down_exps, dd, bP, me_i, bY);
+    kernels::gpu_scatter_add_rows_f32(out_b, mtok, hidden, bY, dtok, daw, me_i, nullptr);
+  }
+
+  // 4) 共享专家批量（与旧 TP 语义一致：shared_split 在 allreduce 前加入本地 partial，
+  //    Replicated shared 在 allreduce 后加入）。
+  float* sh_b = nullptr;
+  float* sgate_b = nullptr;
+  if (m.has_shared) {
+    float* sc = lalloc(ntok_, "tp_moe_batch_sscore");
+    sgate_b = lalloc(ntok_, "tp_moe_batch_sgate");
+    float* sg_b = lalloc(ntok_ * m.sw_local, "tp_moe_batch_sg");
+    float* su_b = lalloc(ntok_ * m.sw_local, "tp_moe_batch_su");
+    float* sp_b = lalloc(ntok_ * m.sw_local, "tp_moe_batch_sp");
+    sh_b = lalloc(ntok_ * hidden, "tp_moe_batch_sh");
+    gemv_multi_dev(m.shared_router, Xb, mtok, sc);
+    kernels::gpu_sigmoid(sc, sgate_b, mtok, nullptr);
+    gemv_multi_dev(m.s_gate, Xb, mtok, sg_b);
+    gemv_multi_dev(m.s_up, Xb, mtok, su_b);
+    glue::silu_mul(sg_b, su_b, sp_b,
+                   static_cast<std::int64_t>(ntok_) * static_cast<std::int64_t>(m.sw_local),
+                   nullptr);
+    gemv_multi_dev(m.s_down, sp_b, mtok, sh_b);
+    if (m.shared_split) {
+      kernels::gpu_add_scaled_rows_f32(out_b, mtok, hidden, sh_b, sgate_b, nullptr);
+    }
+  }
+  if (tp_.tp() > 1 || (m.has_shared && m.shared_split)) {
+    allreduce_batch(out_b, ntok_ * static_cast<std::size_t>(hidden));
+  }
+  if (m.has_shared && !m.shared_split) {
+    kernels::gpu_add_scaled_rows_f32(out_b, mtok, hidden, sh_b, sgate_b, nullptr);
+  }
+}
+
 // ---- 单层执行 ----
 
 void TpFastForward::run_layer(std::uint32_t l) {
@@ -1933,27 +2176,63 @@ void TpFastForward::run_layer(std::uint32_t l) {
   if (ple_on_ && ple_.has_layer(l)) {
     ple_.prepare_layer_tokens(l, tokens_.data(), ntok_);
   }
-  for (std::size_t t = 0; t < ntok_; ++t) {
-    const std::uint32_t pos = pos_base_ + static_cast<std::uint32_t>(t);
-    float* stack = stacks_[t];
-    // M5-1：PLE 在 PLE 层 attention HC read 之前向残差栈注入（各 rank replicated）。
-    if (ple_on_ && ple_.has_layer(l)) {
-      ple_.inject_token_prepared(l, t, stack);
+  if (!moe_batch_enabled_) {
+    for (std::size_t t = 0; t < ntok_; ++t) {
+      const std::uint32_t pos = pos_base_ + static_cast<std::uint32_t>(t);
+      float* stack = stacks_[t];
+      // M5-1：PLE 在 PLE 层 attention HC read 之前向残差栈注入（各 rank replicated）。
+      if (ple_on_ && ple_.has_layer(l)) {
+        ple_.inject_token_prepared(l, t, stack);
+      }
+      kernels::gpu_hc_read_with_scratch(stack, nm_a, up_a, di_a, inj_a, g_.hc_streams, hidden,
+                                        lowrank, 1.0f, g_.eps, mixed_, xn_, lo_, gate_, inject_,
+                                        nullptr);
+      if (cur_full_) {
+        full_attn_step(pos, mixed_, mixer_out_);
+      } else {
+        gdn_step(mixed_, mixer_out_);
+      }
+      kernels::gpu_hc_write(stack, mixer_out_, inject_, g_.hc_streams, hidden, nullptr);
+      kernels::gpu_hc_read_with_scratch(stack, nm_f, up_f, di_f, inj_f, g_.hc_streams, hidden,
+                                        lowrank, 1.0f, g_.eps, mixed_, xn_, lo_, gate_, inject_,
+                                        nullptr);
+      moe_step(mixed_, ffn_out_);
+      kernels::gpu_hc_write(stack, ffn_out_, inject_, g_.hc_streams, hidden, nullptr);
     }
-    kernels::gpu_hc_read_with_scratch(stack, nm_a, up_a, di_a, inj_a, g_.hc_streams, hidden,
-                                      lowrank, 1.0f, g_.eps, mixed_, xn_, lo_, gate_, inject_,
-                                      nullptr);
-    if (cur_full_) {
-      full_attn_step(pos, mixed_, mixer_out_);
-    } else {
-      gdn_step(mixed_, mixer_out_);
+  } else {
+    // M8-3：预填批处理。phase1：逐 token attention/GDN + HC 读写，ffn 输入与 inject 存行；
+    // phase2：整层一次批量 MoE（含 allreduce）；phase3：逐 token hc_write。
+    float* Xb = lalloc(ntok_ * hidden, "tp_moe_batch_xb");
+    float* inj_b = lalloc(ntok_ * g_.hc_streams, "tp_moe_batch_inject");
+    float* out_b = lalloc(ntok_ * hidden, "tp_moe_batch_outb");
+    for (std::size_t t = 0; t < ntok_; ++t) {
+      const std::uint32_t pos = pos_base_ + static_cast<std::uint32_t>(t);
+      float* stack = stacks_[t];
+      if (ple_on_ && ple_.has_layer(l)) {
+        ple_.inject_token_prepared(l, t, stack);
+      }
+      kernels::gpu_hc_read_with_scratch(stack, nm_a, up_a, di_a, inj_a, g_.hc_streams, hidden,
+                                        lowrank, 1.0f, g_.eps, mixed_, xn_, lo_, gate_, inject_,
+                                        nullptr);
+      if (cur_full_) {
+        full_attn_step(pos, mixed_, mixer_out_);
+      } else {
+        gdn_step(mixed_, mixer_out_);
+      }
+      kernels::gpu_hc_write(stack, mixer_out_, inject_, g_.hc_streams, hidden, nullptr);
+      kernels::gpu_hc_read_with_scratch(stack, nm_f, up_f, di_f, inj_f, g_.hc_streams, hidden,
+                                        lowrank, 1.0f, g_.eps, Xb + t * hidden, xn_, lo_, gate_,
+                                        inj_b + t * g_.hc_streams, nullptr);
     }
-    kernels::gpu_hc_write(stack, mixer_out_, inject_, g_.hc_streams, hidden, nullptr);
-    kernels::gpu_hc_read_with_scratch(stack, nm_f, up_f, di_f, inj_f, g_.hc_streams, hidden,
-                                      lowrank, 1.0f, g_.eps, mixed_, xn_, lo_, gate_, inject_,
-                                      nullptr);
-    moe_step(mixed_, ffn_out_);
-    kernels::gpu_hc_write(stack, ffn_out_, inject_, g_.hc_streams, hidden, nullptr);
+    moe_batch_step(Xb, out_b);
+    lpool_peak_ = std::max(lpool_peak_, lpool_.total_bytes());
+    ++moe_batch_layers_;
+    ++moe_batch_calls_;
+    moe_batch_tokens_ += ntok_;
+    for (std::size_t t = 0; t < ntok_; ++t) {
+      kernels::gpu_hc_write(stacks_[t], out_b + t * hidden, inj_b + t * g_.hc_streams,
+                            g_.hc_streams, hidden, nullptr);
+    }
   }
   writeback_state(l, cur_full_);
 
@@ -2037,6 +2316,9 @@ void TpFastForward::run() {
   max_pos_ = pos_base_ + static_cast<std::uint32_t>(ntok_);
   progress_ = std::getenv("PT10_GPU_PROGRESS") != nullptr;
   stats_ = std::getenv("PT10_GPU_STATS") != nullptr;
+  moe_batch_mode_ = parse_moe_batch_mode();
+  moe_batch_enabled_ = moe_batch_mode_ == MoeBatchMode::On ||
+                       (moe_batch_mode_ == MoeBatchMode::Auto && ntok_ >= kMoeBatchThreshold);
   rounds_start_ = rt_.exchange_rounds();
   bytes_start_ = rt_.exchange_bytes();
   {
@@ -2079,14 +2361,16 @@ void TpFastForward::run() {
     std::fprintf(stderr,
                  "[gpu-model-tp-fast] rank=%u tp=%u layers=%u tokens=%zu bytes_uploaded=%.1f MB "
                  "expert_slices=%zu route_syncs=%zu lpool_peak=%.1f MB ppool=%.1f MB "
-                 "rounds=%llu exchange_bytes=%llu layers_wall=%.1f ms final_wall=%.1f ms\n",
+                 "rounds=%llu exchange_bytes=%llu layers_wall=%.1f ms final_wall=%.1f ms "
+                 "moe_batch_layers=%zu moe_batch_calls=%zu moe_batch_tokens=%zu\n",
                  tp_.tp_rank(), tp_.tp(), g_.n_layers, ntok_,
                  static_cast<double>(bytes_uploaded_) / 1048576.0, expert_slices_, route_syncs_,
                  static_cast<double>(lpool_peak_) / 1048576.0,
                  static_cast<double>(ppool_bytes_) / 1048576.0, (unsigned long long)rounds,
                  (unsigned long long)xbytes,
                  std::chrono::duration<double, std::milli>(t_final - run_t0_).count(),
-                 std::chrono::duration<double, std::milli>(Clock::now() - t_final).count());
+                 std::chrono::duration<double, std::milli>(Clock::now() - t_final).count(),
+                 moe_batch_layers_, moe_batch_calls_, moe_batch_tokens_);
     const GpuTpWeightCacheInfo ci = gpu_tp_weight_cache_info();
     const auto tpc_delta = [](std::size_t a, std::size_t b) { return a >= b ? a - b : 0; };
     std::fprintf(stderr,
