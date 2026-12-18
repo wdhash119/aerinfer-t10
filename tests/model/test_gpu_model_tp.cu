@@ -270,6 +270,40 @@ double max_abs_diff_tp(const std::vector<float>& a, const std::vector<float>& b)
   return m;
 }
 
+/// M9-3：模型状态逐位对拍（position/GDN 状态/FullAttn KV+indexer/PLE 状态）。
+/// 结构形状不同或 ngram 上下文不同返回 1.0（保持与数值 diff 同口径，==0.0 才逐位一致）。
+double max_abs_diff_state_tp(const GpuModelState& a, const GpuModelState& b) {
+  double m = (a.position == b.position) ? 0.0 : 1.0;
+  if (a.gdn.size() != b.gdn.size() || a.full.size() != b.full.size()) return 1.0;
+  for (std::size_t l = 0; l < a.gdn.size(); ++l) {
+    if (a.gdn[l].conv_hist.size() != b.gdn[l].conv_hist.size() ||
+        a.gdn[l].ssm.size() != b.gdn[l].ssm.size()) {
+      return 1.0;
+    }
+    m = std::max(m, max_abs_diff_tp(a.gdn[l].conv_hist, b.gdn[l].conv_hist));
+    m = std::max(m, max_abs_diff_tp(a.gdn[l].ssm, b.gdn[l].ssm));
+  }
+  for (std::size_t l = 0; l < a.full.size(); ++l) {
+    if (a.full[l].keys.size() != b.full[l].keys.size() ||
+        a.full[l].values.size() != b.full[l].values.size() ||
+        a.full[l].indexer_keys.size() != b.full[l].indexer_keys.size()) {
+      return 1.0;
+    }
+    m = std::max(m, max_abs_diff_tp(a.full[l].keys, b.full[l].keys));
+    m = std::max(m, max_abs_diff_tp(a.full[l].values, b.full[l].values));
+    m = std::max(m, max_abs_diff_tp(a.full[l].indexer_keys, b.full[l].indexer_keys));
+  }
+  if (a.ple.initialized != b.ple.initialized || a.ple.layers.size() != b.ple.layers.size()) {
+    return 1.0;
+  }
+  for (std::size_t l = 0; l < a.ple.layers.size(); ++l) {
+    if (a.ple.layers[l].ngram_previous != b.ple.layers[l].ngram_previous) return 1.0;
+    if (a.ple.layers[l].history.size() != b.ple.layers[l].history.size()) return 1.0;
+    m = std::max(m, max_abs_diff_tp(a.ple.layers[l].history, b.ple.layers[l].history));
+  }
+  return m;
+}
+
 void dump_real_vectors_tp(const char* path, const std::vector<float>& logits,
                           const std::vector<float>& hidden) {
   if (path == nullptr || path[0] == '\0') return;
@@ -449,9 +483,13 @@ int run_worker_real(int rank, int nranks, const std::string& key) {
   } else {
     CHECK(!st.ple.initialized && st.ple.layers.empty());
   }
-  if (rank == 0) {
-    if (const char* dp = std::getenv("PT10_REAL_DUMP")) {
+  if (const char* dp = std::getenv("PT10_REAL_DUMP")) {
+    if (rank == 0) {
       dump_real_vectors_tp(dp, logits, hidden);
+    } else if (std::getenv("PT10_REAL_DUMP_ALL")) {
+      // M9-3 可选：其余 rank 写 <path>.rank<N>，用于核对 4 rank 逐位一致（默认关闭）。
+      const std::string p2 = std::string(dp) + ".rank" + std::to_string(rank);
+      dump_real_vectors_tp(p2.c_str(), logits, hidden);
     }
   }
   // 期望集合通信轮次（TP4，40 层）：embedding 3 + FullAttn 10 层×3 token=30 +
@@ -462,6 +500,14 @@ int run_worker_real(int rank, int nranks, const std::string& key) {
   const bool forced_batch = mbe != nullptr && std::strcmp(mbe, "1") == 0;
   const std::uint64_t exp_rounds = (nranks > 1) ? (forced_batch ? 74u : 154u) : 0u;
   CHECK(rounds_delta == exp_rounds);
+  if (nranks > 1) {
+    // M9-3：exchange 字节断言（TP4 默认每 token 8192 B one-shot 共 120 次=2,949,120；
+    // 强制批量单次 24,576 B pushreduce chunk=1536 共 40 次=1,474,560；余为 emb/attn/lm）。
+    const std::uint64_t exp_bytes =
+        (nranks == 4) ? (forced_batch ? 3030528ull : 4505088ull) : 1750016ull;
+    CHECK(bytes_delta == exp_bytes, "real-tp exchange bytes=%llu expected %llu",
+          (unsigned long long)bytes_delta, (unsigned long long)exp_bytes);
+  }
 
     std::printf("[real-tp rank %d] nranks=%d wall=%.0f ms rounds=%llu bytes=%llu | "
               "logits nan=%d inf=%d min=%.4f max=%.4f mean=%.5f | hidden mean=%.5f max=%.4f | top-1=%zu | moe_batch=%d\n",
@@ -774,6 +820,42 @@ int run_worker(int rank, int nranks, const std::string& key) {
                 "multistep logits=%.3e hidden=%.3e | off/on diff=%.3e\n",
                 rank, (unsigned long long)rounds_ple, ple_lmax, ple_lrel, ple_hmax, ple_hrel,
                 tp_cpu_l, tp_cpu_h, ms_ple_lmax, ms_ple_hmax, ple_effect);
+
+    // 5) M9-3：PLE + 强制 MoE 批处理组合（10 token；旧 71 轮 vs 批处理 35 轮）。
+    {
+      EnvGuardTp pbatch;
+      pbatch.save("PT10_GPU_MOE_BATCH");
+      const std::vector<int> ptoks = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+      pbatch.set("PT10_GPU_MOE_BATCH", "0");
+      GpuModelState st_pb_off = make_state(pp, g);
+      std::vector<float> pb_off_h, pb_off_l;
+      const std::uint64_t pb0 = rt->exchange_rounds();
+      gpu_forward_hc_tp(g, pp, ple_weights, ptoks, st_pb_off, &pb_off_h, &pb_off_l, pv, *rt);
+      const std::uint64_t pb_rounds_off = rt->exchange_rounds() - pb0;
+      pbatch.set("PT10_GPU_MOE_BATCH", "1");
+      GpuModelState st_pb_on = make_state(pp, g);
+      std::vector<float> pb_on_h, pb_on_l;
+      const std::uint64_t pb1 = rt->exchange_rounds();
+      gpu_forward_hc_tp(g, pp, ple_weights, ptoks, st_pb_on, &pb_on_h, &pb_on_l, pv, *rt);
+      const std::uint64_t pb_rounds_on = rt->exchange_rounds() - pb1;
+      const double pb_l = max_abs_diff_tp(pb_on_l, pb_off_l);
+      const double pb_h = max_abs_diff_tp(pb_on_h, pb_off_h);
+      const double pb_s = max_abs_diff_state_tp(st_pb_on, st_pb_off);
+      CHECK(pb_rounds_off == (nranks > 1 ? 71u : 0u),
+            "TP PLE-batch off rounds=%llu expected 71", (unsigned long long)pb_rounds_off);
+      CHECK(pb_rounds_on == (nranks > 1 ? 35u : 0u),
+            "TP PLE-batch on rounds=%llu expected 35", (unsigned long long)pb_rounds_on);
+      CHECK(pb_l == 0.0 && pb_h == 0.0 && pb_s == 0.0,
+            "TP PLE-batch on/off not bitwise: logits=%.3e hidden=%.3e state=%.3e", pb_l, pb_h,
+            pb_s);
+      CHECK(st_pb_on.position == ptoks.size(), "TP PLE-batch position=%u", st_pb_on.position);
+      // 非退化：PLE 对输出有作用（与无 PLE 混合测试无关，仅确保注入未因批处理失效）。
+      std::printf("[rank %d] TP-PLE-batch: rounds off/on=%llu/%llu | diff logits=%.3e "
+                  "hidden=%.3e state=%.3e\n",
+                  rank, (unsigned long long)pb_rounds_off, (unsigned long long)pb_rounds_on, pb_l,
+                  pb_h, pb_s);
+      std::fflush(stdout);
+    }
   }
 
   // ---- M6-2：TP 路径 QSA 稀疏分支（indexer replicated + mask + 跨阈值/多步/reset）----
@@ -992,16 +1074,19 @@ int run_worker(int rank, int nranks, const std::string& key) {
       const std::uint64_t bytes_qb = rt->exchange_bytes() - bb0;
       const double qb_diff_l = max_abs_diff_tp(qb_l, tp_ql);
       const double qb_diff_h = max_abs_diff_tp(qb_h, tp_qh);
+      const double qb_diff_s = max_abs_diff_state_tp(st_qb, st_tp);
       CHECK(rounds_qb == (nranks > 1 ? 23u : 0u), "TP-QSA-batch rounds=%llu expected 23",
             (unsigned long long)rounds_qb);
       CHECK(bytes_qb == bytes_q, "TP-QSA-batch bytes=%llu != off-path bytes=%llu",
             (unsigned long long)bytes_qb, (unsigned long long)bytes_q);
-      CHECK(qb_diff_l <= 1e-5 && qb_diff_h <= 1e-5,
-            "TP-QSA-batch vs off-path diverge: logits=%.3e hidden=%.3e", qb_diff_l, qb_diff_h);
+      // M9-3：严格逐位（0.0）。
+      CHECK(qb_diff_l == 0.0 && qb_diff_h == 0.0 && qb_diff_s == 0.0,
+            "TP-QSA-batch vs off-path not bitwise: logits=%.3e hidden=%.3e state=%.3e", qb_diff_l,
+            qb_diff_h, qb_diff_s);
       std::printf("[rank %d] TP-QSA-batch: rounds=%llu bytes=%llu | vs off-path logits=%.3e "
-                  "hidden=%.3e\n",
+                  "hidden=%.3e state=%.3e\n",
                   rank, (unsigned long long)rounds_qb, (unsigned long long)bytes_qb, qb_diff_l,
-                  qb_diff_h);
+                  qb_diff_h, qb_diff_s);
       std::fflush(stdout);
     }
   }
@@ -1256,12 +1341,15 @@ int run_worker(int rank, int nranks, const std::string& key) {
     const std::uint64_t b_on10 = rt->exchange_bytes() - b0;
     const double b10_l = max_abs_diff_tp(on_l, off_l);
     const double b10_h = max_abs_diff_tp(on_h, off_h);
+    const double b10_s = max_abs_diff_state_tp(st_on, st_off);
     CHECK(r_on10 == (nranks > 1 ? 35u : 0u), "TP moe-batch on rounds=%llu expected 35",
           (unsigned long long)r_on10);
     CHECK(b_on10 == b_off10, "TP moe-batch exchange bytes=%llu != off-path=%llu",
           (unsigned long long)b_on10, (unsigned long long)b_off10);
-    CHECK(b10_l <= 1e-5 && b10_h <= 1e-5,
-          "TP moe-batch on/off logits diverge: %.3e hidden=%.3e", b10_l, b10_h);
+    // M9-3：严格逐位门（0.0，非容差）——slot 顺序 + FFMA + 固定 rank 升序归约。
+    CHECK(b10_l == 0.0 && b10_h == 0.0 && b10_s == 0.0,
+          "TP moe-batch on/off not bitwise: logits=%.3e hidden=%.3e state=%.3e", b10_l, b10_h,
+          b10_s);
     CHECK(st_on.position == btoks.size(), "TP moe-batch position=%u", st_on.position);
 
     // (c) auto（未设 env）：10 token ≥ 阈值 8 → 批处理 35；3 token < 8 → 旧路径 22（默认不变）
@@ -1287,75 +1375,79 @@ int run_worker(int rank, int nranks, const std::string& key) {
     CHECK(r_auto10 == (nranks > 1 ? 35u : 0u),
           "TP moe-batch auto 10-token rounds=%llu expected 35", (unsigned long long)r_auto10);
 
-    // (d) 强制批处理 3 token（低于阈值）vs 旧路径 3 token：rounds 14 vs 22，输出容差
+    // (d) 强制批处理 3 token（低于阈值）vs 旧路径 3 token：rounds 14 vs 22，严格逐位
     std::vector<float> off3_h, off3_l, on3_h, on3_l;
     std::uint64_t r_off3 = 0, r_on3 = 0;
+    GpuModelState st_off3 = make_state(p, g);
+    GpuModelState st_on3 = make_state(p, g);
     {
       const std::vector<int> t3 = {1, 2, 3};
       benv.set("PT10_GPU_MOE_BATCH", "0");
-      GpuModelState st = make_state(p, g);
       const std::uint64_t q0 = rt->exchange_rounds();
-      gpu_forward_hc_tp(g, p, bw, t3, st, &off3_h, &off3_l, pv, *rt);
+      gpu_forward_hc_tp(g, p, bw, t3, st_off3, &off3_h, &off3_l, pv, *rt);
       r_off3 = rt->exchange_rounds() - q0;
       benv.set("PT10_GPU_MOE_BATCH", "1");
-      GpuModelState st2 = make_state(p, g);
       const std::uint64_t q1 = rt->exchange_rounds();
-      gpu_forward_hc_tp(g, p, bw, t3, st2, &on3_h, &on3_l, pv, *rt);
+      gpu_forward_hc_tp(g, p, bw, t3, st_on3, &on3_h, &on3_l, pv, *rt);
       r_on3 = rt->exchange_rounds() - q1;
     }
     const double b3_l = max_abs_diff_tp(on3_l, off3_l);
     const double b3_h = max_abs_diff_tp(on3_h, off3_h);
+    const double b3_s = max_abs_diff_state_tp(st_on3, st_off3);
     CHECK(r_off3 == (nranks > 1 ? 22u : 0u), "TP moe-batch off 3-token rounds=%llu",
           (unsigned long long)r_off3);
     CHECK(r_on3 == (nranks > 1 ? 14u : 0u), "TP moe-batch on 3-token rounds=%llu expected 14",
           (unsigned long long)r_on3);
-    CHECK(b3_l <= 1e-5 && b3_h <= 1e-5, "TP moe-batch 3-token on/off diverge: %.3e/%.3e",
-          b3_l, b3_h);
+    CHECK(b3_l == 0.0 && b3_h == 0.0 && b3_s == 0.0,
+          "TP moe-batch 3-token on/off not bitwise: %.3e/%.3e/%.3e", b3_l, b3_h, b3_s);
 
     // (e) 跨调用/跨阈值多步：{1..5} 旧路径 → {6..10} 批处理，对比两步均旧路径，输出/状态一致
     std::vector<float> ms_off_h, ms_off_l, ms_mix_h, ms_mix_l;
+    GpuModelState st_ms_off = make_state(p, g);
+    GpuModelState st_ms_on = make_state(p, g);
     {
       const std::vector<int> tA = {1, 2, 3, 4, 5};
       const std::vector<int> tB = {6, 7, 8, 9, 10};
       benv.set("PT10_GPU_MOE_BATCH", "0");
-      GpuModelState st = make_state(p, g);
-      gpu_forward_hc_tp(g, p, bw, tA, st, nullptr, nullptr, pv, *rt);
-      gpu_forward_hc_tp(g, p, bw, tB, st, &ms_off_h, &ms_off_l, pv, *rt);
+      gpu_forward_hc_tp(g, p, bw, tA, st_ms_off, nullptr, nullptr, pv, *rt);
+      gpu_forward_hc_tp(g, p, bw, tB, st_ms_off, &ms_off_h, &ms_off_l, pv, *rt);
       benv.set("PT10_GPU_MOE_BATCH", "1");
-      GpuModelState st2 = make_state(p, g);
-      gpu_forward_hc_tp(g, p, bw, tA, st2, nullptr, nullptr, pv, *rt);
-      gpu_forward_hc_tp(g, p, bw, tB, st2, &ms_mix_h, &ms_mix_l, pv, *rt);
+      gpu_forward_hc_tp(g, p, bw, tA, st_ms_on, nullptr, nullptr, pv, *rt);
+      gpu_forward_hc_tp(g, p, bw, tB, st_ms_on, &ms_mix_h, &ms_mix_l, pv, *rt);
     }
     const double msb_l = max_abs_diff_tp(ms_mix_l, ms_off_l);
     const double msb_h = max_abs_diff_tp(ms_mix_h, ms_off_h);
-    CHECK(msb_l <= 1e-5 && msb_h <= 1e-5,
-          "TP moe-batch multistep on/off diverge: logits=%.3e hidden=%.3e", msb_l, msb_h);
+    const double msb_s = max_abs_diff_state_tp(st_ms_on, st_ms_off);
+    CHECK(msb_l == 0.0 && msb_h == 0.0 && msb_s == 0.0,
+          "TP moe-batch multistep on/off not bitwise: logits=%.3e hidden=%.3e state=%.3e", msb_l,
+          msb_h, msb_s);
 
     // (f) 边界：ntok=1 强制批处理（m=1 分组/scatter）vs 旧路径
     std::vector<float> one_off_l, one_off_h, one_on_l, one_on_h;
+    GpuModelState st_one_off = make_state(p, g);
+    GpuModelState st_one_on = make_state(p, g);
     {
       const std::vector<int> t1 = {7};
       benv.set("PT10_GPU_MOE_BATCH", "0");
-      GpuModelState st = make_state(p, g);
-      gpu_forward_hc_tp(g, p, bw, t1, st, &one_off_h, &one_off_l, pv, *rt);
+      gpu_forward_hc_tp(g, p, bw, t1, st_one_off, &one_off_h, &one_off_l, pv, *rt);
       benv.set("PT10_GPU_MOE_BATCH", "1");
-      GpuModelState st2 = make_state(p, g);
-      gpu_forward_hc_tp(g, p, bw, t1, st2, &one_on_h, &one_on_l, pv, *rt);
+      gpu_forward_hc_tp(g, p, bw, t1, st_one_on, &one_on_h, &one_on_l, pv, *rt);
     }
     const double one_l = max_abs_diff_tp(one_on_l, one_off_l);
     const double one_h = max_abs_diff_tp(one_on_h, one_off_h);
-    CHECK(one_l <= 1e-5 && one_h <= 1e-5, "TP moe-batch 1-token on/off diverge: %.3e/%.3e",
-          one_l, one_h);
+    const double one_s = max_abs_diff_state_tp(st_one_on, st_one_off);
+    CHECK(one_l == 0.0 && one_h == 0.0 && one_s == 0.0,
+          "TP moe-batch 1-token on/off not bitwise: %.3e/%.3e/%.3e", one_l, one_h, one_s);
 
     std::printf("[rank %d] TP-moe-batch: 10tok rounds off/on=%llu/%llu bytes off/on=%llu/%llu "
-                "| diff logits=%.3e hidden=%.3e | auto3 rounds=%llu auto10_total=%llu | "
-                "3tok rounds=%llu/%llu diff=%.3e/%.3e | multistep diff=%.3e/%.3e | "
-                "1tok diff=%.3e/%.3e\n",
+                "| diff logits=%.3e hidden=%.3e state=%.3e | auto3 rounds=%llu auto10_total=%llu "
+                "| 3tok rounds=%llu/%llu diff=%.3e/%.3e/%.3e | multistep diff=%.3e/%.3e/%.3e | "
+                "1tok diff=%.3e/%.3e/%.3e\n",
                 rank, (unsigned long long)r_off10, (unsigned long long)r_on10,
-                (unsigned long long)b_off10, (unsigned long long)b_on10, b10_l, b10_h,
+                (unsigned long long)b_off10, (unsigned long long)b_on10, b10_l, b10_h, b10_s,
                 (unsigned long long)r_auto3, (unsigned long long)r_auto10,
-                (unsigned long long)r_off3, (unsigned long long)r_on3, b3_l, b3_h, msb_l, msb_h,
-                one_l, one_h);
+                (unsigned long long)r_off3, (unsigned long long)r_on3, b3_l, b3_h, b3_s, msb_l,
+                msb_h, msb_s, one_l, one_h, one_s);
     std::fflush(stdout);
   }
 

@@ -31,11 +31,17 @@
 //   * M8-3 MoE 预填批处理：PT10_GPU_MOE_BATCH=（未设/auto → ntok_>=8 批量；0 旧路径；
 //     1 强制批量）。批量时每层所有 token 先完成 attention/GDN 与 HC 读写，把 ffn 输入
 //     Xb[ntok,hidden] 与逆流 inject 存下；router 多 token gemv → gpu_moe_route_multi 一次
-//     D2H+sync/层；host 按 owned 专家分组上传 assign_tok/assign_w；每 owned 专家一次
-//     expert_slice + gather + 批量 gate/up/down + silu + scatter_add 到本地 partial
-//     out[ntok,hidden]；共享专家按旧 TP 等价规则批量加入；整块 [ntok*hidden] 分块
-//     allreduce（受 exchange pool 容量约束，所有 rank 分块一致）→ 逐 token hc_write。
-//     默认短序列（ntok<8 且未强制）走旧逐 token 路径，rounds/bytes/数值不变。
+//     D2H+sync/层；host 按 owned 专家分组上传 assign_tok/assign_row/wslot；每 owned 专家
+//     一次 expert_slice + gather + 批量 gate/up/down + silu + scatter_store_rows 到 slot-major
+//     yslot；按 slot 升序以 glue::add_scaled_rows_dev（fmaf，同旧 add_scaled_dev 的 FFMA）
+//     累积到本地 partial out[ntok,hidden]；共享专家同 FFMA 口径批量加入（split 在 allreduce
+//     前、replicated 在后）；整块 [ntok*hidden] 分块 allreduce（受 exchange pool 容量约束，
+//     所有 rank 分块一致）→ 逐 token hc_write。默认短序列（ntok<8 且未强制）走旧逐 token
+//     路径，rounds/bytes/数值不变。
+//   * M9-3（T-50）逐位对齐：slot 顺序 + fmaf 使批处理本地累加与旧路径逐位一致；RankRuntime
+//     one-shot/pushreduce/HostStaging 的跨 rank 加法统一为固定 rank 升序（16 KiB Auto 阈值只
+//     选实现不改数值），故合成 TP2/TP4 与真实 TP4 强制 batch vs 旧路径 logits/hidden/state
+//     diff = 0.000e+00（rounds/exchange 计数保持 M8-3 值）。
 #include "gpu_tp_dev.hpp"
 
 #include <cuda_runtime.h>
@@ -1960,18 +1966,22 @@ void TpFastForward::allreduce_batch(float* buf, std::size_t n_floats) {
   }
 }
 
-// M8-3（T-38）：TP 路径 MoE 预填批处理。
+// M8-3（T-38）+ M9-3（T-50）：TP 路径 MoE 预填批处理（逐位对齐版）。
 //   Xb [ntok, hidden]（ffn 输入 mixed，由调用方在 token 遍历阶段写入）→
 //   out_b [ntok, hidden]：本地 routed partial（仅 owned 专家）+ shared（按旧 TP 规则）
-//   合并后整块做一次（或按交换池分块）设备 allreduce，与旧逐 token 路径语义等价：
+//   合并后整块做一次（或按交换池分块）设备 allreduce，与旧逐 token 路径逐位等价：
 //     * 旧：每 token out = Σ_{slot i, owned e_i} w_i * expert_e_i(x) + (shared_split ? sh*σ : 0)
 //           一次 allreduce(hidden)，再对 Replicated shared 加 sh*σ；
-//     * 新：每 owned 专家 e 收集选择它的 token（同 token 内同一专家仅得一次，由 router top-k
-//           保证），gather→gate/up/silu/down→scatter_add(scale=slot 权重) 到 out_b 对应 token 行；
-//       shared 同样批量加入（split 时在 allreduce 前，replicated 时在 allreduce 后）。
-//   数值差异仅来自 fp32 累加顺序（旧按 slot 顺序逐专家 add_scaled，新按专家索引顺序 scatter_add
-//   累加局部专家输出），不改变任何集合参与的 rank 集合/顺序/长度：所有 rank 都做相同的
-//   1 次（或相同分块数）allreduce(ntok*hidden)。
+//     * 新：每 owned 专家 e 收集选择它的 token，gather→gate/up/silu/down→
+//           glue::scatter_store_rows 写入 slot-major yslot[slot, ntok, hidden]；全部专家后
+//           按 slot k = 0..top_k-1 升序用 glue::add_scaled_rows_dev（显式 fmaf，对齐旧
+//           glue::add_scaled_dev 在 -fmad=true 下的 FFMA）逐 slot 累加到 out_b；无效槽位
+//           （e<0 或非 owns_expert）wslot=0 且 yslot 行清零（fmaf(0,0,out)=out，有限值不变）；
+//       shared 同样用 glue::add_scaled_rows_dev 批量加入（split 时在 allreduce 前，
+//       replicated 时在 allreduce 后），与旧路径同 FFMA 口径与先后顺序。
+//   allreduce 的跨 rank 求和顺序由 RankRuntime 固定为 rank0..R-1 升序（one-shot / pushreduce /
+//   HostStaging 同序，见 src/parallel/cuda_exchange.cu 与 rank_runtime.cpp 的 M9-3 注释），
+//   逐元素结果与集合实现/chunk/消息长度无关；本函数不改集合调用次数/参数（所有 rank 同序同参）。
 void TpFastForward::moe_batch_step(const float* Xb, float* out_b) {
   MoeW& m = moe_;
   const arch::MoeDesc& md = p_.moe;
@@ -2006,7 +2016,11 @@ void TpFastForward::moe_batch_step(const float* Xb, float* out_b) {
   ck(cudaStreamSynchronize(0), "tp moe batch route sync");
   ++route_syncs_;
 
-  // 2) host 按 owned 专家分组（保持每 token 各 slot 权重；跳过 e<0 与非 owns_expert）。
+  // 2) host 按 owned 专家分组（跳过 e<0 与非 owns_expert）；M9-3：slot-major 权重与行号。
+  const std::size_t total_slots = ntok_ * top_k;
+  if (total_slots > static_cast<std::size_t>(0x7fffffff)) {
+    throw Error(Error::Code::Contract, "gpu_model tp: moe batch slots overflow");
+  }
   std::vector<std::uint32_t> counts(n_experts, 0);
   for (std::size_t t = 0; t < ntok_; ++t) {
     for (std::uint32_t k = 0; k < top_k; ++k) {
@@ -2037,7 +2051,9 @@ void TpFastForward::moe_batch_step(const float* Xb, float* out_b) {
   }
   const std::size_t total = offsets[n_experts];
   std::vector<std::int32_t> h_atok(total, 0);
-  std::vector<float> h_aw(total, 0.0f);
+  std::vector<std::int32_t> h_arow(total, 0);
+  // slot-major 权重 [top_k, ntok]：无效/非 owned 槽位保持 0，对应 yslot 行保持清零。
+  std::vector<float> h_wslot(total_slots, 0.0f);
   {
     std::vector<std::uint32_t> cursor(offsets.begin(), offsets.end() - 1);
     for (std::size_t t = 0; t < ntok_; ++t) {
@@ -2045,23 +2061,33 @@ void TpFastForward::moe_batch_step(const float* Xb, float* out_b) {
         const std::int32_t e = h_sel[t * top_k + k];
         if (e < 0) continue;
         if (!tp_.owns_expert(static_cast<std::uint32_t>(e))) continue;
+        const std::size_t row = static_cast<std::size_t>(k) * ntok_ + t;
+        h_wslot[row] = h_selw[t * top_k + k];
         const std::uint32_t pos = cursor[e]++;
         h_atok[pos] = static_cast<std::int32_t>(t);
-        h_aw[pos] = h_selw[t * top_k + k];
+        h_arow[pos] = static_cast<std::int32_t>(row);
       }
     }
   }
   std::int32_t* d_atok = nullptr;
-  float* d_aw = nullptr;
+  std::int32_t* d_arow = nullptr;
   if (total > 0) {
     d_atok = static_cast<std::int32_t*>(lpool_.alloc(total * sizeof(std::int32_t),
                                                      "tp_moe_batch_assign_tok"));
-    d_aw = lalloc(total, "tp_moe_batch_assign_w");
+    d_arow = static_cast<std::int32_t*>(lpool_.alloc(total * sizeof(std::int32_t),
+                                                     "tp_moe_batch_assign_row"));
     h2d(d_atok, h_atok.data(), total * sizeof(std::int32_t), "tp moe batch assign_tok H2D");
-    h2d(d_aw, h_aw.data(), total * sizeof(float), "tp moe batch assign_w H2D");
+    h2d(d_arow, h_arow.data(), total * sizeof(std::int32_t), "tp moe batch assign_row H2D");
   }
+  // M9-3：slot-major 专家输出暂存 [top_k, ntok, hidden] + slot 权重 [top_k, ntok]（本层
+  // lpool_，层内复用、下层次 reset 释放；2056 token/top8/hidden2048 时 yslot≈128.5 MiB）。
+  float* yslot = lalloc(total_slots * hidden, "tp_moe_batch_yslot");
+  float* wslot = lalloc(total_slots, "tp_moe_batch_wslot");
+  h2d(wslot, h_wslot.data(), total_slots * sizeof(float), "tp moe batch wslot H2D");
 
-  // 3) 清空输出，逐 owned 专家批量计算并 scatter_add 回本地 partial。
+  // 3) 清空 yslot 与输出，逐 owned 专家批量计算并写回 slot-major yslot。
+  ck(cudaMemsetAsync(yslot, 0, total_slots * hidden * sizeof(float), 0),
+     "tp moe batch yslot zero");
   glue::zero_fill(out_b, mtok * hidden, nullptr);
   float* Xg = nullptr;
   float* bG = nullptr;
@@ -2082,7 +2108,6 @@ void TpFastForward::moe_batch_step(const float* Xb, float* out_b) {
     const std::uint32_t off = offsets[e];
     const std::int64_t me_i = static_cast<std::int64_t>(me);
     const std::int32_t* dtok = d_atok + off;
-    const float* daw = d_aw + off;
     const void* dg = expert_slice(m.gate_exps, ue, m.cache_gate, "tp_exp_gate");
     const void* du = expert_slice(m.up_exps, ue, m.cache_up, "tp_exp_up");
     const void* dd = expert_slice(m.down_exps, ue, m.cache_down, "tp_exp_down");
@@ -2091,11 +2116,21 @@ void TpFastForward::moe_batch_step(const float* Xb, float* out_b) {
     slice_gemv_multi(m.up_exps, du, Xg, me_i, bU);
     glue::silu_mul(bG, bU, bP, me_i * static_cast<std::int64_t>(m.exp_w), nullptr);
     slice_gemv_multi(m.down_exps, dd, bP, me_i, bY);
-    kernels::gpu_scatter_add_rows_f32(out_b, mtok, hidden, bY, dtok, daw, me_i, nullptr);
+    // M9-3：按 host 构造的 slot*ntok+token 行号写入 slot-major yslot（无同步校验）。
+    glue::scatter_store_rows(bY, yslot, d_arow + off, me_i, hidden, nullptr);
+  }
+  // M9-3：按旧路径槽位顺序（k=0..top_k-1）以 FFMA(fmaf) 口径累积：无效/非 owned 槽位
+  // wslot=0 且 yslot 行清零，fmaf(0,0,out)=out（有限值不变）。
+  for (std::uint32_t k = 0; k < top_k; ++k) {
+    glue::add_scaled_rows_dev(out_b,
+                              yslot + static_cast<std::size_t>(k) * ntok_ * hidden,
+                              wslot + static_cast<std::size_t>(k) * ntok_,
+                              static_cast<std::int64_t>(ntok_),
+                              static_cast<std::int64_t>(hidden), nullptr);
   }
 
   // 4) 共享专家批量（与旧 TP 语义一致：shared_split 在 allreduce 前加入本地 partial，
-  //    Replicated shared 在 allreduce 后加入）。
+  //    Replicated shared 在 allreduce 后加入；均用 FFMA 口径 add_scaled_rows_dev）。
   float* sh_b = nullptr;
   float* sgate_b = nullptr;
   if (m.has_shared) {
@@ -2114,14 +2149,16 @@ void TpFastForward::moe_batch_step(const float* Xb, float* out_b) {
                    nullptr);
     gemv_multi_dev(m.s_down, sp_b, mtok, sh_b);
     if (m.shared_split) {
-      kernels::gpu_add_scaled_rows_f32(out_b, mtok, hidden, sh_b, sgate_b, nullptr);
+      glue::add_scaled_rows_dev(out_b, sh_b, sgate_b, static_cast<std::int64_t>(ntok_),
+                                static_cast<std::int64_t>(hidden), nullptr);
     }
   }
   if (tp_.tp() > 1 || (m.has_shared && m.shared_split)) {
     allreduce_batch(out_b, ntok_ * static_cast<std::size_t>(hidden));
   }
   if (m.has_shared && !m.shared_split) {
-    kernels::gpu_add_scaled_rows_f32(out_b, mtok, hidden, sh_b, sgate_b, nullptr);
+    glue::add_scaled_rows_dev(out_b, sh_b, sgate_b, static_cast<std::int64_t>(ntok_),
+                              static_cast<std::int64_t>(hidden), nullptr);
   }
 }
 

@@ -503,11 +503,22 @@ class RankRuntime::Impl {
     char* base = host_data();
     std::memcpy(base + static_cast<std::size_t>(my_rank) * host_slot_bytes, tmp.data(), bytes);
     host_phase_enter(s);
-    for (std::uint32_t j = 0; j < n_ranks; ++j) {
-      if (j == my_rank) continue;
-      const float* other = reinterpret_cast<const float*>(base + static_cast<std::size_t>(j) *
-                                                                      host_slot_bytes);
-      for (int i = 0; i < n; ++i) tmp[static_cast<std::size_t>(i)] += other[i];
+    // M9-3：固定 rank0..R-1 升序求和（自身贡献在 p==my_rank 位置，初值 0.0f），与
+    // oneshot_kernel pass 4 / pushreduce_kernel pass 2 完全同序：跨 rank 加法顺序不受
+    // 集合实现（one-shot/pushreduce/HostStaging）或消息长度影响，保证跨实现逐位一致。
+    for (int i = 0; i < n; ++i) {
+      const float self_val = tmp[static_cast<std::size_t>(i)];
+      float s = 0.0f;
+      for (std::uint32_t p = 0; p < n_ranks; ++p) {
+        if (p == my_rank) {
+          s += self_val;
+        } else {
+          const float* other = reinterpret_cast<const float*>(
+              base + static_cast<std::size_t>(p) * host_slot_bytes);
+          s += other[i];
+        }
+      }
+      tmp[static_cast<std::size_t>(i)] = s;
     }
     detail::cuda_copy_h2d(local.data(), tmp.data(), bytes);
     host_phase_leave(s);

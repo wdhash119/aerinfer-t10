@@ -18,6 +18,11 @@
 //   * 大消息 push+reduce 两趟：把 N 切成 R 份（owner = group 内序号 s），第一趟把各份 push 到
 //     owner 的 inbox[自己]；owner 归约自己那份后第二趟把结果 push 回所有 peer 的 result[owner]；
 //     各 rank 收齐 R 份后拷贝进 local。
+//   * 跨 rank 加法顺序（M9-3/T-50）：one-shot 与 pushreduce（pass 2）及 HostStaging 全部
+//     固定为 rank0..R-1 升序求和（自身贡献放在自己的 rank 位置，初值 0.0f），逐元素结果为
+//     (((r0 + r1) + r2) + ...)，**不随集合实现/chunk/消息长度变化**；Auto 的 16 KiB 阈值只
+//     选择实现（延迟），不改变数值。此前 one-shot 以 local 起头（各 rank 自身排第一）导致
+//     跨实现/跨消息长度逐位不等，M9-3 统一为固定 rank 升序（见代码内 pass 4 注释）。
 //   * 跨 rank 可见性：PTX .sys scope acquire/release + __threadfence_system()。
 //   * broadcast/allgather 走 data region 起始处并仍带 push_done 逐轮 lockstep（非热路径）；
 //     barrier 用独立的 barrier_ready 单调标志。
@@ -179,12 +184,14 @@ __global__ void oneshot_kernel(CommArgs a) {
   __syncthreads();
   __threadfence_system();
 
-  // 4) local += sum_p inbox[p]
+  // 4) local = sum_p inbox[p]，固定 rank0..R-1 升序（自身在 p==me 位置；普通 fp32 加法，
+  //    不用 fma）。与 pushreduce_kernel pass 2（s=0; for src=0..R-1）及 host_allreduce 完全
+  //    同序：跨 rank 加法顺序与 one-shot/pushreduce/chunk/消息长度无关，保证逐位一致。
   for (int i = tid; i < n; i += stride) {
-    float s = a.local[i];
+    const float self_val = a.local[i];
+    float s = 0.0f;
     for (int p = 0; p < R; ++p) {
-      if (p == me) continue;
-      s += self_base[static_cast<std::size_t>(p) * n + i];
+      s += (p == me) ? self_val : self_base[static_cast<std::size_t>(p) * n + i];
     }
     a.local[i] = s;
   }

@@ -23,6 +23,10 @@
 //     按 token 分组批量 gemv + gather/scatter，共享专家批量，整块 [ntok*hidden] 分块
 //     allreduce（受 exchange pool 容量约束，所有 rank 分块一致）。默认 3-token 与合成
 //     短序列仍走旧路径（rounds/bytes/数值不变）。
+//   * M9-3（T-50）逐位对齐：批处理 routed 输出改 slot-major yslot + 按 slot 升序
+//     glue::add_scaled_rows_dev（fmaf，对齐旧 glue::add_scaled_dev 的 FFMA），shared 同口径；
+//     parallel 的 one-shot/HostStaging 归约与 pushreduce 统一为固定 rank0..R-1 升序求和，
+//     使 batch 与旧路径（以及所有 rank）logits/hidden/state diff = 0.000e+00。
 #pragma once
 
 #include <cstddef>
