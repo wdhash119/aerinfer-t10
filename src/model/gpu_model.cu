@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// src/model/gpu_model.cu — M2-2b GPU 全模型前向编排实现（owner: w-model）。
-// 见 gpu_model.hpp 的设计说明。本文件是 .cu（GPU kernel 调用 + H2D/D2H 编排）。
-//
-// 正确性优先：每个 GPU kernel 都 H2D→launch→sync→D2H（与 fused 的 gemv_host 同模式），
-// 不做异步流水。这是参考实现；性能调优推后走 engine-tuning-kit。
+// src/model/gpu_model.cu — M2-2b GPU 全模型前向编排实现（owner: w-model）；M3-1 起
+// gpu_forward_hc 转发到设备驻留管线 gpu_forward_fast.cu（量化权重直传 + 层内驻留 +
+// 激活不回读；见 gpu_dev.hpp）。本文件保留 TP 分片路径 gpu_forward_hc_tp 及其 host 辅助。
 
 #include "gpu_model.hpp"
 
@@ -20,6 +18,7 @@
 #include <vector>
 
 #include "geom.hpp"
+#include "gpu_dev.hpp"
 #include "gpu_mixers.hpp"
 #include "gpu_ops.hpp"
 #include "tp_forward.hpp"
@@ -194,187 +193,11 @@ void GpuModelState::reset(std::uint32_t n_layers) {
 void gpu_forward_hc(const GpuModelGeom& g, const arch::Profile& p, const WeightTable& w,
                     const std::vector<int>& tokens, GpuModelState& st,
                     std::vector<float>* last_hidden, std::vector<float>* logits) {
-  const auto adapter = arch::create_adapter(p.kind);
-  const std::uint32_t hidden = g.hidden;
-  const std::uint32_t hcw = g.hc_width;
-
-  if (!g.hc) {
-    throw Error(Error::Code::Contract, "gpu_model: only HC path is wired in M2-2b");
-  }
-  if (tokens.empty()) return;
-
-  // embedding：tok_emb [vocab, hidden]，取 token 行（token_embd 常驻，窗口淘汰不影响）。
-  const Matrix& tok_emb = need(w, adapter->tensor_name(p, 0, arch::TensorRole::TokenEmbedding),
-                               hidden, "token_embd");
-  if (tok_emb.rows != g.vocab) {
-    throw Error(Error::Code::Contract, "gpu_model: tok_emb rows != vocab");
-  }
-
-  // 每 token 一条 HC 残差栈（本步内跨层保留）；final_hidden 只在最后一层写。
-  // 循环序 = 层在外、token 在内（prefill 等价重排）：同一层的权重窗口跨 token 复用，
-  // 避免每个 token 重新 decode 整层 F32（decode 是主要开销，~3x）；每层状态（KV/GDN）
-  // 仍按 token 顺序推进，逐 (layer, token) 的算子输入与串行逐 token 完全一致。
-  const std::size_t ntok = tokens.size();
-  std::vector<std::vector<float>> stacks(ntok, std::vector<float>(hcw, 0.0f));
-  std::vector<std::vector<float>> finals(ntok, std::vector<float>(hidden, 0.0f));
-  for (std::size_t t = 0; t < ntok; ++t) {
-    const int token = tokens[t];
-    if (token < 0 || static_cast<std::uint64_t>(token) >= g.vocab) {
-      throw Error(Error::Code::InvalidArgument, "gpu_model: token id out of vocab");
-    }
-    const float* emb = tok_emb.row(static_cast<std::uint64_t>(token));
-    for (std::uint32_t c = 0; c < g.hc_streams; ++c) {
-      std::copy(emb, emb + hidden, stacks[t].begin() + static_cast<std::size_t>(c) * hidden);
-    }
-  }
-
-  const fused::LayerGeom fg = fused::layer_geom(p);  // 每层几何相同（同 Profile）
-  const std::uint32_t pos_base = st.position;
-  const bool progress = std::getenv("PT10_GPU_PROGRESS") != nullptr;
-  auto t_begin = std::chrono::steady_clock::now();
-  std::vector<float> mixed(hidden, 0.0f);
-  std::vector<float> inject;
-  std::vector<float> mixer_out(hidden, 0.0f);
-  std::vector<float> ffn_out(hidden, 0.0f);
-
-  for (std::uint32_t l = 0; l < g.n_layers; ++l) {
-    auto t_layer = std::chrono::steady_clock::now();
-    const std::string prefix = layer_prefix_of_layer(p, *adapter, l, g.layer_full[l]);
-
-    // 每层 HC 与 router 权重只在本层内有效（GgufWeightTable 同层窗口），按层取一次跨 token 复用。
-    const Matrix& nm_a = need(w, layer_hc_name(prefix, "attn", "norm"), g.hc_width, "hc_attn_norm");
-    const Matrix& up_a = need(w, layer_hc_name(prefix, "attn", "up"), g.hc_lowrank, "hc_attn_up");
-    const Matrix& di_a =
-        need(w, layer_hc_name(prefix, "attn", "down_inject"), g.hc_width, "hc_attn_down_inject");
-    if (up_a.rows != g.hc_width) throw Error(Error::Code::Contract, "gpu_model: hc attn up rows");
-    const std::uint64_t need_rows = g.hc_lowrank + g.hc_streams;
-    if (di_a.rows != need_rows)
-      throw Error(Error::Code::Contract, "gpu_model: hc attn down rows");
-    const float* inject_rows_a =
-        di_a.data.data() + static_cast<std::size_t>(g.hc_lowrank) * g.hc_width;
-
-    const Matrix& nm_f = need(w, layer_hc_name(prefix, "ffn", "norm"), g.hc_width, "hc_ffn_norm");
-    const Matrix& up_f = need(w, layer_hc_name(prefix, "ffn", "up"), g.hc_lowrank, "hc_ffn_up");
-    const Matrix& di_f =
-        need(w, layer_hc_name(prefix, "ffn", "down_inject"), g.hc_width, "hc_ffn_down_inject");
-    if (up_f.rows != g.hc_width) throw Error(Error::Code::Contract, "gpu_model: hc ffn up rows");
-    if (di_f.rows != need_rows)
-      throw Error(Error::Code::Contract, "gpu_model: hc ffn down rows");
-    const float* inject_rows_f =
-        di_f.data.data() + static_cast<std::size_t>(g.hc_lowrank) * g.hc_width;
-
-    for (std::size_t t = 0; t < ntok; ++t) {
-      std::vector<float>& stack = stacks[t];
-
-      // --- HC read (attn, 带 inject) ---
-      inject.assign(g.hc_streams * hidden, 0.0f);
-      hc_read_host(stack, nm_a, up_a, di_a, inject_rows_a, g.hc_streams, hidden, g.hc_lowrank,
-                   g.eps, 1.0f, mixed, &inject);
-
-      // --- mixer：GDN 或 FullAttn+QSA（fused::*_mixer）---
-      if (g.layer_full[l]) {
-        fused::FullState fst;
-        fst.keys = st.full[l].keys;
-        fst.values = st.full[l].values;
-        fst.indexer_keys = st.full[l].indexer_keys;
-        fused::full_attn_mixer(fg, w, p, l, mixed, fst, pos_base + static_cast<std::uint32_t>(t),
-                               mixer_out);
-        st.full[l].keys = std::move(fst.keys);
-        st.full[l].values = std::move(fst.values);
-        st.full[l].indexer_keys = std::move(fst.indexer_keys);
-      } else {
-        fused::GdnState gst;
-        gst.conv_hist = st.gdn[l].conv_hist;
-        gst.ssm = st.gdn[l].ssm;
-        fused::gdn_mixer(fg, w, p, l, mixed, gst, mixer_out);
-        st.gdn[l].conv_hist = std::move(gst.conv_hist);
-        st.gdn[l].ssm = std::move(gst.ssm);
-      }
-
-      // --- HC write (attn) ---
-      hc_write_host(stack, mixer_out, inject, g.hc_streams, hidden);
-
-      // --- HC read (ffn, 带 inject) ---
-      inject.assign(g.hc_streams * hidden, 0.0f);
-      hc_read_host(stack, nm_f, up_f, di_f, inject_rows_f, g.hc_streams, hidden, g.hc_lowrank,
-                   g.eps, 1.0f, mixed, &inject);
-
-      // --- FFN：MoE（fused::moe_ffn；dense 留缺口记录）---
-      if (g.layer_moe[l]) {
-        fused::moe_ffn(fg, w, p, l, mixed, ffn_out);
-      } else {
-        throw Error(Error::Code::Contract, "gpu_model: dense FFN not wired in M2-2b",
-                    "layer=" + std::to_string(l));
-      }
-
-      // --- HC write (ffn) ---
-      hc_write_host(stack, ffn_out, inject, g.hc_streams, hidden);
-    }
-
-    if (progress) {
-      const double lms = std::chrono::duration<double, std::milli>(
-                             std::chrono::steady_clock::now() - t_layer)
-                             .count();
-      const double tot = std::chrono::duration<double, std::milli>(
-                             std::chrono::steady_clock::now() - t_begin)
-                             .count();
-      std::fprintf(stderr, "[gpu-model] layer %2u/%u %s %s %.0f ms (cum %.1f s)\n", l,
-                   g.n_layers, g.layer_full[l] ? "full" : "gdn ", g.layer_moe[l] ? "moe" : "dns",
-                   lms, tot / 1000.0);
-      std::fflush(stderr);
-    }
-  }
-  st.position += static_cast<std::uint32_t>(ntok);
-
-  // --- final HC 混合（output_hc_*，无 inject）---
-  // HC 路径：final_hidden 由 hc_read(output_hc_norm, output_hc_up, output_hc_down) 直接
-  // 得到，就是 lm_head 的输入（与 model.cpp:810 一致），**不再过 final_norm**。
-  {
-    const std::string final_norm_name =
-        adapter->tensor_name(p, 0, arch::TensorRole::FinalNorm);  // output_hc_norm.weight
-    const std::string up_name = final_hc_name(final_norm_name, "up");
-    const std::string down_name = final_hc_name(final_norm_name, "down");
-    const Matrix& nm = need(w, final_norm_name, g.hc_width, "output_hc_norm");
-    const Matrix& up = need(w, up_name, g.hc_lowrank, "output_hc_up");
-    // output_hc_down 形状 [lowrank, hc_width]（hc_lo_kernel 每行 width=streams*hidden）。
-    const Matrix& down = need(w, down_name, g.hc_width, "output_hc_down");
-    if (up.rows != g.hc_width)
-      throw Error(Error::Code::Contract, "gpu_model: output_hc_up rows");
-    if (down.rows != g.hc_lowrank)
-      throw Error(Error::Code::Contract, "gpu_model: output_hc_down rows");
-    for (std::size_t t = 0; t < ntok; ++t) {
-      hc_read_host(stacks[t], nm, up, down, nullptr, g.hc_streams, hidden, g.hc_lowrank, g.eps,
-                   1.0f, finals[t], nullptr);
-    }
-  }
-
-  const std::vector<float>& final_hidden = finals[ntok - 1];
-  if (last_hidden != nullptr) *last_hidden = final_hidden;
-  if (logits != nullptr) {
-    // lm_head（GPU）：HC 路径 final_hidden 直接投影（不过 final_norm，见上）。
-    const Matrix& lm =
-        need(w, adapter->tensor_name(p, 0, arch::TensorRole::LmHead), hidden, "lm_head");
-    if (lm.rows != g.vocab)
-      throw Error(Error::Code::Contract, "gpu_model: lm_head rows != vocab");
-    logits->assign(g.vocab, 0.0f);
-    float* d_hid = dalloc_and_copy(final_hidden);
-    float* d_lm = dalloc_and_copy(lm.data);
-    float* d_logits = dalloc_and_copy(std::vector<float>(g.vocab, 0.0f));
-    kernels::gpu_lm_head(d_hid, d_lm, g.vocab, hidden, d_logits);
-    cuda_check(cudaDeviceSynchronize(), "gpu_model: lm_head sync");
-    d2h(*logits, d_logits);
-    cudaFree(d_hid);
-    cudaFree(d_lm);
-    cudaFree(d_logits);
-  }
+  // M3-1：权重量化直传 + 层内显存驻留 + 激活全程 device 的管线（gpu_forward_fast.cu）。
+  // 真实 GgufWeightTable 走 raw mmap 字节（Q8_0/Q4_K/Q5_K/Q6_K/IQ4_NL 不解码成 F32，
+  // F16/BF16 在 device 上转 F32）；通用 WeightTable（SyntheticWeights）走同一管线但按 F32 上传。
+  gpu_forward_hc_fast(g, p, w, tokens, st, last_hidden, logits);
 }
-
-
-
-
-
-
-
 
 // ---------------------------------------------------------------------------
 // M2-3 Phase B：gpu_model 的 TP 分片 + allreduce 路径（T-9）

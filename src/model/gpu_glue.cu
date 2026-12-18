@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: Apache-2.0
+// src/model/gpu_glue.cu — M3-1 私有 glue kernel 实现（见 gpu_glue.hpp 的语义与 provenance）。
+// 全部 sm_75 朴素实现（正确性优先，M3-1 瓶颈在权重/传输不在这些小算子）；无 fast math。
+#include "gpu_glue.hpp"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <cstdint>
+
+#include "pt10/types.hpp"
+
+namespace pt10::model::glue {
+namespace {
+
+constexpr int kThreads = 256;
+
+inline void ck(cudaError_t err, const char* what) {
+  if (err != cudaSuccess) throw Error(Error::Code::Device, what, cudaGetErrorString(err));
+}
+
+__global__ void silu_mul_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                float* __restrict__ y, long long n) {
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const float g = gate[i];
+  const float silu = g / (1.0f + expf(-g));
+  y[i] = silu * up[i];
+}
+
+__global__ void add_scaled_dev_kernel(float* __restrict__ y, const float* __restrict__ x,
+                                      const float* __restrict__ scale_dev, long long n) {
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const float s = scale_dev[0];
+  y[i] += s * x[i];
+}
+
+__global__ void zero_fill_kernel(float* __restrict__ y, long long n) {
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  y[i] = 0.0f;
+}
+
+__global__ void deinterleave_qgate_kernel(const float* __restrict__ src, float* __restrict__ q,
+                                          float* __restrict__ gate, long long heads,
+                                          long long head_dim) {
+  const long long total = heads * head_dim;
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= total) return;
+  const long long h = i / head_dim;
+  const long long d = i % head_dim;
+  const long long base = h * 2 * head_dim;
+  q[i] = src[base + d];
+  gate[i] = src[base + head_dim + d];
+}
+
+__global__ void expand_heads_kernel(const float* __restrict__ src, float* __restrict__ dst,
+                                    long long group, long long head_dim, long long total) {
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= total) return;
+  const long long dst_h = i / head_dim;
+  const long long d = i % head_dim;
+  const long long src_h = dst_h / group;
+  dst[i] = src[src_h * head_dim + d];
+}
+
+__global__ void cast_bf16_to_f32_kernel(const std::uint16_t* __restrict__ src, float* __restrict__ dst,
+                                        long long n) {
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const std::uint32_t bits = static_cast<std::uint32_t>(src[i]) << 16;
+  dst[i] = __uint_as_float(bits);
+}
+
+__global__ void cast_f16_to_f32_kernel(const std::uint16_t* __restrict__ src, float* __restrict__ dst,
+                                       long long n) {
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const __half h = __ushort_as_half(src[i]);
+  dst[i] = __half2float(h);
+}
+
+__global__ void gdn_conv1d_silu_kernel(const float* __restrict__ cur, const float* __restrict__ hist,
+                                       const float* __restrict__ w, const float* __restrict__ bias,
+                                       long long conv_ch, long long K, float* __restrict__ y) {
+  const long long c = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= conv_ch) return;
+  float acc = (bias != nullptr) ? bias[c] : 0.0f;
+  for (long long j = 0; j < K; ++j) {
+    const float xval = (j + 1 < K) ? hist[j * conv_ch + c] : cur[c];
+    acc += w[c * K + j] * xval;
+  }
+  y[c] = acc / (1.0f + expf(-acc));
+}
+
+__global__ void gdn_hist_shift_kernel(float* __restrict__ hist, const float* __restrict__ cur,
+                                      long long conv_ch, long long K) {
+  const long long c = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= conv_ch) return;
+  for (long long j = 0; j + 1 < K; ++j) {
+    hist[j * conv_ch + c] = (j + 2 < K) ? hist[(j + 1) * conv_ch + c] : cur[c];
+  }
+}
+
+__global__ void broadcast_row_kernel(const float* __restrict__ row, float* __restrict__ dst,
+                                     long long reps, long long n) {
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= reps * n) return;
+  dst[i] = row[i % n];
+}
+
+inline int grid_for(long long total) { return (int)((total + kThreads - 1) / kThreads); }
+
+}  // namespace
+
+void silu_mul(const float* gate, const float* up, float* y, std::int64_t n, void* stream) {
+  if (n <= 0) throw Error(Error::Code::InvalidArgument, "glue::silu_mul: n must be > 0");
+  silu_mul_kernel<<<grid_for(n), kThreads, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+      gate, up, y, (long long)n);
+  ck(cudaGetLastError(), "glue::silu_mul launch");
+}
+
+void add_scaled_dev(float* y, const float* x, const float* scale_dev, std::int64_t n, void* stream) {
+  if (n <= 0) throw Error(Error::Code::InvalidArgument, "glue::add_scaled_dev: n must be > 0");
+  add_scaled_dev_kernel<<<grid_for(n), kThreads, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+      y, x, scale_dev, (long long)n);
+  ck(cudaGetLastError(), "glue::add_scaled_dev launch");
+}
+
+void zero_fill(float* y, std::int64_t n, void* stream) {
+  if (n <= 0) throw Error(Error::Code::InvalidArgument, "glue::zero_fill: n must be > 0");
+  zero_fill_kernel<<<grid_for(n), kThreads, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+      y, (long long)n);
+  ck(cudaGetLastError(), "glue::zero_fill launch");
+}
+
+void deinterleave_qgate(const float* src, float* q, float* gate, std::int64_t heads,
+                        std::int64_t head_dim, void* stream) {
+  if (heads <= 0 || head_dim <= 0)
+    throw Error(Error::Code::InvalidArgument, "glue::deinterleave_qgate: invalid geometry");
+  deinterleave_qgate_kernel<<<grid_for(heads * head_dim), kThreads, 0,
+                              reinterpret_cast<cudaStream_t>(stream)>>>(
+      src, q, gate, (long long)heads, (long long)head_dim);
+  ck(cudaGetLastError(), "glue::deinterleave_qgate launch");
+}
+
+void expand_heads(const float* src, float* dst, std::int64_t src_heads, std::int64_t dst_heads,
+                  std::int64_t head_dim, void* stream) {
+  if (src_heads <= 0 || dst_heads <= 0 || dst_heads % src_heads != 0 || head_dim <= 0)
+    throw Error(Error::Code::InvalidArgument, "glue::expand_heads: invalid geometry");
+  const long long group = dst_heads / src_heads;
+  const long long total = dst_heads * head_dim;
+  expand_heads_kernel<<<grid_for(total), kThreads, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+      src, dst, group, (long long)head_dim, total);
+  ck(cudaGetLastError(), "glue::expand_heads launch");
+}
+
+void cast_bf16_to_f32(const std::uint16_t* src, float* dst, std::int64_t n, void* stream) {
+  if (n <= 0) throw Error(Error::Code::InvalidArgument, "glue::cast_bf16_to_f32: n must be > 0");
+  cast_bf16_to_f32_kernel<<<grid_for(n), kThreads, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+      src, dst, (long long)n);
+  ck(cudaGetLastError(), "glue::cast_bf16_to_f32 launch");
+}
+
+void cast_f16_to_f32(const std::uint16_t* src, float* dst, std::int64_t n, void* stream) {
+  if (n <= 0) throw Error(Error::Code::InvalidArgument, "glue::cast_f16_to_f32: n must be > 0");
+  cast_f16_to_f32_kernel<<<grid_for(n), kThreads, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+      src, dst, (long long)n);
+  ck(cudaGetLastError(), "glue::cast_f16_to_f32 launch");
+}
+
+void gdn_conv1d_silu(const float* cur, const float* hist, const float* w, const float* bias,
+                     std::int64_t conv_ch, std::int64_t K, float* y, void* stream) {
+  if (conv_ch <= 0 || K <= 0)
+    throw Error(Error::Code::InvalidArgument, "glue::gdn_conv1d_silu: invalid geometry");
+  gdn_conv1d_silu_kernel<<<grid_for(conv_ch), kThreads, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+      cur, hist, w, bias, (long long)conv_ch, (long long)K, y);
+  ck(cudaGetLastError(), "glue::gdn_conv1d_silu launch");
+}
+
+void gdn_hist_shift(float* hist, const float* cur, std::int64_t conv_ch, std::int64_t K,
+                    void* stream) {
+  if (conv_ch <= 0 || K <= 0)
+    throw Error(Error::Code::InvalidArgument, "glue::gdn_hist_shift: invalid geometry");
+  if (K <= 1) return;
+  gdn_hist_shift_kernel<<<grid_for(conv_ch), kThreads, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+      hist, cur, (long long)conv_ch, (long long)K);
+  ck(cudaGetLastError(), "glue::gdn_hist_shift launch");
+}
+
+void broadcast_row(const float* row, float* dst, std::int64_t reps, std::int64_t n, void* stream) {
+  if (reps <= 0 || n <= 0)
+    throw Error(Error::Code::InvalidArgument, "glue::broadcast_row: invalid geometry");
+  broadcast_row_kernel<<<grid_for(reps * n), kThreads, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+      row, dst, (long long)reps, (long long)n);
+  ck(cudaGetLastError(), "glue::broadcast_row launch");
+}
+
+}  // namespace pt10::model::glue

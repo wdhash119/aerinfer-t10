@@ -196,6 +196,51 @@ GgufWeightTable::TensorAudit GgufWeightTable::audit() const {
   return a;
 }
 
+const TensorSpec* GgufWeightTable::spec(std::string_view tensor_name) const {
+  for (const TensorSpec& s : specs_) {
+    if (s.name == tensor_name) return &s;
+  }
+  return nullptr;
+}
+
+bool GgufWeightTable::raw_view(std::string_view tensor_name, RawWeightView& out) const {
+  const TensorInfo* ti = bundle_.find(tensor_name);
+  if (ti == nullptr || ti->n_bytes == 0) return false;
+  const std::vector<GgufFile>& parts = bundle_.parts();
+  if (ti->part_index < 0 || static_cast<std::size_t>(ti->part_index) >= parts.size()) return false;
+  const GgufFile& part = parts[static_cast<std::size_t>(ti->part_index)];
+  RawFileMap* map = nullptr;
+  auto it = raw_maps_.find(part.path());
+  if (it == raw_maps_.end()) {
+    auto up = std::make_unique<RawFileMap>();
+    up->open(part.path());
+    map = up.get();
+    raw_maps_.emplace(part.path(), std::move(up));
+  } else {
+    map = it->second.get();
+  }
+  if (ti->file_offset > map->size() || ti->n_bytes > map->size() - ti->file_offset) {
+    throw Error(Error::Code::Io, "real-weights: raw view out of mmap bounds", ti->name);
+  }
+  std::uint64_t rows = 0, cols = 0;
+  if (const TensorSpec* sp = spec(tensor_name)) {
+    rows = sp->rows;
+    cols = sp->cols;
+  } else {
+    if (ti->shape.dims.empty()) return false;
+    cols = ti->shape.dims[0];
+    const std::uint64_t nelem = ti->shape.nelement();
+    if (cols == 0 || nelem % cols != 0) return false;
+    rows = nelem / cols;
+  }
+  out.data = map->base() + ti->file_offset;
+  out.n_bytes = static_cast<std::size_t>(ti->n_bytes);
+  out.dtype = ti->dtype;
+  out.rows = rows;
+  out.cols = cols;
+  return true;
+}
+
 std::vector<std::string> GgufWeightTable::cached_names() const {
   std::vector<std::string> out;
   out.reserve(cache_.size());

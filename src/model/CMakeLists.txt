@@ -15,6 +15,10 @@ add_library(pt10_model STATIC
   model.cpp
   numerical_gate.cpp
 )
+# M3-1：raw mmap 字节访问（real_weights 的 raw_view() 用）；仅主机 API，挂在纯 C++ 库上。
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/gpu_raw_mmap.cpp)
+  target_sources(pt10_model PRIVATE gpu_raw_mmap.cpp)
+endif()
 target_include_directories(pt10_model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(pt10_model PUBLIC pt10_api pt10_arch)
 target_compile_features(pt10_model PUBLIC cxx_std_17)
@@ -24,6 +28,14 @@ target_compile_options(pt10_model PRIVATE -Wall -Wextra)
 # 仅当 gpu_model.cu 存在时挂入（部分同步副本可能没有），并链 pt10_kernels。
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/gpu_model.cu)
   target_sources(pt10_model PRIVATE gpu_model.cu)
+  # M3-1：GPU 驻留前向管线（gpu_forward_fast.cu）与私有 glue kernel（gpu_glue.cu）。
+  # 用 EXISTS guard 挂 .cu，避免部分同步副本缺文件时卡住 configure。
+  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/gpu_forward_fast.cu)
+    target_sources(pt10_model PRIVATE gpu_forward_fast.cu)
+  endif()
+  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/gpu_glue.cu)
+    target_sources(pt10_model PRIVATE gpu_glue.cu)
+  endif()
   target_link_libraries(pt10_model PUBLIC pt10_kernels)
   # T-9（M2-3 Phase B）：gpu_model 的 TP 入口用 TpWeightProvider/tp_allreduce_sum/tp_allgather_rows。
   if(TARGET pt10_parallel)

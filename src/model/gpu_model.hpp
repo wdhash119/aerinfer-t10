@@ -2,17 +2,22 @@
 // src/model/gpu_model.hpp — M2-2b GPU 全模型前向编排（单卡、逐层流式、正确性优先）。
 // owner: w-model。
 //
-// 设计（看板 T-8 / M-33 裁决）：
+// 设计（看板 T-8 / M-33 裁决；M3-1/T-1 改道为 device 驻留管线）：
 //   * 单卡 T4（sm_75，16 GB）放不下 23 GB 量化权重 → 逐层 host→device 流式：
-//     每层用 WeightTable::find 取该层 F32 权重，H2D 后跑该层，层结束即释放 device 缓冲。
-//     主机侧只常驻「当前层窗口」+ 残差栈 + 状态，主机 Anonymous 峰值受控（≤8 GB）。
+//     **M3-1 起**不再用 WeightTable::find 把整层权重解码成 F32，而是从 GgufWeightTable 的 mmap
+//     原始字节直传显存（Q8_0/Q4_K/Q5_K/Q6_K/IQ4_NL 直接喂 gemv_quant；F16/BF16 在 device 上
+//     转 F32；F32 直传），按层驻留、层结束释放（设备池复用）；MoE 只上传本层本 token 路由
+//     选中的专家切片。主机侧只常驻当前层窗口 + 残差栈 + 状态，主机 Anonymous 峰值受控（≤8 GB）。
+//     通用 WeightTable（SyntheticWeights 等）走同一管线但按 F32 上传。
 //   * 编排语义与 CpuReferenceModel::forward 的 HC 分支逐算子对齐（model.cpp:776-846）：
 //     embedding 展开 → 逐层 [HC read(attn,inject) → GDN/FullAttn+QSA → HC write →
 //     HC read(ffn,inject) → MoE/dense → HC write] → final HC 混合 → lm_head。
-//   * GPU 算子复用 src/kernels 的 gpu_ops.hpp 公开 API（gpu_hc_read/gpu_hc_write/
-//     gpu_lm_head 等）与 fused mixer（gdn/full_attn/moe_ffn，从 tests/kernels 复制语义）。
-//   * 正确性优先：每个 GPU kernel 调用都 H2D→launch→sync→D2H（gemv_host 同模式），
-//     不做异步流水；这是参考实现，不是性能实现（性能调优推后走 engine-tuning-kit）。
+//   * 激活全程 device 驻留（HC 残差栈、GDN conv/ssm、FullAttn KV/indexer KV、注意力中间量、
+//     MoE 路由/SwiGLU/加权和/shared expert）；host↔device 仅每层状态 IO、embedding 行、
+//     MoE 路由结果（32 B/token/layer，用于选专家切片）与最终 hidden/logits。
+//   * 算子复用 src/kernels 的 gpu_ops.hpp 公开 API + gemv_quant/gemv_f32/dequant_row；
+//     少量逐元素/小重排 glue kernel 在 src/model/gpu_glue.cu（私有，不改 src/kernels/**）。
+//   * gpu_forward_hc_tp 的 TP 分片路径保持 M2-3 原实现（正确性优先）。
 //
 // 边界：不改 src/kernels/**（算子 API 缺口写报告另派 w-kernel2）；不改冻结头 include/pt10/**
 // 与 docs/CONTRACTS.md。GPU 代码在 .cu（本库经顶层 project(... CUDA) 启用 CUDA 语言）。
@@ -87,14 +92,14 @@ struct GpuModelState {
 ///
 /// @param g        几何（gpu_model_geom(p) 的结果）。
 /// @param p        Profile（fused mixer 与张量名解析需要）。
-/// @param w        权重表（GgufWeightTable / SyntheticWeights；逐层 find 取 F32）。
+/// @param w        权重表（GgufWeightTable 走 raw 量化权重直算；其他 WeightTable 按 F32）。
 /// @param tokens   本步要处理的 token id 序列（batch=1，逐个处理）。
-/// @param st       整模型状态（跨 token 保留；调用方负责 reset 与复用）。
+/// @param st       整模型状态（跨 token / 跨调用保留；host 侧向量在返回时已同步）。
 /// @param last_hidden 非空时写出最后 token 的 final hidden（lm_head 输入，hidden 宽）。
 /// @param logits   非空时写出最后 token 的 logits（vocab 宽）。
 ///
-/// 逐层流式：每层 find 取权重 → H2D → 跑层 → 释放 device 缓冲。主机 Anonymous 峰值
-/// 受控（只常驻当前层窗口 + 残差栈 + 状态）。
+/// 逐层流式（M3-1）：每层只把该层权重（量化原始字节/ F32）驻留显存，层结束释放；
+/// 主机 Anonymous 峰值受控（只常驻残差栈 + 状态 + 极小块临时缓冲）。
 ///
 /// 循环序为「层在外、token 在内」（prefill 等价重排）：同一层权重窗口跨本步所有 token
 /// 复用（decode 只做一次），每层状态（KV/GDN）仍按 token 顺序推进，逐 (layer, token)

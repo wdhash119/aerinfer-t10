@@ -110,6 +110,73 @@ void test_synthetic_structure() {
 }
 
 // ---------------------------------------------------------------------------
+// 合成 Profile + HC 多步状态保持：{1,2,3} 一次 vs {1,2} 后 {3} 两次调用。
+// 验证 GDN conv_hist/ssm 与 FullAttn KV/indexer KV 的 device 驻留 + host 回写语义
+// （第二次调用开始时从 host 状态恢复，结果应与单次调用一致）。
+// ---------------------------------------------------------------------------
+void init_synth_state(const arch::Profile& p, const GpuModelGeom& g, GpuModelState& st) {
+  st.reset(p.n_layers);
+  for (std::uint32_t l = 0; l < p.n_layers; ++l) {
+    if (!g.layer_full[l]) {
+      st.gdn[l].conv_hist.assign((std::size_t)(g.conv_k - 1) * g.conv_ch, 0.0f);
+      st.gdn[l].ssm.assign((std::size_t)g.gdn_v_heads * g.gdn_hd_v * g.gdn_hd_k, 0.0f);
+    }
+  }
+}
+
+void test_synthetic_multistep() {
+  arch::Profile p = default_synthetic_profile(arch::ModelKind::Qwen4ExpMoE);
+  p.hc_count = 4;
+  p.hc_lowrank = p.hidden / 8;
+  if (!p.has_hc()) return;
+  const GpuModelGeom g = gpu_model_geom(p);
+  auto adapter = arch::create_adapter(p.kind);
+  SyntheticWeights weights(7, p, *adapter);
+
+  GpuModelState s1;
+  init_synth_state(p, g, s1);
+  std::vector<float> h1, l1;
+  gpu_forward_hc(g, p, weights, {1, 2, 3}, s1, &h1, &l1);
+
+  GpuModelState s2;
+  init_synth_state(p, g, s2);
+  std::vector<float> h2, l2;
+  gpu_forward_hc(g, p, weights, {1, 2}, s2, &h2, &l2);
+  gpu_forward_hc(g, p, weights, {3}, s2, &h2, &l2);
+
+  CHECK(s1.position == 3 && s2.position == 3, "multistep position: %u vs %u", s1.position,
+        s2.position);
+  double lmax = 0, hmax = 0;
+  CHECK(l1.size() == l2.size() && h1.size() == h2.size(), "multistep output size mismatch");
+  for (std::size_t i = 0; i < l1.size() && i < l2.size(); ++i) {
+    lmax = std::max(lmax, static_cast<double>(std::fabs(l1[i] - l2[i])));
+  }
+  for (std::size_t i = 0; i < h1.size() && i < h2.size(); ++i) {
+    hmax = std::max(hmax, static_cast<double>(std::fabs(h1[i] - h2[i])));
+  }
+  double smax = 0, cmax = 0;
+  for (std::uint32_t l = 0; l < p.n_layers; ++l) {
+    if (g.layer_full[l]) continue;
+    const auto& a = s1.gdn[l].ssm;
+    const auto& b = s2.gdn[l].ssm;
+    for (std::size_t i = 0; i < a.size() && i < b.size(); ++i) {
+      smax = std::max(smax, static_cast<double>(std::fabs(a[i] - b[i])));
+    }
+    const auto& ca = s1.gdn[l].conv_hist;
+    const auto& cb = s2.gdn[l].conv_hist;
+    for (std::size_t i = 0; i < ca.size() && i < cb.size(); ++i) {
+      cmax = std::max(cmax, static_cast<double>(std::fabs(ca[i] - cb[i])));
+    }
+  }
+  std::printf("[synthetic] multistep: logits max|full-split|=%.3e hidden=%.3e ssm=%.3e conv=%.3e\n",
+              lmax, hmax, smax, cmax);
+  CHECK(lmax <= 1e-3, "multistep logits diverge: %.3e", lmax);
+  CHECK(hmax <= 1e-3, "multistep hidden diverge: %.3e", hmax);
+  CHECK(smax <= 1e-4, "multistep ssm state diverge: %.3e", smax);
+  CHECK(cmax <= 1e-5, "multistep conv_hist diverge: %.3e", cmax);
+}
+
+// ---------------------------------------------------------------------------
 // 真实 bundle：GPU 整模跑 prompt {1,2,3}，对照 M2-1 golden（昂贵，opt-in）
 // ---------------------------------------------------------------------------
 std::string real_manifest_path() {
@@ -402,6 +469,7 @@ bool test_real_golden() {
 int main() {
   setvbuf(stdout, nullptr, _IOLBF, 0);
   test_synthetic_structure();
+  test_synthetic_multistep();
   const bool skipped = test_real_golden();
   std::printf("test_gpu_model: %d failed\n", g_fail);
   if (skipped && g_fail == 0) return 77;  // bundle 缺失/env 未设 → SKIP

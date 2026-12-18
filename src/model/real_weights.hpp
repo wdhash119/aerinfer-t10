@@ -17,11 +17,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "gpu_raw_mmap.hpp"
 #include "model.hpp"
 #include "pt10/gguf.hpp"
 
@@ -70,6 +72,27 @@ class GgufWeightTable final : public WeightTable {
   };
   TensorAudit audit() const;
 
+  /// M3-1 additive：权重原始字节视图（GGUF 原生字节，mmap 直读；块量化**不解码**成 F32）。
+  /// rows/cols 是 2D 行主视图（3D 专家张量摊平成 [nelem/cols, cols]，与 gemv_quant 的行几何
+  /// 一致：专家维最外层，每个专家是连续的 rows_per_expert 行）。dtype 为 GGUF 原 dtype
+  /// （Q8_0/Q4_K/Q5_K/Q6_K/IQ4_NL/F32/F16/BF16/...）。data 指向 file-backed mmap（不占
+  /// Anonymous），生命周期 = GgufWeightTable 生命周期。
+  struct RawWeightView {
+    const void* data = nullptr;
+    std::size_t n_bytes = 0;
+    DType dtype = DType::Unknown;
+    std::uint64_t rows = 0;
+    std::uint64_t cols = 0;
+    bool valid() const noexcept {
+      return data != nullptr && n_bytes != 0 && rows != 0 && cols != 0;
+    }
+  };
+  /// 按张量名取 raw 字节视图；不在 bundle 里返回 false（可选张量语义）。
+  bool raw_view(std::string_view tensor_name, RawWeightView& out) const;
+
+  /// required_cpu_tensors 里的张量规格（rows/cols）；不存在返回 nullptr。
+  const TensorSpec* spec(std::string_view tensor_name) const;
+
   /// 当前缓存的张量名（调试/内存审计用）。
   std::vector<std::string> cached_names() const;
 
@@ -101,6 +124,8 @@ class GgufWeightTable final : public WeightTable {
   /// （model.cpp:718），若被层窗口淘汰会 use-after-free。单独存储，不参与 cache_ 淘汰。
   mutable std::unique_ptr<Matrix> tok_emb_resident_;
   std::string tok_emb_name_;  ///< token_embd 的张量名（构造时从 adapter 解析）
+  /// M3-1 additive：raw_view() 用的分片文件映射缓存（按分片路径）。
+  mutable std::map<std::string, std::unique_ptr<RawFileMap>> raw_maps_;
 };
 
 }  // namespace pt10::model
