@@ -16,6 +16,7 @@
 //     allreduce、final HC replicated。
 #pragma once
 
+#include <cstddef>
 #include <vector>
 
 #include "gpu_model.hpp"
@@ -36,5 +37,25 @@ void gpu_forward_hc_tp_fast(const GpuModelGeom& g, const arch::Profile& p, const
                             const std::vector<int>& tokens, GpuModelState& st,
                             std::vector<float>* last_hidden, std::vector<float>* logits,
                             const parallel::TpWeightProvider& tp, const parallel::RankRuntime& rt);
+
+/// M7-3（T-30）进程级 TP 权重缓存只读计数/容量快照（非专家层权重 + replicated indexer +
+/// 输出 HC/lm_head 等走 TP 上传路径的权重；预算由 PT10_GPU_TP_CACHE_MB 控制）。
+/// 计数为进程累计值，reset 只清计数不清条目。
+struct GpuTpWeightCacheInfo {
+  std::size_t hits = 0;
+  std::size_t misses = 0;
+  std::size_t bytes_saved = 0;
+  std::size_t evictions = 0;
+  std::size_t evicted_bytes = 0;
+  std::size_t fallbacks = 0;
+  std::size_t fallback_bytes = 0;
+  std::size_t entry_bytes = 0;
+  std::size_t slab_bytes = 0;
+  std::size_t budget_bytes = 0;
+  std::size_t entry_count = 0;
+};
+
+GpuTpWeightCacheInfo gpu_tp_weight_cache_info();
+void gpu_tp_weight_cache_reset_stats();
 
 }  // namespace pt10::model

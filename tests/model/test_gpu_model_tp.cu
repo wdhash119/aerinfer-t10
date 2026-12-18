@@ -42,6 +42,7 @@
 #include "geom.hpp"
 #include "gpu_model.hpp"
 #include "gpu_ple.hpp"
+#include "gpu_tp_dev.hpp"
 #include "model.hpp"
 #include "ple_forward.hpp"
 #include "real_weights.hpp"
@@ -243,6 +244,23 @@ class SyntheticPleWeightsTp final : public WeightTable {
   std::map<std::string, Matrix, std::less<>> extra_;
 };
 
+/// M7-3：可外部修改的合成权重表（TP 权重缓存失效测试用，与单卡 test_gpu_model.cu 同口径）。
+class EditableSyntheticWeightsTp final : public WeightTable {
+ public:
+  EditableSyntheticWeightsTp(std::uint64_t seed, const arch::Profile& p,
+                             const arch::ArchAdapter& adapter)
+      : base_(seed, p, adapter) {}
+  const Matrix* find(std::string_view tensor_name) const override {
+    return base_.find(tensor_name);
+  }
+  Matrix* mutable_find(std::string_view tensor_name) {
+    return const_cast<Matrix*>(base_.find(tensor_name));
+  }
+
+ private:
+  SyntheticWeights base_;
+};
+
 double max_abs_diff_tp(const std::vector<float>& a, const std::vector<float>& b) {
   double m = 0.0;
   const std::size_t n = std::min(a.size(), b.size());
@@ -355,12 +373,29 @@ int run_worker_real(int rank, int nranks, const std::string& key) {
   std::vector<float> hidden, logits;
   const std::uint64_t rounds0 = rt->exchange_rounds();
   const std::uint64_t bytes0 = rt->exchange_bytes();
+  const GpuTpWeightCacheInfo cache_before0 = gpu_tp_weight_cache_info();
   const auto t0 = std::chrono::steady_clock::now();
   gpu_forward_hc_tp(g, p, wt, toks, st, &hidden, &logits, pv, *rt);
   const auto t1 = std::chrono::steady_clock::now();
   const double wall_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
   const std::uint64_t rounds_delta = rt->exchange_rounds() - rounds0;
   const std::uint64_t bytes_delta = rt->exchange_bytes() - bytes0;
+  {
+    const GpuTpWeightCacheInfo ca1 = gpu_tp_weight_cache_info();
+    std::printf("[real-tp-cache rank %d] step1(prompt3): hits_add=%zu misses_add=%zu "
+                "bytes_saved_add=%.1f MB cache=%.1f MB cache_device=%.1f MB budget=%.1f MB "
+                "entries=%zu evicted_add=%zu fallback_add=%zu fallback_bytes_add=%.1f MB\n",
+                rank, ca1.hits - cache_before0.hits, ca1.misses - cache_before0.misses,
+                static_cast<double>(ca1.bytes_saved - cache_before0.bytes_saved) / 1048576.0,
+                static_cast<double>(ca1.entry_bytes) / 1048576.0,
+                static_cast<double>(ca1.slab_bytes) / 1048576.0,
+                static_cast<double>(ca1.budget_bytes) / 1048576.0, ca1.entry_count,
+                ca1.evictions - cache_before0.evictions,
+                ca1.fallbacks - cache_before0.fallbacks,
+                static_cast<double>(ca1.fallback_bytes - cache_before0.fallback_bytes) /
+                    1048576.0);
+    std::fflush(stdout);
+  }
 
   CHECK(logits.size() == p.vocab);
   CHECK(hidden.size() == p.hidden);
@@ -440,6 +475,52 @@ int run_worker_real(int rank, int nranks, const std::string& key) {
     std::printf("\n");
     std::printf("[real-tp]  top-10 overlap=%d/10  greedy top-1 token=%zu (golden %zu)\n", overlap,
                 top10[0], golden_top10[0]);
+  }
+  // M7-3：可选第二步 decode（PT10_REAL_DECODE_STEP=1）：同一预填状态 {1,2,3} 后跑 1 token，
+  // 用于对比 cache 默认 vs PT10_GPU_TP_CACHE_MB=0 的 bytes_uploaded/wall/命中统计。
+  if (std::getenv("PT10_REAL_DECODE_STEP")) {
+    const GpuTpWeightCacheInfo cb2 = gpu_tp_weight_cache_info();
+    const std::uint64_t r2_0 = rt->exchange_rounds();
+    const std::uint64_t b2_0 = rt->exchange_bytes();
+    std::vector<float> h2, l2;
+    const auto t2 = std::chrono::steady_clock::now();
+    gpu_forward_hc_tp(g, p, wt, {4960}, st, &h2, &l2, pv, *rt);
+    const auto t3 = std::chrono::steady_clock::now();
+    const double wall2 = std::chrono::duration<double, std::milli>(t3 - t2).count();
+    const std::uint64_t rounds2 = rt->exchange_rounds() - r2_0;
+    const std::uint64_t bytes2 = rt->exchange_bytes() - b2_0;
+    const GpuTpWeightCacheInfo ca2 = gpu_tp_weight_cache_info();
+    int nan2 = 0, inf2 = 0;
+    double lmin2 = 1e30, lmax2 = -1e30, lsum2 = 0;
+    for (float v : l2) {
+      if (std::isnan(v)) ++nan2;
+      if (std::isinf(v)) ++inf2;
+      lmin2 = std::min(lmin2, (double)v);
+      lmax2 = std::max(lmax2, (double)v);
+      lsum2 += v;
+    }
+    const auto top2 = top_k_idx(l2, 10);
+    std::printf("[real-tp-cache rank %d] step2(decode 4960): hits_add=%zu misses_add=%zu "
+                "bytes_saved_add=%.1f MB cache=%.1f MB cache_device=%.1f MB budget=%.1f MB "
+                "entries=%zu evicted_add=%zu fallback_add=%zu fallback_bytes_add=%.1f MB\n",
+                rank, ca2.hits - cb2.hits, ca2.misses - cb2.misses,
+                static_cast<double>(ca2.bytes_saved - cb2.bytes_saved) / 1048576.0,
+                static_cast<double>(ca2.entry_bytes) / 1048576.0,
+                static_cast<double>(ca2.slab_bytes) / 1048576.0,
+                static_cast<double>(ca2.budget_bytes) / 1048576.0, ca2.entry_count,
+                ca2.evictions - cb2.evictions, ca2.fallbacks - cb2.fallbacks,
+                static_cast<double>(ca2.fallback_bytes - cb2.fallback_bytes) / 1048576.0);
+    std::printf("[real-tp rank %d] decode step token=4960: wall=%.0f ms rounds=%llu "
+                "bytes=%llu | pos=%u logits[%zu] nan=%d inf=%d min=%.4f max=%.4f mean=%.5f "
+                "| top-1=%zu logits[4960]=%.4f\n",
+                rank, wall2, (unsigned long long)rounds2, (unsigned long long)bytes2, st.position,
+                l2.size(), nan2, inf2, lmin2, lmax2, l2.empty() ? 0.0 : lsum2 / (double)l2.size(),
+                top2.empty() ? 0u : top2[0], l2.size() > 4960 ? static_cast<double>(l2[4960]) : 0.0);
+    CHECK(st.position == 4, "decode step position %u != 4", st.position);
+    CHECK(l2.size() == p.vocab, "decode step logits size %zu != vocab %u", l2.size(), p.vocab);
+    CHECK(nan2 == 0 && inf2 == 0, "decode step logits nan=%d inf=%d", nan2, inf2);
+    CHECK(rounds2 == (nranks > 1 ? 52u : 0u), "decode step rounds=%llu expected 52",
+          (unsigned long long)rounds2);
   }
   std::fflush(stdout);
   rt->barrier();
@@ -888,6 +969,221 @@ int run_worker(int rank, int nranks, const std::string& key) {
                 tp_sp_h, tp_sp_hrel, tp_sp_vs_dense, ref_sparse_vs_dense, short_diff,
                 ms_vs_ref_l, ms_vs_ref_h, ms_vs_singlms_l, ms_vs_singlms_h, idx_layers,
                 idx_max_diff, reset_vs_ref_l, reset_vs_ref_h);
+    std::fflush(stdout);
+  }
+
+  // ---- M7-3：TP 路径层权重跨调用缓存（默认 4 GiB / 禁用参考 / 失效 / 切换 / 小预算） ----
+  {
+    env_guard.unset("PT10_GPU_PLE");
+    EnvGuardTp cenv;
+    cenv.save("PT10_GPU_TP_CACHE_MB");
+    EditableSyntheticWeightsTp cw(41, p, *adapter);
+    const std::vector<int> ts = {1, 2, 3};
+    const std::vector<int> t12 = {1, 2};
+    const std::vector<int> t3 = {3};
+    const std::uint64_t exp_rounds3 = (nranks > 1 ? 22u : 0u);
+    // 两步 {1,2}+{3} 且两调用均要 logits：embedding+attn+moe(21) + lm_head allgather×2 = 23。
+    const std::uint64_t exp_rounds_two = (nranks > 1 ? 23u : 0u);
+
+    // (a) 禁用参考（预算 0）：全部走回退上传。
+    cenv.set("PT10_GPU_TP_CACHE_MB", "0");
+    gpu_tp_weight_cache_reset_stats();
+    std::vector<float> h_ref, l_ref;
+    {
+      GpuModelState st = make_state(p, g);
+      const std::uint64_t r0 = rt->exchange_rounds();
+      gpu_forward_hc_tp(g, p, cw, ts, st, &h_ref, &l_ref, pv, *rt);
+      CHECK(rt->exchange_rounds() - r0 == exp_rounds3, "TP cache disabled rounds=%llu",
+            (unsigned long long)(rt->exchange_rounds() - r0));
+    }
+    const GpuTpWeightCacheInfo off = gpu_tp_weight_cache_info();
+    std::printf("[rank %d] TP-cache disabled: hits=%zu misses=%zu bytes_saved=%zu fallbacks=%zu\n",
+                rank, off.hits, off.misses, off.bytes_saved, off.fallbacks);
+    CHECK(off.hits == 0 && off.bytes_saved == 0 && off.fallbacks > 0,
+          "TP cache disabled: hits=%zu saved=%zu fallbacks=%zu", off.hits, off.bytes_saved,
+          off.fallbacks);
+
+    // (b) 默认 4096 MiB：{1,2} 首调 miss，{3} 次调命中；输出与禁用参考一致。
+    cenv.set("PT10_GPU_TP_CACHE_MB", "4096");
+    gpu_tp_weight_cache_reset_stats();
+    std::vector<float> h_first, l_first;
+    std::vector<float> h_step, l_step;
+    GpuTpWeightCacheInfo c1 = {};
+    GpuTpWeightCacheInfo c2 = {};
+    std::uint64_t r_on = 0;
+    {
+      GpuModelState st = make_state(p, g);
+      const std::uint64_t r0 = rt->exchange_rounds();
+      gpu_forward_hc_tp(g, p, cw, t12, st, &h_first, &l_first, pv, *rt);
+      c1 = gpu_tp_weight_cache_info();
+      gpu_forward_hc_tp(g, p, cw, t3, st, &h_step, &l_step, pv, *rt);
+      c2 = gpu_tp_weight_cache_info();
+      r_on = rt->exchange_rounds() - r0;
+    }
+    const double d_l = max_abs_diff_tp(l_step, l_ref);
+    const double d_h = max_abs_diff_tp(h_step, h_ref);
+    std::printf("[rank %d] TP-cache default: first(hits=%zu misses=%zu) second(hits_add=%zu "
+                "misses_add=%zu saved=%.3f MB cache=%.3f MB device=%.1f MB budget=%.1f MB "
+                "entries=%zu) diff logits=%.3e hidden=%.3e rounds=%llu\n",
+                rank, c1.hits, c1.misses, c2.hits - c1.hits, c2.misses - c1.misses,
+                static_cast<double>(c2.bytes_saved - c1.bytes_saved) / 1048576.0,
+                static_cast<double>(c2.entry_bytes) / 1048576.0,
+                static_cast<double>(c2.slab_bytes) / 1048576.0,
+                static_cast<double>(c2.budget_bytes) / 1048576.0, c2.entry_count, d_l, d_h,
+                (unsigned long long)r_on);
+    CHECK(r_on == exp_rounds_two, "TP cache enabled two-step rounds=%llu expected %llu",
+          (unsigned long long)r_on, (unsigned long long)exp_rounds_two);
+    CHECK(c1.hits == 0 && c1.misses > 0, "TP cache first call: hits=%zu misses=%zu", c1.hits,
+          c1.misses);
+    CHECK(c2.hits > c1.hits, "TP cache second call no hits: %zu vs %zu", c2.hits, c1.hits);
+    CHECK(c2.bytes_saved > c1.bytes_saved, "TP cache second call no bytes_saved");
+    CHECK(c2.misses == c1.misses, "TP cache second call missed again: %zu -> %zu", c1.misses,
+          c2.misses);
+    CHECK(c2.entry_bytes > 0 && c2.slab_bytes >= c2.entry_bytes &&
+              c2.slab_bytes <= c2.budget_bytes,
+          "TP cache slab=%zu entry=%zu budget=%zu", c2.slab_bytes, c2.entry_bytes,
+          c2.budget_bytes);
+    CHECK(c2.budget_bytes == (4096ull << 20), "TP cache default budget=%zu", c2.budget_bytes);
+    CHECK(d_l <= 1e-6 && d_h <= 1e-6, "TP cache cached vs disabled diverge: logits=%.3e hidden=%.3e",
+          d_l, d_h);
+
+    // (c) 外部修改层权重首元素：摘要变化 → 该张量 miss 并重传；与禁用参考一致。
+    const std::string mod_name = adapter->tensor_name(
+        p, 0, g.layer_full[0] ? arch::TensorRole::AttnQ : arch::TensorRole::GdnQkv);
+    Matrix* mod_m = cw.mutable_find(mod_name);
+    CHECK(mod_m != nullptr && !mod_m->data.empty(), "TP cache edit target missing: %s",
+          mod_name.c_str());
+    if (mod_m != nullptr && !mod_m->data.empty()) mod_m->data[0] += 0.5f;
+    cenv.set("PT10_GPU_TP_CACHE_MB", "4096");
+    gpu_tp_weight_cache_reset_stats();
+    std::vector<float> h_mod, l_mod;
+    {
+      GpuModelState st = make_state(p, g);
+      gpu_forward_hc_tp(g, p, cw, ts, st, &h_mod, &l_mod, pv, *rt);
+    }
+    const GpuTpWeightCacheInfo cm = gpu_tp_weight_cache_info();
+    cenv.set("PT10_GPU_TP_CACHE_MB", "0");
+    std::vector<float> h_mod_ref, l_mod_ref;
+    {
+      GpuModelState st = make_state(p, g);
+      gpu_forward_hc_tp(g, p, cw, ts, st, &h_mod_ref, &l_mod_ref, pv, *rt);
+    }
+    const double mod_l = max_abs_diff_tp(l_mod, l_mod_ref);
+    const double mod_h = max_abs_diff_tp(h_mod, h_mod_ref);
+    const double mod_edit = max_abs_diff_tp(l_mod_ref, l_ref);
+    std::printf("[rank %d] TP-cache external-edit: hits=%zu misses=%zu edit_effect=%.3e "
+                "cached_vs_disabled logits=%.3e hidden=%.3e\n",
+                rank, cm.hits, cm.misses, mod_edit, mod_l, mod_h);
+    CHECK(cm.misses >= 1 && cm.hits > 0, "TP cache external edit: hits=%zu misses=%zu", cm.hits,
+          cm.misses);
+    CHECK(mod_l <= 1e-6 && mod_h <= 1e-6,
+          "TP cache external edit cached vs disabled: logits=%.3e hidden=%.3e", mod_l, mod_h);
+    CHECK(mod_edit > 1e-5, "TP cache external edit had no effect: %.3e", mod_edit);
+
+    // (d) 几何/表切换：不同 hc_count + 新 seed → 全部 miss 且与禁用一致。
+    arch::Profile p2 = default_synthetic_profile(arch::ModelKind::Qwen4ExpMoE);
+    p2.hc_count = 2;
+    p2.hc_lowrank = p2.hidden / 8;
+    if (p2.has_hc()) {
+      const GpuModelGeom g2 = gpu_model_geom(p2);
+      SyntheticWeights w2(43, p2, *adapter);
+      cenv.set("PT10_GPU_TP_CACHE_MB", "4096");
+      gpu_tp_weight_cache_reset_stats();
+      std::vector<float> h2, l2;
+      {
+        GpuModelState st = make_state(p2, g2);
+        gpu_forward_hc_tp(g2, p2, w2, ts, st, &h2, &l2, pv, *rt);
+      }
+      const GpuTpWeightCacheInfo cg = gpu_tp_weight_cache_info();
+      cenv.set("PT10_GPU_TP_CACHE_MB", "0");
+      std::vector<float> h2r, l2r;
+      {
+        GpuModelState st = make_state(p2, g2);
+        gpu_forward_hc_tp(g2, p2, w2, ts, st, &h2r, &l2r, pv, *rt);
+      }
+      const double gl = max_abs_diff_tp(l2, l2r);
+      const double gh = max_abs_diff_tp(h2, h2r);
+      std::printf("[rank %d] TP-cache geom/table-switch: hits=%zu misses=%zu diff logits=%.3e "
+                  "hidden=%.3e\n",
+                  rank, cg.hits, cg.misses, gl, gh);
+      CHECK(cg.hits == 0 && cg.misses > 0, "TP cache geom switch: hits=%zu misses=%zu", cg.hits,
+            cg.misses);
+      CHECK(gl <= 1e-6 && gh <= 1e-6,
+            "TP cache geom switch diverge: logits=%.3e hidden=%.3e", gl, gh);
+    }
+
+    // (e) 小预算回退：0.02 MiB → 大量回退，数值与禁用一致（含多步）。
+    SyntheticWeights w3(47, p, *adapter);
+    cenv.set("PT10_GPU_TP_CACHE_MB", "0.02");
+    gpu_tp_weight_cache_reset_stats();
+    std::vector<float> h3, l3;
+    {
+      GpuModelState st = make_state(p, g);
+      gpu_forward_hc_tp(g, p, w3, t12, st, nullptr, nullptr, pv, *rt);
+      gpu_forward_hc_tp(g, p, w3, t3, st, &h3, &l3, pv, *rt);
+    }
+    const GpuTpWeightCacheInfo cs = gpu_tp_weight_cache_info();
+    cenv.set("PT10_GPU_TP_CACHE_MB", "0");
+    std::vector<float> h3r, l3r;
+    {
+      GpuModelState st = make_state(p, g);
+      gpu_forward_hc_tp(g, p, w3, t12, st, nullptr, nullptr, pv, *rt);
+      gpu_forward_hc_tp(g, p, w3, t3, st, &h3r, &l3r, pv, *rt);
+    }
+    const double sl = max_abs_diff_tp(l3, l3r);
+    const double sh = max_abs_diff_tp(h3, h3r);
+    std::printf("[rank %d] TP-cache small-budget(0.02MiB): fallbacks=%zu fallback_bytes=%zu "
+                "slab=%zu budget=%zu cache=%zu hits=%zu diff logits=%.3e hidden=%.3e\n",
+                rank, cs.fallbacks, cs.fallback_bytes, cs.slab_bytes, cs.budget_bytes,
+                cs.entry_bytes, cs.hits, sl, sh);
+    CHECK(cs.budget_bytes == static_cast<std::size_t>(0.02 * 1048576.0),
+          "TP cache small budget=%zu", cs.budget_bytes);
+    CHECK(cs.fallbacks > 0 && cs.fallback_bytes > 0,
+          "TP cache small budget did not fallback: fallbacks=%zu", cs.fallbacks);
+    CHECK(cs.slab_bytes <= cs.budget_bytes, "TP cache small budget exceeded: slab=%zu budget=%zu",
+          cs.slab_bytes, cs.budget_bytes);
+    CHECK(sl <= 1e-6 && sh <= 1e-6, "TP cache small budget diverge: logits=%.3e hidden=%.3e", sl,
+          sh);
+
+    // (f) 小预算驱逐：0.1 MiB 下先缓存表 A，再跑同几何新表 B → 驱逐 A 的旧条目。
+    cenv.set("PT10_GPU_TP_CACHE_MB", "0.1");
+    gpu_tp_weight_cache_reset_stats();
+    SyntheticWeights wa(53, p, *adapter);
+    std::vector<float> ha, la;
+    {
+      GpuModelState st = make_state(p, g);
+      gpu_forward_hc_tp(g, p, wa, ts, st, &ha, &la, pv, *rt);
+    }
+    const GpuTpWeightCacheInfo ca = gpu_tp_weight_cache_info();
+    gpu_tp_weight_cache_reset_stats();
+    SyntheticWeights wb(59, p, *adapter);
+    std::vector<float> hb, lb;
+    {
+      GpuModelState st = make_state(p, g);
+      gpu_forward_hc_tp(g, p, wb, ts, st, &hb, &lb, pv, *rt);
+    }
+    const GpuTpWeightCacheInfo cb = gpu_tp_weight_cache_info();
+    cenv.set("PT10_GPU_TP_CACHE_MB", "0");
+    std::vector<float> hbr, lbr;
+    {
+      GpuModelState st = make_state(p, g);
+      gpu_forward_hc_tp(g, p, wb, ts, st, &hbr, &lbr, pv, *rt);
+    }
+    const double bl = max_abs_diff_tp(lb, lbr);
+    const double bh = max_abs_diff_tp(hb, hbr);
+    std::printf("[rank %d] TP-cache eviction(0.1MiB): A cache=%zu B evicted_entries=%zu "
+                "evicted_bytes=%zu fallbacks=%zu hits=%zu slab=%zu budget=%zu diff "
+                "logits=%.3e hidden=%.3e\n",
+                rank, ca.entry_bytes, cb.evictions, cb.evicted_bytes, cb.fallbacks, cb.hits,
+                cb.slab_bytes, cb.budget_bytes, bl, bh);
+    CHECK(ca.entry_bytes > 0, "TP cache eviction setup cached nothing");
+    CHECK(cb.evictions > 0 && cb.evicted_bytes > 0,
+          "TP cache small budget replacement did not evict: evictions=%zu", cb.evictions);
+    CHECK(cb.hits == 0, "TP cache new table should not hit: hits=%zu", cb.hits);
+    CHECK(cb.slab_bytes <= cb.budget_bytes, "TP cache eviction slab=%zu budget=%zu",
+          cb.slab_bytes, cb.budget_bytes);
+    CHECK(bl <= 1e-6 && bh <= 1e-6, "TP cache eviction diverge: logits=%.3e hidden=%.3e", bl,
+          bh);
     std::fflush(stdout);
   }
 

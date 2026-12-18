@@ -39,7 +39,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <list>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -187,6 +189,347 @@ void gemv_dev(const DevWeight& w, const float* x, float* y) {
   } else {
     throw Error(Error::Code::Internal, "gpu_model tp: gemv on empty device weight");
   }
+}
+
+// ---------------------------------------------------------------------------
+// M7-3（T-30）进程级 TP 权重缓存：跨调用缓存 TP 路径重复装载的非专家权重
+// （GDN/FullAttn/HC/router/共享专家/输出 HC/lm_head/indexer q/k/norm 等；路由专家切片
+// 仍按路由逐 token 上传；PLE 权重由 gpu_ple 模块自有缓存管理）。
+//
+// 与单卡 M6-3 相同的生命周期约定：heap 单例（不注册静态析构，设备显存随 CUDA context
+// 回收）；recursive_mutex 串行化；条目由 epoch + 显式 pin（TpFastForward 析构时释放）
+// 双重保护；设备切换释放未在用条目、在用条目置 orphaned 待 unpin 释放；预算由
+// PT10_GPU_TP_CACHE_MB（MiB，可小数；0=禁用，仅回退流式上传）控制，默认 4 GiB；设备
+// 内存按 slab（≤64 MiB、256 B 对齐）分配、逐条目 LRU 驱逐；超预算/禁用回退到调用侧
+// DevPool（lpool_/ppool_）。键含 dev|表对象指针|张量名|rank 视图切片区间 |本地 rows/cols|
+// 源字节|源 dtype|内容抽样摘要：RowSplit 行区间、ColSplit 列区间压紧后的偏移、Replicated
+// 整份、F16/BF16 设备转 F32 结果各自独立成键/条目；命中只跳过 H2D（不改指针布局）。
+// ---------------------------------------------------------------------------
+constexpr std::size_t kTpWeightCacheDefaultBudgetBytes = 4096ull << 20;  // 4 GiB
+constexpr std::size_t kTpWeightSlabMaxBytes = 64ull << 20;               // 64 MiB
+constexpr std::size_t kTpWeightSlabAlign = 256;
+
+inline std::size_t tp_weight_cache_budget_bytes() {
+  if (const char* e = std::getenv("PT10_GPU_TP_CACHE_MB"); e != nullptr && e[0] != '\0') {
+    char* end = nullptr;
+    const double mb = std::strtod(e, &end);
+    if (end != e && std::isfinite(mb) && mb >= 0.0) {
+      const double capped = std::min(mb, 1.0e9);
+      return static_cast<std::size_t>(capped * 1048576.0);
+    }
+  }
+  return kTpWeightCacheDefaultBudgetBytes;
+}
+
+inline std::uint64_t tp_fnv1a_update(const void* data, std::size_t n, std::uint64_t h) {
+  const unsigned char* p = static_cast<const unsigned char*>(data);
+  for (std::size_t i = 0; i < n; ++i) {
+    h ^= static_cast<std::uint64_t>(p[i]);
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
+/// 权重内容抽样摘要：<=4 KB 全量，否则等距 32×64 B（与单卡 M6-3 同口径）。
+inline std::uint64_t tp_host_weight_digest(const void* data, std::size_t n_bytes) {
+  std::uint64_t h = 1469598103934665603ull;
+  if (data == nullptr || n_bytes == 0) return h;
+  const unsigned char* p = static_cast<const unsigned char*>(data);
+  if (n_bytes <= 4096) return tp_fnv1a_update(p, n_bytes, h);
+  constexpr std::size_t kChunk = 64;
+  constexpr std::size_t kSamples = 32;
+  for (std::size_t i = 0; i < kSamples; ++i) {
+    const std::size_t off = (n_bytes - kChunk) * i / (kSamples - 1);
+    h = tp_fnv1a_update(p + off, kChunk, h);
+  }
+  return h;
+}
+
+inline int tp_current_cuda_device() {
+  int dev = -1;
+  if (cudaGetDevice(&dev) != cudaSuccess) return -1;
+  return dev;
+}
+
+struct TpWeightSlab {
+  void* ptr = nullptr;
+  std::size_t capacity = 0;
+  std::size_t used = 0;
+  std::size_t live_entries = 0;
+  int device = -1;
+};
+
+struct TpCacheEntry {
+  std::string key;
+  TpWeightSlab* slab = nullptr;
+  std::size_t offset = 0;
+  DevWeight w;
+  std::size_t bytes = 0;         ///< 缓存张量目标字节数（统计/驱逐用）
+  std::size_t source_bytes = 0;  ///< 命中时免于 H2D 的 host 源字节
+  bool orphaned = false;         ///< 设备切换时仍有 pin，延迟释放
+  std::uint64_t last_epoch = 0;
+  std::uint64_t last_touch = 0;
+  std::uint32_t pins = 0;  ///< 正在使用的调用数（epoch 之外的第二重保护）
+};
+
+struct TpWeightCache {
+  std::recursive_mutex mu;
+  int device = -1;
+  std::list<TpWeightSlab> slabs;
+  std::list<TpCacheEntry> entries;
+  std::size_t slab_bytes = 0;   ///< 已分配 slab 容量（设备占用）
+  std::size_t entry_bytes = 0;  ///< 缓存张量字节合计
+  std::uint64_t clock = 0;
+  std::uint64_t epoch = 0;
+  // 进程累计计数（gpu_tp_weight_cache_reset_stats 清零，不清条目）
+  std::uint64_t hits = 0, misses = 0, bytes_saved = 0;
+  std::uint64_t evictions = 0, evicted_bytes = 0;
+  std::uint64_t fallbacks = 0, fallback_bytes = 0;
+};
+
+inline TpWeightCache& tp_weight_cache() {
+  static TpWeightCache* c = new TpWeightCache();
+  return *c;
+}
+
+inline std::size_t tp_weight_slab_align(std::size_t bytes) {
+  if (bytes == 0) bytes = 1;
+  return (bytes + kTpWeightSlabAlign - 1) / kTpWeightSlabAlign * kTpWeightSlabAlign;
+}
+
+inline void tp_slab_free_locked(TpWeightCache& c, std::list<TpWeightSlab>::iterator sit,
+                                int cur_dev) {
+  TpWeightSlab& s = *sit;
+  if (s.ptr != nullptr) {
+    const bool sw = (s.device >= 0 && cur_dev >= 0 && s.device != cur_dev);
+    if (sw) cudaSetDevice(s.device);
+    cudaFree(s.ptr);
+    if (sw) cudaSetDevice(cur_dev);
+    s.ptr = nullptr;
+  }
+  if (c.slab_bytes >= s.capacity) c.slab_bytes -= s.capacity; else c.slab_bytes = 0;
+  c.slabs.erase(sit);
+}
+
+inline void tp_cache_remove_locked(TpWeightCache& c, std::list<TpCacheEntry>::iterator it,
+                                   int cur_dev) {
+  TpCacheEntry& e = *it;
+  if (c.entry_bytes >= e.bytes) c.entry_bytes -= e.bytes; else c.entry_bytes = 0;
+  if (e.slab != nullptr) {
+    e.slab->live_entries -= 1;
+    if (e.slab->live_entries == 0) {
+      TpWeightSlab* sp = e.slab;
+      for (auto sit = c.slabs.begin(); sit != c.slabs.end(); ++sit) {
+        if (&*sit == sp) {
+          tp_slab_free_locked(c, sit, cur_dev);
+          break;
+        }
+      }
+    }
+  }
+  c.entries.erase(it);
+}
+
+inline void tp_cache_sync_device_locked(TpWeightCache& c, int dev) {
+  if (c.device == dev) return;
+  const int cur = tp_current_cuda_device();
+  for (auto it = c.entries.begin(); it != c.entries.end();) {
+    if (it->pins == 0) {
+      auto curit = it++;
+      tp_cache_remove_locked(c, curit, cur);
+    } else {
+      it->orphaned = true;
+      ++it;
+    }
+  }
+  for (auto sit = c.slabs.begin(); sit != c.slabs.end();) {
+    if (sit->live_entries == 0) {
+      auto curit = sit++;
+      tp_slab_free_locked(c, curit, cur);
+    } else {
+      ++sit;
+    }
+  }
+  c.device = dev;
+}
+
+inline bool tp_cache_lookup_locked(TpWeightCache& c, const std::string& key,
+                                   std::uint64_t epoch, TpCacheEntry** out) {
+  for (auto& e : c.entries) {
+    if (e.key != key || e.orphaned) continue;
+    e.last_epoch = epoch;
+    e.last_touch = ++c.clock;
+    e.pins += 1;
+    c.hits += 1;
+    c.bytes_saved += e.source_bytes;
+    *out = &e;
+    return true;
+  }
+  return false;
+}
+
+inline bool tp_cache_alloc_locked(TpWeightCache& c, std::size_t bytes, std::uint64_t epoch,
+                                  std::size_t budget, int dev, TpWeightSlab** out_slab,
+                                  std::size_t* out_offset, void** out_ptr) {
+  const std::size_t aligned = tp_weight_slab_align(bytes);
+  if (aligned > budget) return false;
+  // 预算被下调到已分配容量之下：先按 LRU 驱逐旧条目/释放 slab 直到满足预算。
+  while (c.slab_bytes > budget) {
+    auto victim = c.entries.end();
+    for (auto it = c.entries.begin(); it != c.entries.end(); ++it) {
+      if (it->pins > 0 || it->last_epoch == epoch) continue;
+      if (victim == c.entries.end() || it->last_touch < victim->last_touch) victim = it;
+    }
+    if (victim == c.entries.end()) break;
+    const std::size_t vb = victim->bytes;
+    const int cur = tp_current_cuda_device();
+    tp_cache_remove_locked(c, victim, cur);
+    c.evictions += 1;
+    c.evicted_bytes += vb;
+  }
+  TpWeightSlab* slab = nullptr;
+  for (auto& s : c.slabs) {
+    if (s.device != dev) continue;
+    if (s.capacity - s.used < aligned) continue;
+    if (slab == nullptr || (s.capacity - s.used) < (slab->capacity - slab->used)) slab = &s;
+  }
+  if (slab == nullptr) {
+    std::size_t cap = kTpWeightSlabMaxBytes;
+    const std::size_t pref = budget / 8;
+    if (pref > 0 && pref < cap) cap = pref;
+    if (cap < aligned) cap = aligned;
+    cap = tp_weight_slab_align(cap);
+    if (cap > budget || cap < aligned) cap = aligned;
+    for (;;) {
+      if (c.slab_bytes + cap <= budget) break;
+      auto victim = c.entries.end();
+      for (auto it = c.entries.begin(); it != c.entries.end(); ++it) {
+        if (it->pins > 0 || it->last_epoch == epoch) continue;
+        if (victim == c.entries.end() || it->last_touch < victim->last_touch) victim = it;
+      }
+      if (victim == c.entries.end()) {
+        if (cap > aligned) {
+          cap = aligned;
+          if (c.slab_bytes + cap <= budget) break;
+        }
+        return false;
+      }
+      const std::size_t vb = victim->bytes;
+      const int cur = tp_current_cuda_device();
+      tp_cache_remove_locked(c, victim, cur);
+      c.evictions += 1;
+      c.evicted_bytes += vb;
+    }
+    void* ptr = nullptr;
+    if (cudaMalloc(&ptr, cap) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    TpWeightSlab s;
+    s.ptr = ptr;
+    s.capacity = cap;
+    s.used = 0;
+    s.live_entries = 0;
+    s.device = dev;
+    c.slabs.push_back(s);
+    c.slab_bytes += cap;
+    slab = &c.slabs.back();
+  }
+  const std::size_t off = slab->used;
+  slab->used += aligned;
+  slab->live_entries += 1;
+  *out_slab = slab;
+  *out_offset = off;
+  *out_ptr = static_cast<unsigned char*>(slab->ptr) + off;
+  return true;
+}
+
+inline void tp_cache_slot_rollback_locked(TpWeightCache& c, TpWeightSlab* slab,
+                                          std::size_t offset, int cur_dev) {
+  if (slab == nullptr) return;
+  slab->used = offset;
+  slab->live_entries -= 1;
+  if (slab->live_entries == 0) {
+    for (auto sit = c.slabs.begin(); sit != c.slabs.end(); ++sit) {
+      if (&*sit == slab) {
+        tp_slab_free_locked(c, sit, cur_dev);
+        break;
+      }
+    }
+  }
+}
+
+inline TpCacheEntry* tp_cache_insert_locked(TpWeightCache& c, const std::string& key,
+                                            const DevWeight& w, std::size_t bytes,
+                                            std::size_t source_bytes, std::uint64_t epoch,
+                                            TpWeightSlab* slab, std::size_t offset) {
+  TpCacheEntry e;
+  e.key = key;
+  e.slab = slab;
+  e.offset = offset;
+  e.w = w;
+  e.bytes = bytes;
+  e.source_bytes = source_bytes;
+  e.last_epoch = epoch;
+  e.last_touch = ++c.clock;
+  e.pins = 1;
+  c.entry_bytes += bytes;
+  c.misses += 1;
+  c.entries.push_back(std::move(e));
+  return &c.entries.back();
+}
+
+inline void tp_cache_unpin_all(TpWeightCache& c, std::vector<TpCacheEntry*>& pins) {
+  if (pins.empty()) return;
+  std::lock_guard<std::recursive_mutex> lk(c.mu);
+  const int cur = tp_current_cuda_device();
+  for (TpCacheEntry* e : pins) {
+    if (e->pins > 0) e->pins -= 1;
+    if (e->pins == 0 && e->orphaned) {
+      for (auto it = c.entries.begin(); it != c.entries.end(); ++it) {
+        if (&*it == e) {
+          tp_cache_remove_locked(c, it, cur);
+          break;
+        }
+      }
+    }
+  }
+  pins.clear();
+}
+
+inline std::string make_tp_weight_key(int dev, const WeightTable* table, const std::string& name,
+                                      std::uint64_t rows_begin, std::uint64_t rows_end,
+                                      std::uint64_t cols_begin, std::uint64_t cols_end,
+                                      const HostWeight& h, const char* role,
+                                      std::uint64_t digest) {
+  std::string k;
+  k.reserve(200 + name.size());
+  k += role;
+  k.push_back('|');
+  k += name;
+  k.push_back('|');
+  k += std::to_string(dev);
+  k.push_back('|');
+  k += std::to_string(reinterpret_cast<std::uintptr_t>(table));
+  k.push_back('|');
+  k += std::to_string(rows_begin);
+  k.push_back(',');
+  k += std::to_string(rows_end);
+  k.push_back('x');
+  k += std::to_string(cols_begin);
+  k.push_back(',');
+  k += std::to_string(cols_end);
+  k.push_back('|');
+  k += std::to_string(h.rows);
+  k.push_back('|');
+  k += std::to_string(h.cols);
+  k.push_back('|');
+  k += std::to_string(h.n_bytes);
+  k.push_back('|');
+  k += std::to_string(static_cast<unsigned>(h.dtype));
+  k.push_back('|');
+  k += std::to_string(digest);
+  return k;
 }
 
 /// 把本地 KV cache 的 [p_begin, p_begin+p_count) 位置按旧 TP 的 GQA 映射展开到
@@ -346,6 +689,7 @@ class TpFastForward {
         last_hidden_(last_hidden),
         logits_(logits),
         adapter_(arch::create_adapter(p.kind)) {}
+  ~TpFastForward() { tp_cache_unpin_all(tp_weight_cache(), pinned_entries_); }
 
   void run();
 
@@ -370,10 +714,14 @@ class TpFastForward {
   bool host_full(const std::string& name, HostFull& h) const;
   DevWeight upload(const HostWeight& h, DevPool& pool, const char* what, const std::string& name,
                    bool sync_copy);
+  DevWeight upload_cached(const HostWeight& h, std::uint64_t rows_begin, std::uint64_t rows_end,
+                          std::uint64_t cols_begin, std::uint64_t cols_end, DevPool& pool,
+                          const char* what, const std::string& name, bool sync_copy,
+                          bool need_f32);
   WInfo get_weight(const std::string& name, std::uint64_t full_rows, std::uint64_t full_cols,
                    DevPool& pool, const char* what);
   DevWeight load_full(const std::string& name, std::uint64_t rows, std::uint64_t cols,
-                      DevPool& pool, const char* what);
+                      DevPool& pool, const char* what, bool need_f32 = false);
   float* load_f32_vec(const std::string& name, std::uint64_t n, DevPool& pool, const char* what,
                       bool required);
   const float* ensure_f32(DevWeight& w, DevPool& pool, const char* what);
@@ -447,6 +795,10 @@ class TpFastForward {
   std::size_t ppool_bytes_ = 0;
   std::uint64_t rounds_start_ = 0;
   std::uint64_t bytes_start_ = 0;
+  // M7-3：TP 权重缓存 pin / epoch / 调用前计数快照。
+  std::vector<TpCacheEntry*> pinned_entries_;
+  std::uint64_t epoch_ = 0;
+  GpuTpWeightCacheInfo cache_t0_info_{};
 
   Clock::time_point run_t0_;
   bool cur_full_ = false;
@@ -527,6 +879,122 @@ DevWeight TpFastForward::upload(const HostWeight& h, DevPool& pool, const char* 
   throw Error(Error::Code::Unsupported,
               std::string("gpu_model tp: weight dtype not supported on GPU path: ") + what,
               name + " dtype=" + to_string(h.dtype));
+}
+
+DevWeight TpFastForward::upload_cached(const HostWeight& h, std::uint64_t rows_begin,
+                                       std::uint64_t rows_end, std::uint64_t cols_begin,
+                                       std::uint64_t cols_end, DevPool& pool, const char* what,
+                                       const std::string& name, bool sync_copy, bool need_f32) {
+  const std::uint64_t nelem = h.rows * h.cols;
+  const bool to_f32 = need_f32 || h.dtype == DType::F16 || h.dtype == DType::BF16;
+  std::size_t cache_bytes = 0;
+  if (h.dtype == DType::F32) {
+    if (h.n_bytes != nelem * sizeof(float)) {
+      throw Error(Error::Code::Contract,
+                  std::string("gpu_model tp: F32 weight byte size mismatch ") + what, name);
+    }
+    cache_bytes = h.n_bytes;
+  } else if (h.dtype == DType::F16 || h.dtype == DType::BF16) {
+    if (h.n_bytes != nelem * 2) {
+      throw Error(Error::Code::Contract,
+                  std::string("gpu_model tp: 16-bit weight byte size mismatch ") + what, name);
+    }
+    cache_bytes = static_cast<std::size_t>(nelem * sizeof(float));
+  } else if (is_quant_gemv_dtype(h.dtype)) {
+    const std::size_t rb = row_bytes_or_throw(h.dtype, h.cols, what, name);
+    if (static_cast<std::uint64_t>(rb) * h.rows != h.n_bytes) {
+      throw Error(Error::Code::Contract,
+                  std::string("gpu_model tp: quantized weight byte geometry mismatch ") + what,
+                  name + " row_bytes=" + std::to_string(rb) +
+                      " rows=" + std::to_string(h.rows) +
+                      " n_bytes=" + std::to_string(h.n_bytes));
+    }
+    cache_bytes = to_f32 ? static_cast<std::size_t>(nelem * sizeof(float)) : h.n_bytes;
+  } else {
+    throw Error(Error::Code::Unsupported,
+                std::string("gpu_model tp: weight dtype not supported on GPU path: ") + what,
+                name + " dtype=" + to_string(h.dtype));
+  }
+
+  const int dev = tp_current_cuda_device();
+  const std::size_t budget = tp_weight_cache_budget_bytes();
+  const std::uint64_t digest = tp_host_weight_digest(h.data, h.n_bytes);
+  const char* role = to_f32 ? "tp-f32" : "tp-native";
+  const std::string key = make_tp_weight_key(dev, &w_, name, rows_begin, rows_end, cols_begin,
+                                             cols_end, h, role, digest);
+
+  TpWeightCache& wc = tp_weight_cache();
+  {
+    std::lock_guard<std::recursive_mutex> lk(wc.mu);
+    if (dev < 0 || budget == 0) {
+      wc.misses += 1;
+      wc.fallbacks += 1;
+      wc.fallback_bytes += h.n_bytes;
+    } else {
+      tp_cache_sync_device_locked(wc, dev);
+      TpCacheEntry* hit = nullptr;
+      if (tp_cache_lookup_locked(wc, key, epoch_, &hit)) {
+        pinned_entries_.push_back(hit);
+        return hit->w;
+      }
+      TpWeightSlab* slab = nullptr;
+      std::size_t off = 0;
+      void* dst = nullptr;
+      if (tp_cache_alloc_locked(wc, cache_bytes, epoch_, budget, dev, &slab, &off, &dst)) {
+        DevWeight w;
+        w.rows = h.rows;
+        w.cols = h.cols;
+        try {
+          if (!to_f32) {
+            h2d(dst, h.data, cache_bytes, what, sync_copy);
+            if (h.dtype == DType::F32) {
+              w.f32 = static_cast<float*>(dst);
+              w.dtype = DType::F32;
+            } else {
+              w.raw = dst;
+              w.dtype = h.dtype;
+            }
+          } else if (h.dtype == DType::F32) {
+            h2d(dst, h.data, cache_bytes, what, sync_copy);
+            w.f32 = static_cast<float*>(dst);
+            w.dtype = DType::F32;
+          } else {
+            float* dst32 = static_cast<float*>(dst);
+            void* tmp = pool.alloc(h.n_bytes, what);
+            h2d(tmp, h.data, h.n_bytes, what, sync_copy);
+            if (h.dtype == DType::F16 || h.dtype == DType::BF16) {
+              if (h.dtype == DType::BF16) {
+                glue::cast_bf16_to_f32(static_cast<const std::uint16_t*>(tmp), dst32,
+                                       static_cast<std::int64_t>(nelem), nullptr);
+              } else {
+                glue::cast_f16_to_f32(static_cast<const std::uint16_t*>(tmp), dst32,
+                                      static_cast<std::int64_t>(nelem), nullptr);
+              }
+            } else {
+              kernels::dequant_row(tmp, h.dtype, static_cast<std::int64_t>(nelem), dst32,
+                                   nullptr);
+            }
+            w.f32 = dst32;
+            w.dtype = DType::F32;
+          }
+        } catch (...) {
+          tp_cache_slot_rollback_locked(wc, slab, off, tp_current_cuda_device());
+          throw;
+        }
+        TpCacheEntry* ent = tp_cache_insert_locked(wc, key, w, cache_bytes, h.n_bytes, epoch_,
+                                                   slab, off);
+        pinned_entries_.push_back(ent);
+        return w;
+      }
+      // 预算不足/无可驱逐条目：回退到当次调用池上传（语义同原 upload）。
+      wc.misses += 1;
+      wc.fallbacks += 1;
+      wc.fallback_bytes += h.n_bytes;
+    }
+  }
+  DevWeight fb = upload(h, pool, what, name, sync_copy);
+  if (need_f32) ensure_f32(fb, pool, what);
+  return fb;
 }
 
 WInfo TpFastForward::get_weight(const std::string& name, std::uint64_t full_rows,
@@ -636,12 +1104,14 @@ WInfo TpFastForward::get_weight(const std::string& name, std::uint64_t full_rows
       packed = true;
     }
   }
-  info.w = upload(lh, pool, what, name, packed);
+  info.w = upload_cached(lh, info.rows_begin, info.rows_end, info.cols_begin, info.cols_end,
+                         pool, what, name, packed, false);
   return info;
 }
 
 DevWeight TpFastForward::load_full(const std::string& name, std::uint64_t rows,
-                                   std::uint64_t cols, DevPool& pool, const char* what) {
+                                   std::uint64_t cols, DevPool& pool, const char* what,
+                                   bool need_f32) {
   HostFull hf;
   if (!host_full(name, hf)) {
     throw Error(Error::Code::Contract, std::string("gpu_model tp: missing weight ") + what, name);
@@ -657,7 +1127,7 @@ DevWeight TpFastForward::load_full(const std::string& name, std::uint64_t rows,
   h.dtype = hf.dtype;
   h.rows = hf.rows;
   h.cols = hf.cols;
-  return upload(h, pool, what, name, false);
+  return upload_cached(h, 0, hf.rows, 0, hf.cols, pool, what, name, false, need_f32);
 }
 
 float* TpFastForward::load_f32_vec(const std::string& name, std::uint64_t n, DevPool& pool,
@@ -680,8 +1150,8 @@ float* TpFastForward::load_f32_vec(const std::string& name, std::uint64_t n, Dev
   h.dtype = hf.dtype;
   h.rows = hf.rows;
   h.cols = hf.cols;
-  DevWeight w = upload(h, pool, what, name, false);
-  return const_cast<float*>(ensure_f32(w, pool, what));
+  DevWeight w = upload_cached(h, 0, hf.rows, 0, hf.cols, pool, what, name, false, true);
+  return w.f32;
 }
 
 const float* TpFastForward::ensure_f32(DevWeight& w, DevPool& pool, const char* what) {
@@ -1431,10 +1901,10 @@ void TpFastForward::run_layer(std::uint32_t l) {
   const float* nm_a = load_f32_vec(layer_hc_name(prefix, "attn", "norm"), width, lpool_,
                                    "hc_attn_norm.weight", true);
   DevWeight up_a_w = load_full(layer_hc_name(prefix, "attn", "up"), width, lowrank, lpool_,
-                               "hc_attn_up.weight");
+                               "hc_attn_up.weight", true);
   DevWeight di_a_w = load_full(layer_hc_name(prefix, "attn", "down_inject"),
                                lowrank + g_.hc_streams, width, lpool_,
-                               "hc_attn_down_inject.weight");
+                               "hc_attn_down_inject.weight", true);
   const float* up_a = ensure_f32(up_a_w, lpool_, "hc_attn_up.weight");
   const float* di_a = ensure_f32(di_a_w, lpool_, "hc_attn_down_inject.weight");
   const float* inj_a = di_a + static_cast<std::size_t>(lowrank) * width;
@@ -1442,10 +1912,10 @@ void TpFastForward::run_layer(std::uint32_t l) {
   const float* nm_f = load_f32_vec(layer_hc_name(prefix, "ffn", "norm"), width, lpool_,
                                    "hc_ffn_norm.weight", true);
   DevWeight up_f_w = load_full(layer_hc_name(prefix, "ffn", "up"), width, lowrank, lpool_,
-                               "hc_ffn_up.weight");
+                               "hc_ffn_up.weight", true);
   DevWeight di_f_w = load_full(layer_hc_name(prefix, "ffn", "down_inject"),
                                lowrank + g_.hc_streams, width, lpool_,
-                               "hc_ffn_down_inject.weight");
+                               "hc_ffn_down_inject.weight", true);
   const float* up_f = ensure_f32(up_f_w, lpool_, "hc_ffn_up.weight");
   const float* di_f = ensure_f32(di_f_w, lpool_, "hc_ffn_down_inject.weight");
   const float* inj_f = di_f + static_cast<std::size_t>(lowrank) * width;
@@ -1508,9 +1978,9 @@ void TpFastForward::finish() {
   const std::string final_norm_name = adapter_->tensor_name(p_, 0, arch::TensorRole::FinalNorm);
   const float* nm = load_f32_vec(final_norm_name, width, ppool_, "output_hc_norm.weight", true);
   DevWeight up_w = load_full(final_hc_name(final_norm_name, "up"), width, lowrank, ppool_,
-                             "output_hc_up.weight");
+                             "output_hc_up.weight", true);
   DevWeight down_w = load_full(final_hc_name(final_norm_name, "down"), lowrank, width, ppool_,
-                               "output_hc_down.weight");
+                               "output_hc_down.weight", true);
   const float* up = ensure_f32(up_w, ppool_, "output_hc_up.weight");
   const float* down = ensure_f32(down_w, ppool_, "output_hc_down.weight");
   for (std::size_t t = 0; t < ntok_; ++t) {
@@ -1569,6 +2039,12 @@ void TpFastForward::run() {
   stats_ = std::getenv("PT10_GPU_STATS") != nullptr;
   rounds_start_ = rt_.exchange_rounds();
   bytes_start_ = rt_.exchange_bytes();
+  {
+    TpWeightCache& wc = tp_weight_cache();
+    std::lock_guard<std::recursive_mutex> lk(wc.mu);
+    epoch_ = ++wc.epoch;
+  }
+  cache_t0_info_ = gpu_tp_weight_cache_info();
 
   const std::uint32_t hidden = g_.hidden;
   const std::uint32_t hcw = g_.hc_width;
@@ -1611,6 +2087,26 @@ void TpFastForward::run() {
                  (unsigned long long)xbytes,
                  std::chrono::duration<double, std::milli>(t_final - run_t0_).count(),
                  std::chrono::duration<double, std::milli>(Clock::now() - t_final).count());
+    const GpuTpWeightCacheInfo ci = gpu_tp_weight_cache_info();
+    const auto tpc_delta = [](std::size_t a, std::size_t b) { return a >= b ? a - b : 0; };
+    std::fprintf(stderr,
+                 "[gpu-model-tp-cache] rank=%u hits=%zu misses=%zu bytes_saved=%.1f MB "
+                 "cache=%.1f MB cache_device=%.1f MB cache_budget=%.1f MB entries=%zu "
+                 "evicted_entries=%zu evicted_bytes=%.1f MB fallbacks=%zu "
+                 "fallback_bytes=%.1f MB\n",
+                 tp_.tp_rank(), tpc_delta(ci.hits, cache_t0_info_.hits),
+                 tpc_delta(ci.misses, cache_t0_info_.misses),
+                 static_cast<double>(tpc_delta(ci.bytes_saved, cache_t0_info_.bytes_saved)) /
+                     1048576.0,
+                 static_cast<double>(ci.entry_bytes) / 1048576.0,
+                 static_cast<double>(ci.slab_bytes) / 1048576.0,
+                 static_cast<double>(ci.budget_bytes) / 1048576.0, ci.entry_count,
+                 tpc_delta(ci.evictions, cache_t0_info_.evictions),
+                 static_cast<double>(tpc_delta(ci.evicted_bytes, cache_t0_info_.evicted_bytes)) /
+                     1048576.0,
+                 tpc_delta(ci.fallbacks, cache_t0_info_.fallbacks),
+                 static_cast<double>(tpc_delta(ci.fallback_bytes, cache_t0_info_.fallback_bytes)) /
+                     1048576.0);
     if (ple_on_) {
       const pt10::ple::gpu::PleGpuStagingStats pst = pt10::ple::gpu::ple_gpu_staging_stats();
       std::fprintf(stderr,
@@ -1633,6 +2129,36 @@ void TpFastForward::run() {
 }
 
 }  // namespace
+
+GpuTpWeightCacheInfo gpu_tp_weight_cache_info() {
+  TpWeightCache& c = tp_weight_cache();
+  std::lock_guard<std::recursive_mutex> lk(c.mu);
+  GpuTpWeightCacheInfo info;
+  info.hits = c.hits;
+  info.misses = c.misses;
+  info.bytes_saved = c.bytes_saved;
+  info.evictions = c.evictions;
+  info.evicted_bytes = c.evicted_bytes;
+  info.fallbacks = c.fallbacks;
+  info.fallback_bytes = c.fallback_bytes;
+  info.entry_bytes = c.entry_bytes;
+  info.slab_bytes = c.slab_bytes;
+  info.budget_bytes = tp_weight_cache_budget_bytes();
+  info.entry_count = c.entries.size();
+  return info;
+}
+
+void gpu_tp_weight_cache_reset_stats() {
+  TpWeightCache& c = tp_weight_cache();
+  std::lock_guard<std::recursive_mutex> lk(c.mu);
+  c.hits = 0;
+  c.misses = 0;
+  c.bytes_saved = 0;
+  c.evictions = 0;
+  c.evicted_bytes = 0;
+  c.fallbacks = 0;
+  c.fallback_bytes = 0;
+}
 
 void gpu_forward_hc_tp_fast(const GpuModelGeom& g, const arch::Profile& p, const WeightTable& w,
                             const std::vector<int>& tokens, GpuModelState& st,
