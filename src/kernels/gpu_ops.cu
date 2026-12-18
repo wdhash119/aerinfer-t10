@@ -1,0 +1,1045 @@
+// SPDX-License-Identifier: Apache-2.0
+// GPU 非 GEMV 算子实现（M2-2，owner: w-kernel2）。
+//
+// 参考依据（逐条对齐，全部小片段 grep 定位后读取核实）：
+//   - sigmoid/silu/softplus/rmsnorm/l2norm/rope/moe_route：src/model/ops.cpp（M2-1 CPU 参考）
+//     - rmsnorm：ops.cpp:27-33（y = x * rsqrt(mean+eps) * w，顺序求和）
+//     - l2norm_scaled：ops.cpp:65-70（sum + eps，eps=1e-6）
+//     - rope split-half：ops.cpp:44-58（p 与 p+half 配对，inv_freq = theta^(-2j/rotary_dim)）
+//     - moe_route：ops.cpp:86-165（softmax/sigmoid 打分、group 约束、top-k、renormalize、
+//       tie-break：分数降序、同分按 expert 升序）
+//   - conv1d + fused SiLU：model.cpp:158-185（taps 最旧→最新，hist 为 [K-1, ch] 行主）+
+//     ninfer-t10 src/ops/kernel/causal_conv1d.cuh（SiLU = x/(1+exp(-x)) fp32，无多项式近似）
+//   - GDN 门控/递推/gated norm：model.cpp:196-275（beta=sigmoid(ba[hv])，
+//     alpha=exp(-exp(a_log)*softplus(ba[vh+hv]+dt_bias))；S[dv,dk] 行主；
+//     pred=Σ_k S·k；delta=beta*(v-alpha*pred)；S=alpha*S+delta⊗k；out=S·q）
+//     + ninfer-t10 src/ops/linear_attention/gated_delta_net/{common,recurrent}.cuh
+//   - FullAttention：model.cpp:355-425（q/k norm + partial RoPE 后，GQA 分组 softmax 因果
+//     注意力，inv_sqrt_hd，输出 × sigmoid(gate)，gate 按 head 交错存于 attn_q 的 gate 半区）
+//   - HC read/write：hyper_connection.cpp:42-116（xn=xs/rms*(offset+norm)，offset=1；
+//     lo=silu(down·xn/n)；gate=sigmoid(up·lo)；mixed=(1/n)Σ gate*xn；
+//     inject=2*sigmoid(inject·xn/n)；write: stack[c,d]+=y[d]*inject[c]）
+//     + ninfer-t10 include/ninfer/ops/hyper_connection.h:13-42（Apache-2.0）
+//   - QSA indexer block 选择：ops.cpp:167-220（block 分数=块内各位置 q·k 的最大值；
+//     候选块 [0, center_block]；稳定排序（分数降序、同分块号升序）；center_block 恒选；
+//     budget=max(1, block_budget)；输出升序块号）
+//     + ninfer-t10 src/ops/qsa_indexer/qsa_indexer.cu（block 选择语义，qsa_index_topk/budget 口径）
+//   - embedding/lm_head/final norm：model.cpp:718+（行主序、分块遍历）
+//
+// 数值口径（docs/CONTRACTS.md 三·1）：默认不开 fast math；归约顺序与 CPU 参考一致
+// （块内顺序求和 + 固定树归约），逐元素函数用与参考相同的 float 运算。
+
+#include "gpu_ops.hpp"
+
+#include <cuda_runtime.h>
+
+#include <cmath>
+#include <cstdint>
+#include <string>
+
+#include "pt10/types.hpp"
+
+namespace pt10::kernels {
+namespace {
+
+using pt10::Error;
+
+constexpr int kThreads = 256;
+
+inline void ck(cudaError_t err, const char* what) {
+  if (err != cudaSuccess) {
+    throw Error(Error::Code::Device, what, cudaGetErrorString(err));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 基础逐元素算子
+// ---------------------------------------------------------------------------
+
+__global__ void sigmoid_kernel(const float* __restrict__ x, float* __restrict__ y, long long n) {
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  y[i] = 1.0f / (1.0f + expf(-x[i]));
+}
+
+__global__ void silu_kernel(const float* __restrict__ x, float* __restrict__ y, long long n) {
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const float v = x[i];
+  y[i] = v / (1.0f + expf(-v));
+}
+
+__global__ void softplus_kernel(const float* __restrict__ x, float* __restrict__ y, long long n) {
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const float v = x[i];
+  y[i] = (v > 20.0f) ? v : log1pf(expf(v));
+}
+
+// ---------------------------------------------------------------------------
+// 逐行 RMSNorm / L2 norm（每 block 一行；block 内固定树归约，与 dot_f32_kernel 同法）
+// ---------------------------------------------------------------------------
+
+__global__ void rmsnorm_kernel(const float* __restrict__ x, const float* __restrict__ weight,
+                               long long rows, long long cols, float eps, float* __restrict__ y) {
+  const long long r = (long long)blockIdx.x;
+  if (r >= rows) return;
+  const float* xr = x + r * cols;
+  float sum = 0.0f;
+  for (long long i = threadIdx.x; i < cols; i += blockDim.x) {
+    const float v = xr[i];
+    sum += v * v;
+  }
+  __shared__ float red[kThreads];
+  red[threadIdx.x] = sum;
+  __syncthreads();
+  for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+    if (threadIdx.x < s) red[threadIdx.x] += red[threadIdx.x + s];
+    __syncthreads();
+  }
+  const float inv = 1.0f / sqrtf(red[0] / (float)cols + eps);
+  float* yr = y + r * cols;
+  for (long long i = threadIdx.x; i < cols; i += blockDim.x) {
+    const float w = weight != nullptr ? weight[i] : 1.0f;
+    yr[i] = xr[i] * inv * w;
+  }
+}
+
+__global__ void l2norm_kernel(float* __restrict__ v, long long rows, long long cols, float eps,
+                              float scale) {
+  const long long r = (long long)blockIdx.x;
+  if (r >= rows) return;
+  float* vr = v + r * cols;
+  float sum = 0.0f;
+  for (long long i = threadIdx.x; i < cols; i += blockDim.x) {
+    const float t = vr[i];
+    sum += t * t;
+  }
+  __shared__ float red[kThreads];
+  red[threadIdx.x] = sum;
+  __syncthreads();
+  for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+    if (threadIdx.x < s) red[threadIdx.x] += red[threadIdx.x + s];
+    __syncthreads();
+  }
+  const float inv = scale / sqrtf(red[0] + eps);
+  for (long long i = threadIdx.x; i < cols; i += blockDim.x) vr[i] *= inv;
+}
+
+// ---------------------------------------------------------------------------
+// partial RoPE（split-half NeoX；q/k 同 kernel，按行号分流）
+// 每 block 处理 head_dim 个线程中的前 half 个；j 循环跨 blockDim。
+// ---------------------------------------------------------------------------
+
+__global__ void rope_kernel(float* __restrict__ q, float* __restrict__ k, long long q_rows,
+                            long long k_rows, long long head_dim, long long rotary_dim, float theta,
+                            long long position) {
+  const long long total = q_rows + k_rows;
+  const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+  float* head;
+  if (idx < q_rows) {
+    head = q + idx * head_dim;
+  } else {
+    head = k + (idx - q_rows) * head_dim;
+  }
+  const long long half = rotary_dim / 2;
+  if (rotary_dim < 2 || rotary_dim > head_dim) return;
+  // 每个线程处理自己那个 head 的所有旋转对（j 在 [0, half)）。
+  for (long long j = 0; j < half; ++j) {
+    const float exponent = 2.0f * (float)j / (float)(half * 2);
+    const float inv_freq = 1.0f / powf(theta, exponent);
+    const float angle = (float)position * inv_freq;
+    const float c = cosf(angle);
+    const float s = sinf(angle);
+    const float a = head[j];
+    const float b = head[j + half];
+    head[j] = a * c - b * s;
+    head[j + half] = b * c + a * s;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// causal conv1d + fused SiLU
+// x: [ch, hist, conv_ch]（行主：先 ch，再历史步，再通道）；w: [ch, 4]（最旧→最新）；
+// y: [ch, conv_ch]。每线程一个 (c, cc)；K 固定 4（GDN conv_kernel=4，model.cpp:150）。
+// ---------------------------------------------------------------------------
+
+__global__ void conv1d_silu_kernel(const float* __restrict__ x, const float* __restrict__ w,
+                                   const float* __restrict__ bias, long long ch, long long conv_ch,
+                                   long long hist, float* __restrict__ y) {
+  const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= ch * conv_ch) return;
+  const long long c = idx / conv_ch;
+  const long long cc = idx % conv_ch;
+  const float* wr = w + c * 4;
+  float acc = (bias != nullptr) ? bias[c] : 0.0f;
+  // taps 顺序：最旧 -> 最新（model.cpp:172-177）。
+  // x 布局 [ch, hist+1, conv_ch]（行主：先通道，再历史步 0=最旧..hist=当前 token，再通道）。
+  // 历史步 s 的元素在 x[(c*(hist+1) + s)*conv_ch + cc]；当前 token = 最后一步 hist。
+  // K=4 固定（GDN conv_kernel=4）；j=0..2 取历史，j=3 取当前 token。
+  const float* base = x + c * (hist + 1) * conv_ch + cc;
+  for (long long j = 0; j < 4; ++j) {
+    const float xval = (j < 3) ? base[(hist - 3 + j) * conv_ch] : base[hist * conv_ch];
+    acc += wr[j] * xval;
+  }
+  const float v = acc;
+  y[idx] = v / (1.0f + expf(-v));
+}
+
+// ---------------------------------------------------------------------------
+// GDN 门控（model.cpp:205-213）
+// ---------------------------------------------------------------------------
+
+__global__ void gdn_gate_kernel(const float* __restrict__ ba, const float* __restrict__ a_log,
+                                const float* __restrict__ dt_bias, long long v_heads,
+                                float* __restrict__ alpha_out, float* __restrict__ beta_out) {
+  const long long hv = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (hv >= v_heads) return;
+  beta_out[hv] = 1.0f / (1.0f + expf(-ba[hv]));
+  const float alpha_logit = ba[v_heads + hv] + (dt_bias != nullptr ? dt_bias[hv] : 0.0f);
+  const float sp = (alpha_logit > 20.0f) ? alpha_logit : log1pf(expf(alpha_logit));
+  const float log_g = -expf(a_log[hv]) * sp;
+  alpha_out[hv] = expf(log_g);
+}
+
+// ---------------------------------------------------------------------------
+// GDN 状态递推（单 token，B=1；model.cpp:247-268）
+// S: [v_heads, hd_v, hd_k]；q/k: [v_heads, hd_k]；v: [v_heads, hd_v]；out: [v_heads, hd_v]
+// 每 block 一个 value head；每线程一个 (dv) 行；pred/o 顺序累加（与 CPU 一致）。
+// ---------------------------------------------------------------------------
+
+__global__ void gdn_state_kernel(const float* __restrict__ q, const float* __restrict__ k,
+                                 const float* __restrict__ v, const float* __restrict__ alpha,
+                                 const float* __restrict__ beta, float* __restrict__ ssm,
+                                 long long v_heads, long long hd_v, long long hd_k,
+                                 float* __restrict__ out) {
+  const long long hv = (long long)blockIdx.x;
+  if (hv >= v_heads) return;
+  const long long dv = (long long)threadIdx.x;
+  if (dv >= hd_v) return;
+  const float* qh = q + hv * hd_k;
+  const float* kh = k + hv * hd_k;
+  const float* vh = v + hv * hd_v;
+  float* S = ssm + hv * hd_v * hd_k;
+  const float a = alpha[hv];
+  const float b = beta[hv];
+
+  float pred = 0.0f;
+  for (long long dk = 0; dk < hd_k; ++dk) pred += S[dv * hd_k + dk] * kh[dk];
+  const float delta = b * (vh[dv] - a * pred);
+  float o = 0.0f;
+  for (long long dk = 0; dk < hd_k; ++dk) {
+    const float val = a * S[dv * hd_k + dk] + delta * kh[dk];
+    S[dv * hd_k + dk] = val;
+    o += val * qh[dk];
+  }
+  out[hv * hd_v + dv] = o;
+}
+
+// ---------------------------------------------------------------------------
+// GDN 输出 gated RMSNorm（model.cpp:271-275）
+// ---------------------------------------------------------------------------
+
+__global__ void gdn_out_norm_kernel(const float* __restrict__ v_out, const float* __restrict__ z,
+                                    const float* __restrict__ ssm_norm, long long v_heads,
+                                    long long hd_v, float eps, float* __restrict__ y) {
+  const long long hv = (long long)blockIdx.x;
+  if (hv >= v_heads) return;
+  const float* vr = v_out + hv * hd_v;
+  const float* zr = z + hv * hd_v;
+  float* yr = y + hv * hd_v;
+  float sum = 0.0f;
+  for (long long i = threadIdx.x; i < hd_v; i += blockDim.x) {
+    const float t = vr[i];
+    sum += t * t;
+  }
+  __shared__ float red[kThreads];
+  red[threadIdx.x] = sum;
+  __syncthreads();
+  for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+    if (threadIdx.x < s) red[threadIdx.x] += red[threadIdx.x + s];
+    __syncthreads();
+  }
+  const float inv = 1.0f / sqrtf(red[0] / (float)hd_v + eps);
+  for (long long i = threadIdx.x; i < hd_v; i += blockDim.x) {
+    const float normed = vr[i] * inv * ssm_norm[i];
+    yr[i] = normed / (1.0f + expf(-zr[i]));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// FullAttention 本体（B=1 decode 单 token，GQA；model.cpp:375-425）
+// 每 block 一个 head；每线程一个 d；对 pos 顺序循环（与 CPU 一致的顺序累加）。
+// q: [n_heads, head_dim]；keys/values: [n_pos, n_kv_heads, head_dim]；
+// out: [n_heads, head_dim]（未乘 gate）；gate: [n_heads, head_dim]；y: [n_heads, head_dim]
+// ---------------------------------------------------------------------------
+
+__global__ void full_attn_kernel(const float* __restrict__ q, const float* __restrict__ keys,
+                                 const float* __restrict__ values, long long n_pos, long long n_heads,
+                                 long long n_kv_heads, long long head_dim,
+                                 const unsigned char* __restrict__ pos_mask, float* __restrict__ out,
+                                 const float* __restrict__ gate, float* __restrict__ y) {
+  const long long h = (long long)blockIdx.x;
+  if (h >= n_heads) return;
+  const long long d = (long long)threadIdx.x;
+  if (d >= head_dim) return;
+  const long long kh = h / (n_heads / n_kv_heads);
+  const float* qh = q + h * head_dim;
+  const float qd = qh[d];
+  (void)qd;
+
+  // pos_mask != null 时只统计 mask 为真的位置（QSA 稀疏路径）；null 时全序列（稠密）。
+  // 遮罩为真的位置必须都 < n_pos（调用方保证；center 块恒选，不会全遮）。
+  bool any_masked = false;
+  float max_score = -INFINITY;
+  for (long long pos = 0; pos < n_pos; ++pos) {
+    if (pos_mask != nullptr && !pos_mask[pos]) continue;
+    const float* kk = keys + (pos * n_kv_heads + kh) * head_dim;
+    float s = 0.0f;
+    for (long long dd = 0; dd < head_dim; ++dd) s += qh[dd] * kk[dd];
+    s *= rsqrtf((float)head_dim);
+    if (s > max_score) max_score = s;
+  }
+  any_masked = (max_score > -INFINITY);
+  float denom = 0.0f;
+  for (long long pos = 0; pos < n_pos; ++pos) {
+    if (pos_mask != nullptr && !pos_mask[pos]) continue;
+    const float* kk = keys + (pos * n_kv_heads + kh) * head_dim;
+    float s = 0.0f;
+    for (long long dd = 0; dd < head_dim; ++dd) s += qh[dd] * kk[dd];
+    s *= rsqrtf((float)head_dim);
+    denom += expf(s - max_score);
+  }
+  float acc = 0.0f;
+  for (long long pos = 0; pos < n_pos; ++pos) {
+    if (pos_mask != nullptr && !pos_mask[pos]) continue;
+    const float* kk = keys + (pos * n_kv_heads + kh) * head_dim;
+    const float* vv = values + (pos * n_kv_heads + kh) * head_dim;
+    float s = 0.0f;
+    for (long long dd = 0; dd < head_dim; ++dd) s += qh[dd] * kk[dd];
+    s *= rsqrtf((float)head_dim);
+    const float prob = expf(s - max_score) / denom;
+    acc += prob * vv[d];
+  }
+  if (!any_masked) {
+    // 全遮罩回退：按稠密口径重算（与稠密路径逐位同构，避免 -inf/-inf = NaN）。
+    float m2 = -INFINITY;
+    for (long long pos = 0; pos < n_pos; ++pos) {
+      const float* kk = keys + (pos * n_kv_heads + kh) * head_dim;
+      float s = 0.0f;
+      for (long long dd = 0; dd < head_dim; ++dd) s += qh[dd] * kk[dd];
+      s *= rsqrtf((float)head_dim);
+      if (s > m2) m2 = s;
+    }
+    float d2 = 0.0f;
+    for (long long pos = 0; pos < n_pos; ++pos) {
+      const float* kk = keys + (pos * n_kv_heads + kh) * head_dim;
+      float s = 0.0f;
+      for (long long dd = 0; dd < head_dim; ++dd) s += qh[dd] * kk[dd];
+      s *= rsqrtf((float)head_dim);
+      d2 += expf(s - m2);
+    }
+    acc = 0.0f;
+    for (long long pos = 0; pos < n_pos; ++pos) {
+      const float* kk = keys + (pos * n_kv_heads + kh) * head_dim;
+      const float* vv = values + (pos * n_kv_heads + kh) * head_dim;
+      float s = 0.0f;
+      for (long long dd = 0; dd < head_dim; ++dd) s += qh[dd] * kk[dd];
+      s *= rsqrtf((float)head_dim);
+      acc += (expf(s - m2) / d2) * vv[d];
+    }
+  }
+  out[h * head_dim + d] = acc;
+  y[h * head_dim + d] = acc / (1.0f + expf(-gate[h * head_dim + d]));
+}
+
+// ---------------------------------------------------------------------------
+// MoE 路由（两阶段：打分 kernel + 单 block 路由 kernel）
+// 打分 kernel：n_experts 个线程（grid 覆盖）；路由 kernel：单 block 256 线程。
+// ---------------------------------------------------------------------------
+
+__global__ void moe_route_kernel(const float* __restrict__ score_in, long long n_experts,
+                                 long long top_k, long long n_group, long long topk_group,
+                                 int sigmoid_score, int renorm, int* __restrict__ sel_expert,
+                                 float* __restrict__ sel_weight) {
+  // shared 布局：score 副本（可修改，n_experts float）+ order（n_experts int）+
+  // eligible（n_experts char）+ group_score（n_group float）。extern shared 只保证
+  // 基础对齐，这里从字节基址手动对齐每个区段，避免 int/char 指针 misaligned。
+  extern __shared__ unsigned char sh_raw[];
+  float* s = (float*)sh_raw;                                   // n_experts
+  unsigned char* p_order = sh_raw + ((n_experts * (long long)sizeof(float) + 3) & ~3LL);
+  int* order = (int*)p_order;                                  // n_experts
+  unsigned char* p_elig = p_order + ((n_experts * (long long)sizeof(int) + 3) & ~3LL);
+  char* eligible = (char*)p_elig;                              // n_experts
+  unsigned char* p_grp = p_elig + ((n_experts * (long long)sizeof(char) + 3) & ~3LL);
+  float* group_score = (float*)p_grp;                          // n_group
+
+  const long long tid = threadIdx.x;
+
+  // 1) 打分（CPU 参考 ops.cpp:88-104：sigmoid 直接打分；softmax 先求 max 再
+  //    exp(l - max) 归一，与 CPU 的 exp(l-max)/sum 一致）。
+  for (long long e = tid; e < n_experts; e += blockDim.x) {
+    s[e] = sigmoid_score ? (1.0f / (1.0f + expf(-score_in[e]))) : score_in[e];
+  }
+  __syncthreads();
+  if (sigmoid_score == 0) {
+    // softmax：先求 max（稳定），再 exp(l - max)，再除以 sum。
+    __shared__ float red_max[kThreads];
+    float local_max = -INFINITY;
+    for (long long e = tid; e < n_experts; e += blockDim.x) local_max = fmaxf(local_max, s[e]);
+    red_max[tid] = local_max;
+    __syncthreads();
+    for (int st = blockDim.x / 2; st > 0; st >>= 1) {
+      if (tid < st) red_max[tid] = fmaxf(red_max[tid], red_max[tid + st]);
+      __syncthreads();
+    }
+    const float max_logit = red_max[0];
+    float sum = 0.0f;
+    for (long long e = tid; e < n_experts; e += blockDim.x) {
+      s[e] = expf(s[e] - max_logit);
+      sum += s[e];
+    }
+    __shared__ float red[kThreads];
+    red[tid] = sum;
+    __syncthreads();
+    for (int st = blockDim.x / 2; st > 0; st >>= 1) {
+      if (tid < st) red[tid] += red[tid + st];
+      __syncthreads();
+    }
+    if (red[0] > 0.0f) {
+      for (long long e = tid; e < n_experts; e += blockDim.x) s[e] /= red[0];
+    }
+  }
+  __syncthreads();
+
+  // 2) group 约束（ops.cpp:112-137）
+  for (long long e = tid; e < n_experts; e += blockDim.x) eligible[e] = 1;
+  __syncthreads();
+  if (n_group > 0 && topk_group > 0 && n_group <= n_experts && n_experts % n_group == 0 &&
+      topk_group <= n_group) {
+    const long long group_size = n_experts / n_group;
+    // 组内 top-2 之和（组大小 < 2 取全部）
+    for (long long g = tid; g < n_group; g += blockDim.x) {
+      float best = -INFINITY, second = -INFINITY;
+      for (long long i = 0; i < group_size; ++i) {
+        const float v = s[g * group_size + i];
+        if (v > best) {
+          second = best;
+          best = v;
+        } else if (v > second) {
+          second = v;
+        }
+      }
+      group_score[g] = (group_size >= 2) ? (best + second) : best;
+    }
+    __syncthreads();
+    // 组序稳定排序：分数降序、同分小组号升序（O(n_group^2) 插入排序；n_group<=256 可接受）
+    if (tid == 0) {
+      int ord[256];
+      for (long long g = 0; g < n_group; ++g) ord[g] = (int)g;
+      for (long long a = 1; a < n_group; ++a) {
+        for (long long b = a; b > 0; --b) {
+          const int ia = ord[b], ib = ord[b - 1];
+          const bool swap = group_score[ia] > group_score[ib] ||
+                            (group_score[ia] == group_score[ib] && ia < ib);
+          if (!swap) break;
+          ord[b] = ib;
+          ord[b - 1] = ia;
+        }
+      }
+      // 保留前 topk_group 个组
+      for (long long g = 0; g < n_group; ++g) group_score[g] = -INFINITY;
+      for (long long i = 0; i < topk_group && i < n_group; ++i) group_score[ord[i]] = 0.0f;
+    }
+    __syncthreads();
+    for (long long g = tid; g < n_group; g += blockDim.x) {
+      if (group_score[g] < 0.0f) {
+        for (long long i = 0; i < group_size; ++i) eligible[g * group_size + i] = 0;
+      }
+    }
+  }
+  __syncthreads();
+
+  // 3) 稳定排序：分数降序、同分 expert 升序（ops.cpp:140-144 stable_sort 语义）
+  for (long long e = tid; e < n_experts; e += blockDim.x) order[e] = (int)e;
+  __syncthreads();
+  if (tid == 0) {
+    // O(n^2) 选择排序（n_experts<=4096 时最坏 16M 次比较，可接受；正确性优先）
+    for (long long a = 0; a < n_experts; ++a) {
+      long long best_i = a;
+      for (long long b = a + 1; b < n_experts; ++b) {
+        const int ea = order[best_i], eb = order[b];
+        if (s[eb] > s[ea] || (s[eb] == s[ea] && eb < ea)) best_i = b;
+      }
+      const int tmp = order[a];
+      order[a] = order[best_i];
+      order[best_i] = tmp;
+    }
+  }
+  __syncthreads();
+
+  // 4) top-k（eligible 过滤）+ renormalize（ops.cpp:147-165）
+  if (tid == 0) {
+    long long count = 0;
+    for (long long i = 0; i < n_experts && count < top_k; ++i) {
+      const int e = order[i];
+      if (!eligible[e]) continue;
+      sel_expert[count] = e;
+      sel_weight[count] = s[e];
+      ++count;
+    }
+    if (renorm && count > 0) {
+      float sum = 0.0f;
+      for (long long i = 0; i < count; ++i) sum += sel_weight[i];
+      if (sum > 0.0f) {
+        for (long long i = 0; i < count; ++i) sel_weight[i] /= sum;
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// QSA indexer block 选择（ops.cpp:167-220）
+// q_heads: [index_heads, index_dim]；k_cache: [n_pos, index_dim]；
+// 输出 selected_blocks（升序）与 count。center_block 恒选；budget=max(1, block_budget)。
+// 每 block 一个候选块；块内位置顺序循环；分数=块内最大 q·k。
+// ---------------------------------------------------------------------------
+
+__global__ void qsa_block_scores_kernel(const float* __restrict__ q_heads,
+                                        const float* __restrict__ k_cache, long long n_pos,
+                                        long long center_pos, long long index_heads,
+                                        long long index_dim, long long block, float* __restrict__ scores) {
+  const long long b = (long long)blockIdx.x;
+  const long long begin = b * block;
+  const long long end = min(min((b + 1) * block, n_pos), center_pos + 1);
+  float best = -INFINITY;
+  for (long long pos = begin; pos < end; ++pos) {
+    const float* k = k_cache + pos * index_dim;
+    float s = 0.0f;
+    for (long long h = 0; h < index_heads; ++h) {
+      const float* q = q_heads + h * index_dim;
+      for (long long d = 0; d < index_dim; ++d) s += q[d] * k[d];
+    }
+    if (s > best) best = s;
+  }
+  scores[b] = best;
+}
+
+// 单 block 路由：稳定排序（分数降序、同分块号升序）→ 选 budget 个（center 恒选）→ 升序输出。
+__global__ void qsa_pick_kernel(const float* __restrict__ scores, long long n_blocks,
+                                long long center_block, long long budget, int* __restrict__ picked,
+                                long long* __restrict__ out_count) {
+  extern __shared__ int pick_sh[];  // n_blocks 个 int（order）
+  int* order = pick_sh;
+  const long long tid = threadIdx.x;
+
+  for (long long b = tid; b < n_blocks; b += blockDim.x) order[b] = (int)b;
+  __syncthreads();
+  if (tid == 0) {
+    // 选择排序（O(n^2)，n_blocks ≤ 512 时可接受；正确性优先）
+    for (long long a = 0; a < n_blocks; ++a) {
+      long long best_i = a;
+      for (long long b2 = a + 1; b2 < n_blocks; ++b2) {
+        const int ba = order[best_i], bb = order[b2];
+        if (scores[bb] > scores[ba] || (scores[bb] == scores[ba] && bb < ba)) best_i = b2;
+      }
+      const int tmp = order[a];
+      order[a] = order[best_i];
+      order[best_i] = tmp;
+    }
+  }
+  __syncthreads();
+  for (long long b = tid; b < n_blocks; b += blockDim.x) picked[b] = 0;
+  __syncthreads();
+  if (tid == 0) {
+    picked[center_block] = 1;
+    long long count = 1;
+    for (long long i = 0; i < n_blocks && count < budget; ++i) {
+      const int b = order[i];
+      if (picked[b]) continue;
+      picked[b] = 1;
+      ++count;
+    }
+  }
+  __syncthreads();
+  if (tid == 0) {
+    long long c = 0;
+    for (long long b = 0; b < n_blocks; ++b) {
+      if (picked[b]) ++c;
+    }
+    *out_count = c;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// HC read（hyper_connection.cpp:42-100；offset=1，unit_offset=true）
+// xn = xs / rms * (offset + norm)；lo = silu(down·xn / n)；gate = sigmoid(up·lo)；
+// mixed = (1/n) Σ_c gate * xn。
+// 每 block 一行（c 或 lo 行或 gate 行或 mixed 元素）；block 内顺序/树归约与 CPU 一致。
+// ---------------------------------------------------------------------------
+
+// HC read 拆为 4 个顺序 kernel（xn -> lo -> gate -> mixed），每个 kernel 结束
+// 隐式全设备同步，避免单 kernel 内跨 block 读写未初始化缓冲的 data race。
+// 正确性优先；性能调优推后到 M3。
+__global__ void hc_xn_kernel(const float* __restrict__ xs, const float* __restrict__ norm,
+                             long long streams, long long hidden, float offset, float eps,
+                             float* __restrict__ xn_buf) {
+  const long long c = (long long)blockIdx.x;
+  if (c >= streams) return;
+  const float* x = xs + c * hidden;
+  const float* g = norm + c * hidden;
+  float sum = 0.0f;
+  for (long long d = threadIdx.x; d < hidden; d += blockDim.x) sum += x[d] * x[d];
+  __shared__ float red[kThreads];
+  red[threadIdx.x] = sum;
+  __syncthreads();
+  for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+    if (threadIdx.x < s) red[threadIdx.x] += red[threadIdx.x + s];
+    __syncthreads();
+  }
+  const float inv = 1.0f / sqrtf(red[0] / (float)hidden + eps);
+  float* dst = xn_buf + c * hidden;
+  for (long long d = threadIdx.x; d < hidden; d += blockDim.x) dst[d] = x[d] * inv * (offset + g[d]);
+}
+
+__global__ void hc_lo_kernel(const float* __restrict__ down, long long streams, long long hidden,
+                             long long lowrank, float* __restrict__ xn_buf,
+                             float* __restrict__ lo_buf) {
+  const long long r = (long long)blockIdx.x;
+  if (r >= lowrank) return;
+  const long long width = streams * hidden;
+  const float* row = down + r * width;
+  float acc = 0.0f;
+  for (long long i = threadIdx.x; i < width; i += blockDim.x) acc += row[i] * xn_buf[i];
+  __shared__ float red[kThreads];
+  red[threadIdx.x] = acc;
+  __syncthreads();
+  for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+    if (threadIdx.x < s) red[threadIdx.x] += red[threadIdx.x + s];
+    __syncthreads();
+  }
+  const float v = red[0] / (float)streams;
+  if (threadIdx.x == 0) lo_buf[r] = v / (1.0f + expf(-v));
+}
+
+__global__ void hc_gate_kernel(const float* __restrict__ up, long long streams, long long hidden,
+                               long long lowrank, float* __restrict__ lo_buf,
+                               float* __restrict__ gate_buf) {
+  const long long i = (long long)blockIdx.x;
+  const long long width = streams * hidden;
+  if (i >= width) return;
+  const float* row = up + i * lowrank;
+  float acc = 0.0f;
+  for (long long r = threadIdx.x; r < lowrank; r += blockDim.x) acc += row[r] * lo_buf[r];
+  __shared__ float red[kThreads];
+  red[threadIdx.x] = acc;
+  __syncthreads();
+  for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+    if (threadIdx.x < s) red[threadIdx.x] += red[threadIdx.x + s];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) gate_buf[i] = 1.0f / (1.0f + expf(-red[0]));
+}
+
+__global__ void hc_mixed_kernel(long long streams, long long hidden, float* __restrict__ gate_buf,
+                                float* __restrict__ xn_buf, float* __restrict__ mixed) {
+  const long long d = (long long)blockIdx.x;
+  if (d >= hidden) return;
+  float acc = 0.0f;
+  for (long long c = 0; c < streams; ++c) {
+    acc += gate_buf[c * hidden + d] * xn_buf[c * hidden + d];
+  }
+  mixed[d] = acc / (float)streams;
+}
+
+// ---------------------------------------------------------------------------
+// HC inject（hyper_connection.cpp:96-101）：inject[c] = 2 * sigmoid((inject_row_c · xn) / n)。
+// inject_rows 形状 [streams, width]（width = streams*hidden），xn 为 hc_xn_kernel 的产物。
+// 每 block 一个流 c；block 内顺序/树归约与 CPU 一致。必须在 hc_xn_kernel 之后启动
+// （读 xn_buf），由 hc_read_launch 统一排序。
+// ---------------------------------------------------------------------------
+
+__global__ void hc_inject_kernel(const float* __restrict__ inject_rows, long long streams,
+                                 long long hidden, float* __restrict__ xn_buf,
+                                 float* __restrict__ inject_out) {
+  const long long c = (long long)blockIdx.x;
+  if (c >= streams) return;
+  const long long width = streams * hidden;
+  const float* row = inject_rows + c * width;
+  float acc = 0.0f;
+  for (long long i = threadIdx.x; i < width; i += blockDim.x) acc += row[i] * xn_buf[i];
+  __shared__ float red[kThreads];
+  red[threadIdx.x] = acc;
+  __syncthreads();
+  for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+    if (threadIdx.x < s) red[threadIdx.x] += red[threadIdx.x + s];
+    __syncthreads();
+  }
+  const float v = red[0] / (float)streams;
+  if (threadIdx.x == 0) inject_out[c] = 2.0f / (1.0f + expf(-v));
+}
+
+// inject_rows 为 null 时跳过 inject 阶段（与 CPU 参考的 inject_rows != nullptr 条件一致）。
+static void hc_read_launch(const float* xs, const float* norm, const float* down,
+                           const float* up, const float* inject_rows, long long streams,
+                           long long hidden, long long lowrank, float offset, float eps,
+                           float* mixed, float* xn_buf, float* lo_buf, float* gate_buf,
+                           float* inject_out, cudaStream_t s) {
+  hc_xn_kernel<<<(int)streams, kThreads, 0, s>>>(xs, norm, streams, hidden, offset, eps, xn_buf);
+  ck(cudaGetLastError(), "hc_xn launch");
+  hc_lo_kernel<<<(int)lowrank, kThreads, 0, s>>>(down, streams, hidden, lowrank, xn_buf, lo_buf);
+  ck(cudaGetLastError(), "hc_lo launch");
+  hc_gate_kernel<<<(int)(streams * hidden), kThreads, 0, s>>>(up, streams, hidden, lowrank, lo_buf,
+                                                              gate_buf);
+  ck(cudaGetLastError(), "hc_gate launch");
+  hc_mixed_kernel<<<(int)hidden, kThreads, 0, s>>>(streams, hidden, gate_buf, xn_buf, mixed);
+  ck(cudaGetLastError(), "hc_mixed launch");
+  if (inject_rows != nullptr && inject_out != nullptr) {
+    hc_inject_kernel<<<(int)streams, kThreads, 0, s>>>(inject_rows, streams, hidden, xn_buf,
+                                                       inject_out);
+    ck(cudaGetLastError(), "hc_inject launch");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// HC write（hyper_connection.cpp:103-116）：stack[c,d] += y[d]*inject[c]
+// ---------------------------------------------------------------------------
+
+__global__ void hc_write_kernel(float* __restrict__ stack, const float* __restrict__ y,
+                                const float* __restrict__ inject, long long streams,
+                                long long hidden) {
+  const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= streams * hidden) return;
+  const long long c = idx / hidden;
+  const long long d = idx % hidden;
+  stack[idx] += y[d] * inject[c];
+}
+
+// ---------------------------------------------------------------------------
+// embedding / final norm / lm_head
+// ---------------------------------------------------------------------------
+
+__global__ void embedding_lookup_kernel(const float* __restrict__ tok_emb,
+                                        const int* __restrict__ tokens, long long n,
+                                        long long vocab, long long hidden, float* __restrict__ out) {
+  const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= n * hidden) return;
+  const long long t = idx / hidden;
+  const long long d = idx % hidden;
+  const int tok = tokens[t];
+  if (tok < 0 || tok >= vocab) {
+    out[idx] = 0.0f;
+    return;
+  }
+  out[idx] = tok_emb[(long long)tok * hidden + d];
+}
+
+__global__ void final_norm_kernel(const float* __restrict__ x, const float* __restrict__ norm,
+                                  long long hidden, float eps, float* __restrict__ y) {
+  float sum = 0.0f;
+  for (long long i = threadIdx.x; i < hidden; i += blockDim.x) sum += x[i] * x[i];
+  __shared__ float red[kThreads];
+  red[threadIdx.x] = sum;
+  __syncthreads();
+  for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+    if (threadIdx.x < s) red[threadIdx.x] += red[threadIdx.x + s];
+    __syncthreads();
+  }
+  const float inv = 1.0f / sqrtf(red[0] / (float)hidden + eps);
+  for (long long i = threadIdx.x; i < hidden; i += blockDim.x) y[i] = x[i] * inv * norm[i];
+}
+
+__global__ void lm_head_kernel(const float* __restrict__ hidden, const float* __restrict__ lm,
+                               long long vocab, long long hidden_dim, float* __restrict__ logits) {
+  const long long r = (long long)blockIdx.x;
+  if (r >= vocab) return;
+  const float* row = lm + r * hidden_dim;
+  float acc = 0.0f;
+  for (long long c = threadIdx.x; c < hidden_dim; c += blockDim.x) acc += row[c] * hidden[c];
+  __shared__ float red[kThreads];
+  red[threadIdx.x] = acc;
+  __syncthreads();
+  for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+    if (threadIdx.x < s) red[threadIdx.x] += red[threadIdx.x + s];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) logits[r] = red[0];
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// QSA block 选择（公共 API；依赖上方匿名 namespace 的 qsa_block_scores_kernel /
+// qsa_pick_kernel）。
+// ---------------------------------------------------------------------------
+
+void gpu_qsa_select_blocks(const float* q_heads, const float* k_cache, std::int64_t n_pos,
+                           std::int64_t position, std::int64_t index_heads, std::int64_t index_dim,
+                           std::int64_t compress_ratio, std::int64_t block_budget,
+                           float* scores, int* picked, std::int64_t* out_count, void* stream) {
+  if (n_pos <= 0 || index_heads <= 0 || index_dim <= 0 || compress_ratio <= 0) {
+    throw Error(Error::Code::InvalidArgument, "gpu_qsa_select_blocks: invalid geometry");
+  }
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  // center_pos 与 CPU 参考一致：position >= n_pos 时钳到 n_pos-1（ops.cpp:175）。
+  long long center_pos = position;
+  if (center_pos >= n_pos) center_pos = n_pos - 1;
+  const long long center_block = center_pos / compress_ratio;
+  const long long n_blocks = center_block + 1;
+  const long long budget = block_budget > 0 ? block_budget : 1;
+  // 分数 kernel：grid = n_blocks（每 block 一个候选块）。
+  qsa_block_scores_kernel<<<(int)n_blocks, kThreads, 0, s>>>(
+      q_heads, k_cache, (long long)n_pos, center_pos, (long long)index_heads,
+      (long long)index_dim, compress_ratio, scores);
+  ck(cudaGetLastError(), "gpu_qsa_select_blocks scores launch");
+  // 路由 kernel：单 block；shared = n_blocks 个 int（order）。
+  qsa_pick_kernel<<<1, kThreads, (std::size_t)n_blocks * sizeof(int), s>>>(
+      scores, n_blocks, center_block, budget, picked, (long long*)out_count);
+  ck(cudaGetLastError(), "gpu_qsa_select_blocks pick launch");
+}
+
+// ---------------------------------------------------------------------------
+// 公共 API
+// ---------------------------------------------------------------------------
+
+void gpu_sigmoid(const float* x, float* y, std::int64_t n, void* stream) {
+  if (n <= 0) throw Error(Error::Code::InvalidArgument, "gpu_sigmoid: n must be > 0");
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const int grid = (int)((n + kThreads - 1) / kThreads);
+  sigmoid_kernel<<<grid, kThreads, 0, s>>>(x, y, (long long)n);
+  ck(cudaGetLastError(), "gpu_sigmoid launch");
+}
+
+void gpu_silu(const float* x, float* y, std::int64_t n, void* stream) {
+  if (n <= 0) throw Error(Error::Code::InvalidArgument, "gpu_silu: n must be > 0");
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const int grid = (int)((n + kThreads - 1) / kThreads);
+  silu_kernel<<<grid, kThreads, 0, s>>>(x, y, (long long)n);
+  ck(cudaGetLastError(), "gpu_silu launch");
+}
+
+void gpu_softplus(const float* x, float* y, std::int64_t n, void* stream) {
+  if (n <= 0) throw Error(Error::Code::InvalidArgument, "gpu_softplus: n must be > 0");
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const int grid = (int)((n + kThreads - 1) / kThreads);
+  softplus_kernel<<<grid, kThreads, 0, s>>>(x, y, (long long)n);
+  ck(cudaGetLastError(), "gpu_softplus launch");
+}
+
+void gpu_rmsnorm(const float* x, const float* weight, std::int64_t rows, std::int64_t cols,
+                 float eps, float* y, void* stream) {
+  if (rows <= 0 || cols <= 0) throw Error(Error::Code::InvalidArgument, "gpu_rmsnorm: rows/cols must be > 0");
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  rmsnorm_kernel<<<(int)rows, kThreads, 0, s>>>(x, weight, (long long)rows, (long long)cols, eps, y);
+  ck(cudaGetLastError(), "gpu_rmsnorm launch");
+}
+
+void gpu_l2norm_scaled(float* v, std::int64_t rows, std::int64_t cols, float eps, float scale,
+                       void* stream) {
+  if (rows <= 0 || cols <= 0) throw Error(Error::Code::InvalidArgument, "gpu_l2norm_scaled: rows/cols must be > 0");
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  l2norm_kernel<<<(int)rows, kThreads, 0, s>>>(v, (long long)rows, (long long)cols, eps, scale);
+  ck(cudaGetLastError(), "gpu_l2norm_scaled launch");
+}
+
+void gpu_rope_partial_neox(float* q, float* k, std::int64_t q_rows, std::int64_t k_rows,
+                           std::int64_t head_dim, std::int64_t rotary_dim, float theta,
+                           std::int64_t position, void* stream) {
+  if (q_rows < 0 || k_rows < 0 || head_dim <= 0 || rotary_dim < 2 || rotary_dim > head_dim) {
+    throw Error(Error::Code::InvalidArgument, "gpu_rope_partial_neox: invalid geometry");
+  }
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const long long total = q_rows + k_rows;
+  const int grid = (int)((total + kThreads - 1) / kThreads);
+  rope_kernel<<<grid, kThreads, 0, s>>>(q, k, (long long)q_rows, (long long)k_rows,
+                                        (long long)head_dim, (long long)rotary_dim, theta,
+                                        (long long)position);
+  ck(cudaGetLastError(), "gpu_rope_partial_neox launch");
+}
+
+void gpu_causal_conv1d_silu(const float* x, const float* w, const float* bias, std::int64_t ch,
+                            std::int64_t conv_ch, std::int64_t hist, float* y, void* stream) {
+  // kernel 内 K 固定为 4：j=0..2 取历史、j=3 取当前 token，因此历史长度必须恰好为 3。
+  // hist<3 会让 j<3 分支读到负偏移（越界），hist>3 会静默丢掉较新的历史步。
+  if (ch <= 0 || conv_ch <= 0 || hist != 3) {
+    throw Error(Error::Code::InvalidArgument,
+                "gpu_causal_conv1d_silu: invalid geometry (kernel K=4 requires hist==3)");
+  }
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const long long total = ch * conv_ch;
+  const int grid = (int)((total + kThreads - 1) / kThreads);
+  conv1d_silu_kernel<<<grid, kThreads, 0, s>>>(x, w, bias, (long long)ch, (long long)conv_ch,
+                                               (long long)hist, y);
+  ck(cudaGetLastError(), "gpu_causal_conv1d_silu launch");
+}
+
+void gpu_gdn_gate(const float* ba, const float* a_log, const float* dt_bias, std::int64_t v_heads,
+                  float* alpha_out, float* beta_out, void* stream) {
+  if (v_heads <= 0) throw Error(Error::Code::InvalidArgument, "gpu_gdn_gate: v_heads must be > 0");
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const int grid = (int)((v_heads + kThreads - 1) / kThreads);
+  gdn_gate_kernel<<<grid, kThreads, 0, s>>>(ba, a_log, dt_bias, (long long)v_heads, alpha_out,
+                                            beta_out);
+  ck(cudaGetLastError(), "gpu_gdn_gate launch");
+}
+
+void gpu_gdn_state_step(const float* q, const float* k, const float* v, const float* alpha,
+                        const float* beta, float* ssm, std::int64_t v_heads, std::int64_t hd_v,
+                        std::int64_t hd_k, float* out, void* stream) {
+  if (v_heads <= 0 || hd_v <= 0 || hd_k <= 0) {
+    throw Error(Error::Code::InvalidArgument, "gpu_gdn_state_step: invalid geometry");
+  }
+  if (hd_v > kThreads) {
+    throw Error(Error::Code::InvalidArgument, "gpu_gdn_state_step: hd_v must be <= 256");
+  }
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  gdn_state_kernel<<<(int)v_heads, (int)hd_v, 0, s>>>(q, k, v, alpha, beta, ssm, (long long)v_heads,
+                                                      (long long)hd_v, (long long)hd_k, out);
+  ck(cudaGetLastError(), "gpu_gdn_state_step launch");
+}
+
+void gpu_gdn_out_norm(const float* v_out, const float* z, const float* ssm_norm,
+                      std::int64_t v_heads, std::int64_t hd_v, float eps, float* y, void* stream) {
+  if (v_heads <= 0 || hd_v <= 0) {
+    throw Error(Error::Code::InvalidArgument, "gpu_gdn_out_norm: invalid geometry");
+  }
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  gdn_out_norm_kernel<<<(int)v_heads, kThreads, 0, s>>>(v_out, z, ssm_norm, (long long)v_heads,
+                                                        (long long)hd_v, eps, y);
+  ck(cudaGetLastError(), "gpu_gdn_out_norm launch");
+}
+
+void gpu_full_attn(const float* q, const float* keys, const float* values, std::int64_t n_pos,
+                   std::int64_t n_heads, std::int64_t n_kv_heads, std::int64_t head_dim, float* out,
+                   const float* gate, float* y, const unsigned char* pos_mask, void* stream) {
+  if (n_pos <= 0 || n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 ||
+      n_heads % n_kv_heads != 0) {
+    throw Error(Error::Code::InvalidArgument, "gpu_full_attn: invalid geometry");
+  }
+  if (head_dim > kThreads) {
+    throw Error(Error::Code::InvalidArgument, "gpu_full_attn: head_dim must be <= 256");
+  }
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  full_attn_kernel<<<(int)n_heads, (int)head_dim, 0, s>>>(
+      q, keys, values, (long long)n_pos, (long long)n_heads, (long long)n_kv_heads,
+      (long long)head_dim, pos_mask, out, gate, y);
+  ck(cudaGetLastError(), "gpu_full_attn launch");
+}
+
+void gpu_moe_route(const float* router_logits, std::int64_t n_experts, std::int64_t top_k,
+                   bool sigmoid_score, std::int64_t n_group, std::int64_t topk_group, bool renorm,
+                   std::int32_t* sel_expert, float* sel_weight, void* stream) {
+  // moe_route_kernel 的组约束分支用栈上 `int ord[256]` 做组号插入排序，
+  // 因此 n_group 不得超过 256（真实 qwen4exp bundle 无 group 键，走直接 top-k）。
+  if (n_experts <= 0 || top_k <= 0 || n_experts > 4096 || n_group > 256) {
+    throw Error(Error::Code::InvalidArgument,
+                "gpu_moe_route: invalid geometry (n_experts<=4096, n_group<=256)");
+  }
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  // （打分与归一都在路由 kernel 内完成，见 moe_route_kernel 注释；无需单独打分 kernel。）
+  // 路由 kernel：单 block；shared = score 副本 + order + eligible + group_score
+  // （每区段按 4 字节对齐，与 moe_route_kernel 内布局一致）
+  const auto align4 = [](std::size_t x) { return (x + 3) & ~std::size_t(3); };
+  const std::size_t sh_bytes =
+      align4((std::size_t)n_experts * 4) + align4((std::size_t)n_experts * 4) +
+      align4((std::size_t)n_experts) + align4((std::size_t)(n_group > 0 ? n_group : 1) * 4);
+  moe_route_kernel<<<1, kThreads, sh_bytes, s>>>(
+      router_logits, (long long)n_experts, (long long)top_k, (long long)n_group,
+      (long long)topk_group, sigmoid_score ? 1 : 0, renorm ? 1 : 0, sel_expert, sel_weight);
+  ck(cudaGetLastError(), "gpu_moe_route route launch");
+}
+
+void gpu_hc_read(const float* xs, const float* norm, const float* up, const float* down,
+                 const float* inject_rows, std::int64_t streams, std::int64_t hidden,
+                 std::int64_t lowrank, float offset, float eps, float* mixed,
+                 float* inject_out, void* stream) {
+  if (streams <= 0 || hidden <= 0 || lowrank <= 0) {
+    throw Error(Error::Code::InvalidArgument, "gpu_hc_read: invalid geometry");
+  }
+  if (inject_out != nullptr && inject_rows == nullptr) {
+    throw Error(Error::Code::InvalidArgument,
+                "gpu_hc_read: inject_out requires inject_rows");
+  }
+  const long long width = streams * hidden;
+  // 简单正确性优先：内部一次性 device 缓冲（cudaMalloc + cudaFree 同步语义）。
+  // 需要复用缓冲的调用方走 gpu_hc_read_with_scratch，避免每次 cudaMalloc/cudaFree。
+  float* xn_buf = nullptr;
+  float* lo_buf = nullptr;
+  float* gate_buf = nullptr;
+  ck(cudaMalloc(&xn_buf, (std::size_t)width * sizeof(float)), "gpu_hc_read alloc xn");
+  ck(cudaMalloc(&lo_buf, (std::size_t)lowrank * sizeof(float)), "gpu_hc_read alloc lo");
+  ck(cudaMalloc(&gate_buf, (std::size_t)width * sizeof(float)), "gpu_hc_read alloc gate");
+  hc_read_launch(xs, norm, down, up, inject_rows, (long long)streams, (long long)hidden,
+                 (long long)lowrank, offset, eps, mixed, xn_buf, lo_buf, gate_buf, inject_out,
+                 reinterpret_cast<cudaStream_t>(stream));
+  // 注意：cudaFree 会同步整个设备（含 stream 上的内核），因此这里释放是安全的；
+  // 但会强制同步；循环调用的调用方应改用 gpu_hc_read_with_scratch 复用缓冲。
+  ck(cudaFree(xn_buf), "gpu_hc_read free xn");
+  ck(cudaFree(lo_buf), "gpu_hc_read free lo");
+  ck(cudaFree(gate_buf), "gpu_hc_read free gate");
+}
+
+void gpu_hc_read_with_scratch(const float* xs, const float* norm, const float* up,
+                              const float* down, const float* inject_rows, std::int64_t streams,
+                              std::int64_t hidden, std::int64_t lowrank, float offset, float eps,
+                              float* mixed, float* xn_buf, float* lo_buf, float* gate_buf,
+                              float* inject_out, void* stream) {
+  if (streams <= 0 || hidden <= 0 || lowrank <= 0) {
+    throw Error(Error::Code::InvalidArgument, "gpu_hc_read_with_scratch: invalid geometry");
+  }
+  if (inject_out != nullptr && inject_rows == nullptr) {
+    throw Error(Error::Code::InvalidArgument,
+                "gpu_hc_read_with_scratch: inject_out requires inject_rows");
+  }
+  hc_read_launch(xs, norm, down, up, inject_rows, (long long)streams, (long long)hidden,
+                 (long long)lowrank, offset, eps, mixed, xn_buf, lo_buf, gate_buf, inject_out,
+                 reinterpret_cast<cudaStream_t>(stream));
+}
+
+void gpu_hc_write(float* stack, const float* y, const float* inject, std::int64_t streams,
+                  std::int64_t hidden, void* stream) {
+  if (streams <= 0 || hidden <= 0) {
+    throw Error(Error::Code::InvalidArgument, "gpu_hc_write: invalid geometry");
+  }
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const long long total = streams * hidden;
+  const int grid = (int)((total + kThreads - 1) / kThreads);
+  hc_write_kernel<<<grid, kThreads, 0, s>>>(stack, y, inject, (long long)streams,
+                                            (long long)hidden);
+  ck(cudaGetLastError(), "gpu_hc_write launch");
+}
+
+void gpu_embedding_lookup(const float* tok_emb, const int32_t* tokens, std::int64_t n,
+                          std::int64_t vocab, std::int64_t hidden, float* out, void* stream) {
+  if (n <= 0 || vocab <= 0 || hidden <= 0) {
+    throw Error(Error::Code::InvalidArgument, "gpu_embedding_lookup: invalid geometry");
+  }
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const long long total = n * hidden;
+  const int grid = (int)((total + kThreads - 1) / kThreads);
+  embedding_lookup_kernel<<<grid, kThreads, 0, s>>>(tok_emb, tokens, (long long)n, (long long)vocab,
+                                                    (long long)hidden, out);
+  ck(cudaGetLastError(), "gpu_embedding_lookup launch");
+}
+
+void gpu_final_norm(const float* x, const float* norm, std::int64_t hidden, float eps, float* y,
+                    void* stream) {
+  if (hidden <= 0) throw Error(Error::Code::InvalidArgument, "gpu_final_norm: hidden must be > 0");
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  final_norm_kernel<<<1, kThreads, 0, s>>>(x, norm, (long long)hidden, eps, y);
+  ck(cudaGetLastError(), "gpu_final_norm launch");
+}
+
+void gpu_lm_head(const float* hidden, const float* lm, std::int64_t vocab, std::int64_t hidden_dim,
+                 float* logits, void* stream) {
+  if (vocab <= 0 || hidden_dim <= 0) {
+    throw Error(Error::Code::InvalidArgument, "gpu_lm_head: invalid geometry");
+  }
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  lm_head_kernel<<<(int)vocab, kThreads, 0, s>>>(hidden, lm, (long long)vocab, (long long)hidden_dim,
+                                                 logits);
+  ck(cudaGetLastError(), "gpu_lm_head launch");
+}
+
+}  // namespace pt10::kernels

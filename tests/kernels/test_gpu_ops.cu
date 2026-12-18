@@ -1,0 +1,2487 @@
+// SPDX-License-Identifier: Apache-2.0
+// tests/kernels/test_gpu_ops.cu — GPU 非 GEMV 算子 vs CPU 参考对拍（M2-2，owner: w-kernel2）。
+//
+// 数值门口径（看板 T-2）：
+//   - 每个 op 都与 CPU 参考对拍并报误差分布（mean/p50/p95/max）；默认不开
+//     fast math（-ffp-contract=off 由 CMake 传入）。CPU 参考有两类，不是全部同源：
+//     ① 直接调 src/model 导出的 CPU 函数（声明在 model.hpp，实现在 ops.cpp /
+//        hyper_connection.cpp）：sigmoid / silu / softplus / rmsnorm / l2norm_scaled /
+//        rope_partial_neox / compute_moe_route / select_indexer_blocks /
+//        hyper_connection_read_cpu / hyper_connection_write_cpu。
+//     ② 本文件内的同源转录（照抄 model.cpp / ops.cpp 的语义，用于 src/model 没有导出
+//        对应单算子的部分）：conv1d_silu / gdn_gate / gdn_state_step / gdn_out_norm /
+//        full_attn 本体 / embedding_lookup / lm_head，以及单层 mixer
+//        （GDN / FullAttn / MoE FFN，见 fused 命名空间）。这些转录里仍会调用 ① 的
+//        逐元素基元，只有归约与状态更新的结构是转录来的。
+//   - 逐元素/归约类 op 用 tiny 几何（hidden 32 / heads 2 / head_dim 8 / GDN v4/k2/hd4）；
+//     test_real_geometry_ops() 额外用真实几何（hidden 2048、head_dim 256、n_heads 16、
+//     n_kv_heads 2、HC 4/2048/256、GDN conv_kernel=4）跑随机张量对拍，验证 kernel 在
+//     大几何下的索引与归约正确性（不需要真实权重）。
+//   - 单层前向对拍的 CPU 参考是**本文件内照抄 model.cpp 语义的同源转录**
+//     （fused::cpu_gdn_mixer / fused::cpu_full_attn_mixer），不是 CpuReferenceModel：
+//     CpuReferenceModel 只暴露整模型 forward，gdn_step/full_attn_step 在匿名 namespace
+//     内不可见。语义正确性由 M2-1 的 test_real_weights 独立验证。
+//   - 真实 bundle 单层 gate（PT10_REAL_WEIGHTS=1）走 GgufWeightTable 流式解码，
+//     对真实 layer 0（GDN）与 layer 3（FullAttn+QSA）跑 GPU 算子路径 vs 同源转录参考；
+//     bundle 缺失或环境变量未设置时退出码 77（SKIP，与 CMake SKIP_RETURN_CODE 77 对齐）。
+//   - 逐位一致断言只用于「纯索引/选择」类输出（MoE 路由 expert id、QSA 选中块号），
+//     浮点输出一律用相对/绝对误差 + 误差分布。
+//
+// 运行：
+//   pt10_test_gpu_ops                # 合成权重（必跑）
+//   PT10_REAL_WEIGHTS=1 pt10_test_gpu_ops   # 追加真实 bundle 单层前向 gate
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "gpu_ops.hpp"
+#include "kernels.hpp"
+#include "model.hpp"
+#include "geom.hpp"
+#include "real_weights.hpp"
+#include "pt10/arch.hpp"
+#include "pt10/types.hpp"
+
+using namespace pt10;
+using namespace pt10::model;
+using namespace pt10::kernels;
+
+namespace {
+
+int g_fail = 0;
+
+#define CHECK(cond, ...)                                                             \
+  do {                                                                               \
+    if (!(cond)) {                                                                   \
+      std::printf("FAIL %s:%d: ", __FILE__, __LINE__);                               \
+      std::printf(__VA_ARGS__);                                                      \
+      std::printf("\n");                                                             \
+      ++g_fail;                                                                      \
+    }                                                                                \
+  } while (0)
+
+#define cuda_check(call, what)                                                       \
+  do {                                                                               \
+    cudaError_t e__ = (call);                                                        \
+    if (e__ != cudaSuccess) {                                                        \
+      std::printf("CUDA error %s: %s\n", (what), cudaGetErrorString(e__));           \
+      std::exit(2);                                                                  \
+    }                                                                                \
+  } while (0)
+
+template <typename T>
+T* dalloc_and_copy(const std::vector<T>& host) {
+  T* d = nullptr;
+  cuda_check(cudaMalloc(&d, host.size() * sizeof(T)), "cudaMalloc");
+  cuda_check(cudaMemcpy(d, host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice),
+             "cudaMemcpy H2D");
+  return d;
+}
+
+// ---------------------------------------------------------------------------
+// 误差分布工具（与 test_kernels.cu 的 ErrorStats 同构，独立实现避免跨文件依赖）
+// ---------------------------------------------------------------------------
+
+struct ErrorStats {
+  double mean = 0, p50 = 0, p95 = 0, max = 0;
+  std::size_t n = 0;
+};
+
+ErrorStats stats_of(std::vector<double> v) {
+  ErrorStats s;
+  if (v.empty()) return s;
+  std::sort(v.begin(), v.end());
+  s.n = v.size();
+  double sum = 0;
+  for (double x : v) sum += x;
+  s.mean = sum / (double)v.size();
+  s.p50 = v[v.size() / 2];
+  s.p95 = v[(std::size_t)((double)(v.size() - 1) * 0.95)];
+  s.max = v.back();
+  return s;
+}
+
+void print_stats(const char* label, const ErrorStats& s) {
+  std::printf("  %-28s n=%zu mean=%.3e p50=%.3e p95=%.3e max=%.3e\n", label, s.n, s.mean, s.p50,
+              s.p95, s.max);
+}
+
+// 相对误差分布：rel[i] = |gpu[i]-cpu[i]| / max(|cpu[i]|, 1e-12)
+ErrorStats rel_stats(const std::vector<float>& gpu, const std::vector<float>& cpu) {
+  std::vector<double> rel;
+  rel.reserve(gpu.size());
+  for (std::size_t i = 0; i < gpu.size(); ++i) {
+    const double g = gpu[i], c = cpu[i];
+    rel.push_back(std::fabs(g - c) / std::max(std::fabs(c), 1e-12));
+  }
+  return stats_of(rel);
+}
+
+// 绝对误差分布：abs[i] = |gpu[i]-cpu[i]|。用于近零元素的判据（相对误差在 c≈0 时
+// 会被 1e-12 分母放大成假象，必须配合绝对误差使用）。
+ErrorStats abs_stats(const std::vector<float>& gpu, const std::vector<float>& cpu) {
+  std::vector<double> a;
+  a.reserve(gpu.size());
+  for (std::size_t i = 0; i < gpu.size(); ++i) a.push_back(std::fabs((double)gpu[i] - cpu[i]));
+  return stats_of(a);
+}
+
+// 相对 + 绝对双判据：要求相对误差 ≤ rel_tol **且** 绝对误差 ≤ abs_tol。
+// 纯相对判据在参考值近零时不可用（分母 1e-12 会把 1e-7 的绝对误差放大成 1e5 的相对值）。
+void check_close_dual(const char* name, const std::vector<float>& gpu, const std::vector<float>& cpu,
+                      double rel_tol, double abs_tol) {
+  const ErrorStats st = rel_stats(gpu, cpu);
+  const ErrorStats sa = abs_stats(gpu, cpu);
+  std::printf("  %-28s rel n=%zu mean=%.3e p95=%.3e max=%.3e | abs max=%.3e\n", name, st.n,
+              st.mean, st.p95, st.max, sa.max);
+  CHECK(st.max <= rel_tol, "%s: max rel err %.3e > %.3e", name, st.max, rel_tol);
+  CHECK(sa.max <= abs_tol, "%s: max abs err %.3e > %.3e", name, sa.max, abs_tol);
+}
+
+// 纯相对误差上限断言。只适用于参考值量级 O(1) 的逐元素路径；参考值可能近零的
+// 场景（注意力输出、HC 加权和、GDN 输出等）必须用 check_close_dual。
+void check_close(const char* name, const std::vector<float>& gpu, const std::vector<float>& cpu,
+                 double tol) {
+  const ErrorStats st = rel_stats(gpu, cpu);
+  print_stats(name, st);
+  CHECK(st.max <= tol, "%s: max rel err %.3e > %.3e", name, st.max, tol);
+}
+
+// ---------------------------------------------------------------------------
+// 确定性合成输入（不依赖权重，逐 op 对拍用）
+// ---------------------------------------------------------------------------
+
+std::vector<float> uniform_f32(std::int64_t n, std::uint32_t seed) {
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  std::vector<float> v((std::size_t)n);
+  for (float& x : v) x = dist(rng);
+  return v;
+}
+
+std::vector<float> positive_f32(std::int64_t n, std::uint32_t seed) {
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<float> dist(0.05f, 2.0f);
+  std::vector<float> v((std::size_t)n);
+  for (float& x : v) x = dist(rng);
+  return v;
+}
+
+// ---------------------------------------------------------------------------
+// 1) 基础逐元素 / 归约算子
+// ---------------------------------------------------------------------------
+
+void test_elementwise() {
+  std::printf("[test] gpu_sigmoid / gpu_silu / gpu_softplus\n");
+  const std::vector<float> x = uniform_f32(1024, 11);
+  float* dx = dalloc_and_copy(x);
+  float* dy = nullptr;
+  cuda_check(cudaMalloc(&dy, x.size() * sizeof(float)), "alloc y");
+
+  gpu_sigmoid(dx, dy, (std::int64_t)x.size());
+  cuda_check(cudaDeviceSynchronize(), "sync sigmoid");
+  std::vector<float> gy(x.size()), cy(x.size());
+  cuda_check(cudaMemcpy(gy.data(), dy, x.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H");
+  for (std::size_t i = 0; i < x.size(); ++i) cy[i] = sigmoid_cpu(x[i]);
+  check_close("sigmoid", gy, cy, 1e-6);
+
+  gpu_silu(dx, dy, (std::int64_t)x.size());
+  cuda_check(cudaDeviceSynchronize(), "sync silu");
+  std::vector<float> gsy(x.size());
+  cuda_check(cudaMemcpy(gsy.data(), dy, x.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H");
+  std::vector<float> csy(x.size());
+  for (std::size_t i = 0; i < x.size(); ++i) csy[i] = silu_cpu(x[i]);
+  check_close("silu", gsy, csy, 1e-6);
+
+  gpu_softplus(dx, dy, (std::int64_t)x.size());
+  cuda_check(cudaDeviceSynchronize(), "sync softplus");
+  std::vector<float> gsp(x.size());
+  cuda_check(cudaMemcpy(gsp.data(), dy, x.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H");
+  std::vector<float> csp(x.size());
+  for (std::size_t i = 0; i < x.size(); ++i) csp[i] = softplus_cpu(x[i]);
+  check_close("softplus", gsp, csp, 1e-6);
+
+  cudaFree(dx);
+  cudaFree(dy);
+}
+
+void test_rmsnorm_l2norm() {
+  std::printf("[test] gpu_rmsnorm / gpu_l2norm_scaled\n");
+  const std::int64_t rows = 8, cols = 64;
+  const std::vector<float> x = uniform_f32(rows * cols, 21);
+  const std::vector<float> w = positive_f32(cols, 22);
+  float* dx = dalloc_and_copy(x);
+  float* dw = dalloc_and_copy(w);
+  float* dy = nullptr;
+  cuda_check(cudaMalloc(&dy, (std::size_t)rows * cols * sizeof(float)), "alloc y");
+
+  gpu_rmsnorm(dx, dw, rows, cols, 1e-6f, dy);
+  cuda_check(cudaDeviceSynchronize(), "sync rmsnorm");
+  std::vector<float> gy((std::size_t)rows * cols);
+  cuda_check(cudaMemcpy(gy.data(), dy, (std::size_t)rows * cols * sizeof(float),
+                        cudaMemcpyDeviceToHost),
+             "D2H");
+  std::vector<float> cy((std::size_t)rows * cols);
+  for (std::int64_t r = 0; r < rows; ++r) {
+    rmsnorm_cpu(x.data() + r * cols, w.data(), (std::uint32_t)cols, 1e-6f,
+                cy.data() + r * cols);
+  }
+  check_close("rmsnorm", gy, cy, 1e-6);
+
+  // L2 norm（就地）：q 用 scale=1/sqrt(hd)，k 用 scale=1.0
+  {
+    std::vector<float> v = uniform_f32(rows * cols, 23);
+    float* dv = dalloc_and_copy(v);
+    const float scale = 1.0f / std::sqrt(64.0f);
+    gpu_l2norm_scaled(dv, rows, cols, 1e-6f, scale);
+    cuda_check(cudaDeviceSynchronize(), "sync l2norm");
+    std::vector<float> gv((std::size_t)rows * cols);
+    cuda_check(cudaMemcpy(gv.data(), dv, (std::size_t)rows * cols * sizeof(float),
+                          cudaMemcpyDeviceToHost),
+               "D2H");
+    std::vector<float> cv = v;
+    for (std::int64_t r = 0; r < rows; ++r) {
+      l2norm_scaled_cpu(cv.data() + r * cols, (std::uint32_t)cols, 1e-6f, scale);
+    }
+    check_close("l2norm q-scale", gv, cv, 1e-6);
+    cudaFree(dv);
+  }
+  cudaFree(dx);
+  cudaFree(dw);
+  cudaFree(dy);
+}
+
+void test_rope() {
+  std::printf("[test] gpu_rope_partial_neox\n");
+  // tiny：head_dim=8, rotary_dim=4（与 synthetic Profile 一致）
+  const std::int64_t q_rows = 2, k_rows = 1, head_dim = 8, rotary_dim = 4;
+  std::vector<float> q = uniform_f32(q_rows * head_dim, 31);
+  std::vector<float> k = uniform_f32(k_rows * head_dim, 32);
+  float* dq = dalloc_and_copy(q);
+  float* dk = dalloc_and_copy(k);
+  gpu_rope_partial_neox(dq, dk, q_rows, k_rows, head_dim, rotary_dim, 1.0e4f, 5, nullptr);
+  cuda_check(cudaDeviceSynchronize(), "sync rope");
+  std::vector<float> gq((std::size_t)q_rows * head_dim), gk((std::size_t)k_rows * head_dim);
+  cuda_check(cudaMemcpy(gq.data(), dq, (std::size_t)q_rows * head_dim * sizeof(float),
+                        cudaMemcpyDeviceToHost),
+             "D2H q");
+  cuda_check(cudaMemcpy(gk.data(), dk, (std::size_t)k_rows * head_dim * sizeof(float),
+                        cudaMemcpyDeviceToHost),
+             "D2H k");
+  std::vector<float> cq = q, ck2 = k;
+  for (std::int64_t r = 0; r < q_rows; ++r) {
+    rope_partial_neox_cpu(cq.data() + r * head_dim, (std::uint32_t)head_dim,
+                          (std::uint32_t)rotary_dim, 1.0e4f, 5);
+  }
+  for (std::int64_t r = 0; r < k_rows; ++r) {
+    rope_partial_neox_cpu(ck2.data() + r * head_dim, (std::uint32_t)head_dim,
+                          (std::uint32_t)rotary_dim, 1.0e4f, 5);
+  }
+  check_close("rope q", gq, cq, 1e-6);
+  check_close("rope k", gk, ck2, 1e-6);
+  cudaFree(dq);
+  cudaFree(dk);
+}
+
+// ---------------------------------------------------------------------------
+// 2) conv1d + GDN
+// ---------------------------------------------------------------------------
+
+void test_conv1d_silu() {
+  std::printf("[test] gpu_causal_conv1d_silu\n");
+  const std::int64_t ch = 4, conv_ch = 12, hist = 3;  // hist+1 = 4 步（K=4）
+  std::vector<float> x = uniform_f32(ch * (hist + 1) * conv_ch, 41);
+  std::vector<float> w = uniform_f32(ch * 4, 42);
+  float* dx = dalloc_and_copy(x);
+  float* dw = dalloc_and_copy(w);
+  float* dy = nullptr;
+  cuda_check(cudaMalloc(&dy, (std::size_t)ch * conv_ch * sizeof(float)), "alloc y");
+  gpu_causal_conv1d_silu(dx, dw, nullptr, ch, conv_ch, hist, dy);
+  cuda_check(cudaDeviceSynchronize(), "sync conv");
+  std::vector<float> gy((std::size_t)ch * conv_ch);
+  cuda_check(cudaMemcpy(gy.data(), dy, (std::size_t)ch * conv_ch * sizeof(float),
+                        cudaMemcpyDeviceToHost),
+             "D2H");
+  // CPU 参考：逐通道逐 tap（与 model.cpp:171-183 同构）
+  std::vector<float> cy((std::size_t)ch * conv_ch);
+  for (std::int64_t c = 0; c < ch; ++c) {
+    for (std::int64_t cc = 0; cc < conv_ch; ++cc) {
+      float acc = 0.0f;
+      for (std::int64_t j = 0; j < 4; ++j) {
+        const float xval = (j < 3) ? x[(c * (hist + 1) + (hist - 3 + j)) * conv_ch + cc]
+                                   : x[(c * (hist + 1) + hist) * conv_ch + cc];
+        acc += w[c * 4 + j] * xval;
+      }
+      cy[(std::size_t)(c * conv_ch + cc)] = silu_cpu(acc);
+    }
+  }
+  check_close("conv1d_silu", gy, cy, 1e-5);
+  cudaFree(dx);
+  cudaFree(dw);
+  cudaFree(dy);
+}
+
+void test_gdn_gate() {
+  std::printf("[test] gpu_gdn_gate\n");
+  const std::int64_t v_heads = 4;
+  std::vector<float> ba = uniform_f32(2 * v_heads, 51);
+  std::vector<float> a_log = uniform_f32(v_heads, 52);
+  std::vector<float> dt_bias = uniform_f32(v_heads, 53);
+  float* dba = dalloc_and_copy(ba);
+  float* da_log = dalloc_and_copy(a_log);
+  float* ddt = dalloc_and_copy(dt_bias);
+  float* dalpha = nullptr;
+  float* dbeta = nullptr;
+  cuda_check(cudaMalloc(&dalpha, v_heads * sizeof(float)), "alloc alpha");
+  cuda_check(cudaMalloc(&dbeta, v_heads * sizeof(float)), "alloc beta");
+  gpu_gdn_gate(dba, da_log, ddt, v_heads, dalpha, dbeta);
+  cuda_check(cudaDeviceSynchronize(), "sync gdn_gate");
+  std::vector<float> galpha((std::size_t)v_heads), gbeta((std::size_t)v_heads);
+  cuda_check(cudaMemcpy(galpha.data(), dalpha, v_heads * sizeof(float), cudaMemcpyDeviceToHost),
+             "D2H alpha");
+  cuda_check(cudaMemcpy(gbeta.data(), dbeta, v_heads * sizeof(float), cudaMemcpyDeviceToHost),
+             "D2H beta");
+  // CPU 参考（model.cpp:207-213）
+  std::vector<float> calpha((std::size_t)v_heads), cbeta((std::size_t)v_heads);
+  for (std::int64_t hv = 0; hv < v_heads; ++hv) {
+    cbeta[hv] = sigmoid_cpu(ba[hv]);
+    const float alpha_logit = ba[v_heads + hv] + dt_bias[hv];
+    const float log_g = -std::exp(a_log[hv]) * softplus_cpu(alpha_logit);
+    calpha[hv] = std::exp(log_g);
+  }
+  check_close("gdn_gate alpha", galpha, calpha, 1e-6);
+  check_close("gdn_gate beta", gbeta, cbeta, 1e-6);
+  cudaFree(dba);
+  cudaFree(da_log);
+  cudaFree(ddt);
+  cudaFree(dalpha);
+  cudaFree(dbeta);
+}
+
+void test_gdn_state_and_out_norm() {
+  std::printf("[test] gpu_gdn_state_step / gpu_gdn_out_norm\n");
+  // tiny 几何：v_heads=4, hd_v=4, hd_k=4（synthetic Profile）
+  const std::int64_t v_heads = 4, hd_v = 4, hd_k = 4;
+  std::vector<float> q = uniform_f32(v_heads * hd_k, 61);
+  std::vector<float> k = uniform_f32(v_heads * hd_k, 62);
+  std::vector<float> v = uniform_f32(v_heads * hd_v, 63);
+  std::vector<float> alpha = positive_f32(v_heads, 64);
+  std::vector<float> beta = positive_f32(v_heads, 65);
+  std::vector<float> ssm0 = uniform_f32(v_heads * hd_v * hd_k, 66);
+  std::vector<float> z = uniform_f32(v_heads * hd_v, 67);
+  std::vector<float> ssm_norm = positive_f32(hd_v, 68);
+
+  float* dq = dalloc_and_copy(q);
+  float* dk = dalloc_and_copy(k);
+  float* dv = dalloc_and_copy(v);
+  float* dalpha = dalloc_and_copy(alpha);
+  float* dbeta = dalloc_and_copy(beta);
+  float* dssm = dalloc_and_copy(ssm0);
+  float* dout = nullptr;
+  cuda_check(cudaMalloc(&dout, (std::size_t)v_heads * hd_v * sizeof(float)), "alloc out");
+  gpu_gdn_state_step(dq, dk, dv, dalpha, dbeta, dssm, v_heads, hd_v, hd_k, dout);
+  cuda_check(cudaDeviceSynchronize(), "sync gdn_state");
+  std::vector<float> gout((std::size_t)v_heads * hd_v);
+  cuda_check(cudaMemcpy(gout.data(), dout, (std::size_t)v_heads * hd_v * sizeof(float),
+                        cudaMemcpyDeviceToHost),
+             "D2H out");
+  // CPU 参考（model.cpp:247-268）：逐 head 逐 dv 顺序
+  std::vector<float> ssm1 = ssm0;
+  std::vector<float> cout((std::size_t)v_heads * hd_v);
+  for (std::int64_t hv = 0; hv < v_heads; ++hv) {
+    float* S = ssm1.data() + hv * hd_v * hd_k;
+    for (std::int64_t dv = 0; dv < hd_v; ++dv) {
+      float* row = S + dv * hd_k;
+      float pred = 0.0f;
+      for (std::int64_t dk = 0; dk < hd_k; ++dk) pred += row[dk] * k[hv * hd_k + dk];
+      const float delta = beta[hv] * (v[hv * hd_v + dv] - alpha[hv] * pred);
+      float o = 0.0f;
+      for (std::int64_t dk = 0; dk < hd_k; ++dk) {
+        row[dk] = alpha[hv] * row[dk] + delta * k[hv * hd_k + dk];
+        o += row[dk] * q[hv * hd_k + dk];
+      }
+      cout[(std::size_t)(hv * hd_v + dv)] = o;
+    }
+  }
+  check_close("gdn_state out", gout, cout, 1e-6);
+  // 状态本身也应逐位一致（同一更新公式，顺序一致）
+  {
+    std::vector<float> gssm((std::size_t)v_heads * hd_v * hd_k);
+    cuda_check(cudaMemcpy(gssm.data(), dssm, (std::size_t)v_heads * hd_v * hd_k * sizeof(float),
+                          cudaMemcpyDeviceToHost),
+               "D2H ssm");
+    const ErrorStats st = rel_stats(gssm, ssm1);
+    print_stats("gdn_state ssm", st);
+    CHECK(st.max <= 1e-5, "gdn_state ssm max rel err %.3e > 1e-5", st.max);
+  }
+
+  // gated RMSNorm
+  float* dz = dalloc_and_copy(z);
+  float* dnorm = dalloc_and_copy(ssm_norm);
+  float* dy = nullptr;
+  cuda_check(cudaMalloc(&dy, (std::size_t)v_heads * hd_v * sizeof(float)), "alloc y");
+  gpu_gdn_out_norm(dout, dz, dnorm, v_heads, hd_v, 1e-5f, dy);
+  cuda_check(cudaDeviceSynchronize(), "sync gdn_out_norm");
+  std::vector<float> gy((std::size_t)v_heads * hd_v);
+  cuda_check(cudaMemcpy(gy.data(), dy, (std::size_t)v_heads * hd_v * sizeof(float),
+                        cudaMemcpyDeviceToHost),
+             "D2H y");
+  std::vector<float> cy((std::size_t)v_heads * hd_v);
+  for (std::int64_t hv = 0; hv < v_heads; ++hv) {
+    std::vector<float> head_norm((std::size_t)hd_v);
+    rmsnorm_cpu(gout.data() + hv * hd_v, ssm_norm.data(), (std::uint32_t)hd_v, 1e-5f,
+                head_norm.data());
+    for (std::int64_t dv = 0; dv < hd_v; ++dv) {
+      cy[(std::size_t)(hv * hd_v + dv)] = head_norm[dv] * sigmoid_cpu(z[hv * hd_v + dv]);
+    }
+  }
+  check_close("gdn_out_norm", gy, cy, 1e-6);
+  cudaFree(dq);
+  cudaFree(dk);
+  cudaFree(dv);
+  cudaFree(dalpha);
+  cudaFree(dbeta);
+  cudaFree(dssm);
+  cudaFree(dout);
+  cudaFree(dz);
+  cudaFree(dnorm);
+  cudaFree(dy);
+}
+
+// ---------------------------------------------------------------------------
+// 3) FullAttention 本体
+// ---------------------------------------------------------------------------
+
+void test_full_attn() {
+  std::printf("[test] gpu_full_attn\n");
+  // tiny：n_heads=2, n_kv_heads=1, head_dim=8, n_pos=3
+  const std::int64_t n_heads = 2, n_kv_heads = 1, head_dim = 8, n_pos = 3;
+  std::vector<float> q = uniform_f32(n_heads * head_dim, 71);
+  std::vector<float> keys = uniform_f32(n_pos * n_kv_heads * head_dim, 72);
+  std::vector<float> values = uniform_f32(n_pos * n_kv_heads * head_dim, 73);
+  std::vector<float> gate = uniform_f32(n_heads * head_dim, 74);
+  float* dq = dalloc_and_copy(q);
+  float* dkeys = dalloc_and_copy(keys);
+  float* dvalues = dalloc_and_copy(values);
+  float* dgate = dalloc_and_copy(gate);
+  float* dout = nullptr;
+  float* dy = nullptr;
+  cuda_check(cudaMalloc(&dout, (std::size_t)n_heads * head_dim * sizeof(float)), "alloc out");
+  cuda_check(cudaMalloc(&dy, (std::size_t)n_heads * head_dim * sizeof(float)), "alloc y");
+  gpu_full_attn(dq, dkeys, dvalues, n_pos, n_heads, n_kv_heads, head_dim, dout, dgate, dy);
+  cuda_check(cudaDeviceSynchronize(), "sync full_attn");
+  std::vector<float> gout((std::size_t)n_heads * head_dim), gy((std::size_t)n_heads * head_dim);
+  cuda_check(cudaMemcpy(gout.data(), dout, (std::size_t)n_heads * head_dim * sizeof(float),
+                        cudaMemcpyDeviceToHost),
+             "D2H out");
+  cuda_check(cudaMemcpy(gy.data(), dy, (std::size_t)n_heads * head_dim * sizeof(float),
+                        cudaMemcpyDeviceToHost),
+             "D2H y");
+  // CPU 参考（model.cpp:388-422 的注意力本体，无 gate）
+  const float inv_sqrt_hd = 1.0f / std::sqrt((float)head_dim);
+  std::vector<float> cout((std::size_t)n_heads * head_dim);
+  for (std::int64_t h = 0; h < n_heads; ++h) {
+    const std::int64_t kh = h / (n_heads / n_kv_heads);
+    std::vector<float> scores((std::size_t)n_pos);
+    float max_score = -std::numeric_limits<float>::infinity();
+    for (std::int64_t pos = 0; pos < n_pos; ++pos) {
+      const float* kk = keys.data() + (pos * n_kv_heads + kh) * head_dim;
+      float s = 0.0f;
+      for (std::int64_t d = 0; d < head_dim; ++d) s += q[h * head_dim + d] * kk[d];
+      s *= inv_sqrt_hd;
+      scores[pos] = s;
+      max_score = std::max(max_score, s);
+    }
+    float denom = 0.0f;
+    for (std::int64_t pos = 0; pos < n_pos; ++pos) {
+      scores[pos] = std::exp(scores[pos] - max_score);
+      denom += scores[pos];
+    }
+    for (std::int64_t d = 0; d < head_dim; ++d) {
+      float acc = 0.0f;
+      for (std::int64_t pos = 0; pos < n_pos; ++pos) {
+        const float prob = scores[pos] / denom;
+        acc += prob * values[(pos * n_kv_heads + kh) * head_dim + d];
+      }
+      cout[(std::size_t)(h * head_dim + d)] = acc;
+    }
+  }
+  check_close("full_attn out", gout, cout, 1e-6);
+  // y = out * sigmoid(gate)
+  std::vector<float> cyy((std::size_t)n_heads * head_dim);
+  for (std::size_t i = 0; i < cyy.size(); ++i) cyy[i] = cout[i] * sigmoid_cpu(gate[i]);
+  check_close("full_attn gated", gy, cyy, 1e-6);
+
+  // 稀疏遮罩路径：pos_mask 只让部分位置参与 softmax，与 CPU 参考的 token_allowed 同构。
+  // 遮罩 {1,0,1}（跳过 pos=1）；center 块恒选保证不全遮。
+  {
+    const std::vector<std::uint8_t> mask = {1, 0, 1};
+    std::uint8_t* dmask = dalloc_and_copy(mask);
+    std::vector<float> mout((std::size_t)n_heads * head_dim);
+    gpu_full_attn(dq, dkeys, dvalues, n_pos, n_heads, n_kv_heads, head_dim, dout, dgate, dy,
+                  dmask);
+    cuda_check(cudaDeviceSynchronize(), "sync full_attn masked");
+    cuda_check(cudaMemcpy(mout.data(), dout, (std::size_t)n_heads * head_dim * sizeof(float),
+                          cudaMemcpyDeviceToHost),
+             "D2H masked out");
+    std::vector<float> mcout((std::size_t)n_heads * head_dim, 0.0f);
+    for (std::int64_t h = 0; h < n_heads; ++h) {
+      const std::int64_t kh = h / (n_heads / n_kv_heads);
+      std::vector<float> scores((std::size_t)n_pos, 0.0f);
+      float max_score = -std::numeric_limits<float>::infinity();
+      for (std::int64_t pos = 0; pos < n_pos; ++pos) {
+        if (!mask[(std::size_t)pos]) continue;
+        const float* kk = keys.data() + (pos * n_kv_heads + kh) * head_dim;
+        float s = 0.0f;
+        for (std::int64_t d = 0; d < head_dim; ++d) s += q[h * head_dim + d] * kk[d];
+        s *= inv_sqrt_hd;
+        scores[pos] = s;
+        max_score = std::max(max_score, s);
+      }
+      float denom = 0.0f;
+      for (std::int64_t pos = 0; pos < n_pos; ++pos) {
+        if (!mask[(std::size_t)pos]) continue;
+        scores[pos] = std::exp(scores[pos] - max_score);
+        denom += scores[pos];
+      }
+      for (std::int64_t d = 0; d < head_dim; ++d) {
+        float acc = 0.0f;
+        for (std::int64_t pos = 0; pos < n_pos; ++pos) {
+          if (!mask[(std::size_t)pos]) continue;
+          acc += (scores[pos] / denom) * values[(pos * n_kv_heads + kh) * head_dim + d];
+        }
+        mcout[(std::size_t)(h * head_dim + d)] = acc;
+      }
+    }
+    check_close("full_attn masked out", mout, mcout, 1e-6);
+    cudaFree(dmask);
+  }
+
+  cudaFree(dq);
+  cudaFree(dkeys);
+  cudaFree(dvalues);
+  cudaFree(dgate);
+  cudaFree(dout);
+  cudaFree(dy);
+}
+
+// ---------------------------------------------------------------------------
+// 4) MoE 路由（索引逐位一致 + 权重误差分布）
+// ---------------------------------------------------------------------------
+
+void test_moe_route() {
+  std::printf("[test] gpu_moe_route\n");
+  // tiny：n_experts=10, top_k=8, n_group=2, topk_group=1（synthetic Profile）
+  const std::int64_t n_experts = 10, top_k = 8;
+  std::vector<float> logits = uniform_f32(n_experts, 81);
+
+  auto run_case = [&](bool sigmoid_score, std::int64_t n_group, std::int64_t topk_group,
+                      bool renorm, const char* tag) {
+    // GPU
+    std::vector<std::int32_t> g_expert((std::size_t)top_k, -1);
+    std::vector<float> g_weight((std::size_t)top_k, 0.0f);
+    float* dlogits = dalloc_and_copy(logits);
+    std::int32_t* d_expert = nullptr;
+    float* d_weight = nullptr;
+    cuda_check(cudaMalloc(&d_expert, (std::size_t)top_k * sizeof(std::int32_t)), "alloc expert");
+    cuda_check(cudaMalloc(&d_weight, (std::size_t)top_k * sizeof(float)), "alloc weight");
+    // d_expert 预置 -1 哨兵（0xFF 的 int32 位模式就是 -1）。kernel 只写它选中的槽位，
+    // 未写槽保持 -1；不预置的话 D2H 会用 cudaMalloc 的残留值覆盖 host 端初值，
+    // 「写出了几条」就变成数残留垃圾。
+    cuda_check(cudaMemset(d_expert, 0xFF, (std::size_t)top_k * sizeof(std::int32_t)),
+               "memset expert sentinel");
+    gpu_moe_route(dlogits, n_experts, top_k, sigmoid_score, n_group, topk_group, renorm, d_expert,
+                  d_weight);
+    cuda_check(cudaDeviceSynchronize(), "sync moe_route");
+    cuda_check(cudaMemcpy(g_expert.data(), d_expert, (std::size_t)top_k * sizeof(std::int32_t),
+                          cudaMemcpyDeviceToHost),
+               "D2H expert");
+    cuda_check(cudaMemcpy(g_weight.data(), d_weight, (std::size_t)top_k * sizeof(float),
+                          cudaMemcpyDeviceToHost),
+               "D2H weight");
+    // CPU 参考（ops.cpp compute_moe_route 的语义，用 model.hpp 的声明）
+    arch::MoeDesc moe;
+    moe.n_experts = (std::uint32_t)n_experts;
+    moe.experts_per_token = (std::uint32_t)top_k;
+    moe.n_group = (std::uint32_t)n_group;
+    moe.topk_group = (std::uint32_t)topk_group;
+    moe.renormalize = renorm;
+    moe.score_function = sigmoid_score ? "sigmoid" : "softmax";
+    const std::vector<MoeRouteEntry> route =
+        compute_moe_route(moe, std::vector<float>(logits.begin(), logits.end()));
+    CHECK(route.size() <= (std::size_t)top_k, "%s: route size %zu > top_k %lld", tag,
+          route.size(), (long long)top_k);
+    // GPU kernel 的选槽数由 eligible 过滤后的计数决定，上限 top_k，不保证等于 top_k：
+    // group 约束下 eligible 可能不足（实测「moe softmax+group」case 的 route.size()=5 <
+    // top_k=8），此时 route.size() 之后的槽位保持上面预置的 -1 哨兵。
+    // 因此断言「GPU 实际写出的条数恰好等于 route.size()」：expert id 0 是合法专家，
+    // 哨兵必须是 -1，不能用「是否等于 0」判定未写入。
+    CHECK(route.size() <= (std::size_t)top_k, "%s: compare window exceeds top_k", tag);
+    const std::size_t gpu_written =
+        (std::size_t)std::count_if(g_expert.begin(), g_expert.end(),
+                                   [](std::int32_t v) { return v != -1; });
+    CHECK(gpu_written == route.size(),
+          "%s: GPU wrote %zu slots but CPU route has %zu", tag, gpu_written, route.size());
+    bool expert_ok = true;
+    for (std::size_t i = 0; i < route.size(); ++i) {
+      if (route[i].expert != (std::uint32_t)g_expert[i]) expert_ok = false;
+    }
+    CHECK(expert_ok, "%s: expert id mismatch", tag);
+    std::vector<double> rel;
+    for (std::size_t i = 0; i < route.size(); ++i) {
+      rel.push_back(std::fabs(g_weight[i] - route[i].weight) /
+                    std::max(static_cast<double>(std::fabs(route[i].weight)), 1e-12));
+    }
+    const ErrorStats st = stats_of(rel);
+    print_stats(tag, st);
+    CHECK(st.max <= 1e-6, "%s: weight max rel err %.3e > 1e-6", tag, st.max);
+    cudaFree(dlogits);
+    cudaFree(d_expert);
+    cudaFree(d_weight);
+  };
+
+  run_case(false, 2, 1, true, "moe softmax+group");
+  run_case(true, 0, 0, true, "moe sigmoid nogroup");
+  run_case(false, 0, 0, false, "moe softmax norenorm");
+}
+
+// ---------------------------------------------------------------------------
+// 5) QSA indexer block 选择（索引逐位一致）
+// ---------------------------------------------------------------------------
+
+void test_qsa_select() {
+  std::printf("[test] gpu_qsa_select_blocks\n");
+  // tiny：index_heads=2, index_dim=8, compress=4, budget=512（真实口径）
+  const std::int64_t index_heads = 2, index_dim = 8, compress = 4, budget = 512;
+  const std::int64_t n_pos = 40;  // 10 个候选块
+  std::vector<float> q_heads = uniform_f32(index_heads * index_dim, 91);
+  std::vector<float> k_cache = uniform_f32(n_pos * index_dim, 92);
+
+  for (std::int64_t position : {10, 20, 39}) {
+    float* dq = dalloc_and_copy(q_heads);
+    float* dk = dalloc_and_copy(k_cache);
+    const std::int64_t center_block = position / compress;
+    const std::int64_t n_blocks = center_block + 1;
+    float* dscores = nullptr;
+    int* dpicked = nullptr;
+    std::int64_t* dcount = nullptr;
+    cuda_check(cudaMalloc(&dscores, (std::size_t)n_blocks * sizeof(float)), "alloc scores");
+    cuda_check(cudaMalloc(&dpicked, (std::size_t)n_blocks * sizeof(int)), "alloc picked");
+    cuda_check(cudaMalloc(&dcount, sizeof(std::int64_t)), "alloc count");
+    gpu_qsa_select_blocks(dq, dk, n_pos, position, index_heads, index_dim, compress, budget,
+                          dscores, dpicked, dcount);
+    cuda_check(cudaDeviceSynchronize(), "sync qsa");
+    std::vector<int> gpicked((std::size_t)n_blocks, 0);
+    std::int64_t gcount = 0;
+    cuda_check(cudaMemcpy(gpicked.data(), dpicked, (std::size_t)n_blocks * sizeof(int),
+                          cudaMemcpyDeviceToHost),
+               "D2H picked");
+    cuda_check(cudaMemcpy(&gcount, dcount, sizeof(std::int64_t), cudaMemcpyDeviceToHost),
+               "D2H count");
+    // CPU 参考（ops.cpp select_indexer_blocks）
+    const std::vector<std::uint32_t> sel = select_indexer_blocks(
+        std::vector<float>(q_heads.begin(), q_heads.end()), k_cache.data(), (std::uint32_t)n_pos,
+        (std::uint32_t)position, (std::uint32_t)index_heads, (std::uint32_t)index_dim,
+        (std::uint32_t)compress, (std::uint32_t)budget);
+    CHECK(gcount == (std::int64_t)sel.size(), "qsa count %lld != %zu", (long long)gcount,
+          sel.size());
+    bool ok = true;
+    for (std::size_t i = 0; i < sel.size(); ++i) {
+      if (gpicked[sel[i]] != 1) ok = false;
+    }
+    CHECK(ok, "qsa picked mismatch (position=%lld)", (long long)position);
+    cudaFree(dq);
+    cudaFree(dk);
+    cudaFree(dscores);
+    cudaFree(dpicked);
+    cudaFree(dcount);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 6) HC read / write
+// ---------------------------------------------------------------------------
+
+void test_hc() {
+  std::printf("[test] gpu_hc_read / gpu_hc_write\n");
+  // tiny：streams=4, hidden=8, lowrank=2（几何比例与真实 4/2048/256 一致）
+  const std::int64_t streams = 4, hidden = 8, lowrank = 2;
+  const std::int64_t width = streams * hidden;
+  std::vector<float> stack = uniform_f32(width, 101);
+  std::vector<float> norm = uniform_f32(width, 102);
+  std::vector<float> down = uniform_f32((std::size_t)lowrank * width, 103);
+  std::vector<float> up = uniform_f32((std::size_t)width * lowrank, 104);
+  // inject_rows 形状 [streams, width]（hyper_connection.cpp:96-101）
+  std::vector<float> inject_rows = uniform_f32((std::size_t)width * streams, 107);
+
+  float* dstack = dalloc_and_copy(stack);
+  float* dnorm = dalloc_and_copy(norm);
+  float* ddown = dalloc_and_copy(down);
+  float* dup = dalloc_and_copy(up);
+  float* dinject_rows = dalloc_and_copy(inject_rows);
+  float* dmixed = nullptr;
+  float* dinject_out = nullptr;
+  cuda_check(cudaMalloc(&dmixed, (std::size_t)hidden * sizeof(float)), "alloc mixed");
+  cuda_check(cudaMalloc(&dinject_out, (std::size_t)streams * sizeof(float)), "alloc inject");
+  gpu_hc_read(dstack, dnorm, dup, ddown, dinject_rows, streams, hidden, lowrank, 1.0f, 1e-5f,
+              dmixed, dinject_out);
+  cuda_check(cudaDeviceSynchronize(), "sync hc_read");
+  std::vector<float> gmixed((std::size_t)hidden);
+  std::vector<float> ginject((std::size_t)streams);
+  cuda_check(cudaMemcpy(gmixed.data(), dmixed, (std::size_t)hidden * sizeof(float),
+                        cudaMemcpyDeviceToHost),
+             "D2H mixed");
+  cuda_check(cudaMemcpy(ginject.data(), dinject_out, (std::size_t)streams * sizeof(float),
+                        cudaMemcpyDeviceToHost),
+             "D2H inject");
+  std::vector<float> cmixed;
+  std::vector<float> cinject;
+  hyper_connection_read_cpu((std::uint32_t)streams, (std::uint32_t)hidden, (std::uint32_t)lowrank,
+                            stack.data(), norm.data(), down.data(), up.data(),
+                            inject_rows.data(), 1e-5f, cmixed, &cinject);
+  check_close("hc_read mixed", gmixed, cmixed, 1e-6);
+  check_close("hc_read inject", ginject, cinject, 1e-6);
+
+  // hc_write：stack[c,d] += y[d]*inject[c]
+  std::vector<float> y = uniform_f32(hidden, 105);
+  std::vector<float> inject = uniform_f32(streams, 106);
+  std::vector<float> stack1 = stack;
+  std::vector<float> stack2 = stack;
+  float* dstack1 = dalloc_and_copy(stack1);
+  float* dy = dalloc_and_copy(y);
+  float* dinject = dalloc_and_copy(inject);
+  gpu_hc_write(dstack1, dy, dinject, streams, hidden);
+  cuda_check(cudaDeviceSynchronize(), "sync hc_write");
+  std::vector<float> gstack((std::size_t)width);
+  cuda_check(cudaMemcpy(gstack.data(), dstack1, (std::size_t)width * sizeof(float),
+                        cudaMemcpyDeviceToHost),
+             "D2H stack");
+  hyper_connection_write_cpu((std::uint32_t)streams, (std::uint32_t)hidden, stack2, y.data(),
+                             inject.data());
+  const ErrorStats st = rel_stats(gstack, stack2);
+  print_stats("hc_write", st);
+  CHECK(st.max <= 1e-6, "hc_write max rel err %.3e > 1e-6", st.max);
+  (void)stack1;
+
+  cudaFree(dstack);
+  cudaFree(dnorm);
+  cudaFree(ddown);
+  cudaFree(dup);
+  cudaFree(dinject_rows);
+  cudaFree(dmixed);
+  cudaFree(dinject_out);
+  cudaFree(dstack1);
+  cudaFree(dy);
+  cudaFree(dinject);
+}
+
+// ---------------------------------------------------------------------------
+// 7) embedding / final norm / lm_head
+// ---------------------------------------------------------------------------
+
+void test_embedding_finalnorm_lmhead() {
+  std::printf("[test] gpu_embedding_lookup / gpu_final_norm / gpu_lm_head\n");
+  const std::int64_t vocab = 64, hidden = 32, n = 3;
+  std::vector<float> tok_emb = uniform_f32(vocab * hidden, 111);
+  std::vector<int32_t> tokens = {5, 60, 7};
+  float* dtok = dalloc_and_copy(tok_emb);
+  std::int32_t* dtokens = dalloc_and_copy(tokens);
+  float* dout = nullptr;
+  cuda_check(cudaMalloc(&dout, (std::size_t)n * hidden * sizeof(float)), "alloc emb");
+  gpu_embedding_lookup(dtok, dtokens, n, vocab, hidden, dout);
+  cuda_check(cudaDeviceSynchronize(), "sync emb");
+  std::vector<float> gemb((std::size_t)n * hidden);
+  cuda_check(cudaMemcpy(gemb.data(), dout, (std::size_t)n * hidden * sizeof(float),
+                        cudaMemcpyDeviceToHost),
+             "D2H emb");
+  std::vector<float> cemb((std::size_t)n * hidden);
+  for (std::int64_t t = 0; t < n; ++t) {
+    for (std::int64_t d = 0; d < hidden; ++d) {
+      cemb[(std::size_t)(t * hidden + d)] = tok_emb[(std::size_t)tokens[t] * hidden + d];
+    }
+  }
+  const ErrorStats est = rel_stats(gemb, cemb);
+  print_stats("embedding", est);
+  CHECK(est.max <= 1e-6, "embedding max rel err %.3e > 1e-6", est.max);
+
+  // final norm
+  std::vector<float> x = uniform_f32(hidden, 112);
+  std::vector<float> w = positive_f32(hidden, 113);
+  float* dx = dalloc_and_copy(x);
+  float* dw = dalloc_and_copy(w);
+  float* dy = nullptr;
+  cuda_check(cudaMalloc(&dy, (std::size_t)hidden * sizeof(float)), "alloc y");
+  gpu_final_norm(dx, dw, hidden, 1e-5f, dy);
+  cuda_check(cudaDeviceSynchronize(), "sync final_norm");
+  std::vector<float> gy((std::size_t)hidden);
+  cuda_check(cudaMemcpy(gy.data(), dy, (std::size_t)hidden * sizeof(float), cudaMemcpyDeviceToHost),
+             "D2H y");
+  std::vector<float> cy((std::size_t)hidden);
+  rmsnorm_cpu(x.data(), w.data(), (std::uint32_t)hidden, 1e-5f, cy.data());
+  check_close("final_norm", gy, cy, 1e-6);
+
+  // lm_head：hidden × lm[vocab, hidden] -> logits[vocab]
+  std::vector<float> lm = uniform_f32(vocab * hidden, 114);
+  float* dlm = dalloc_and_copy(lm);
+  float* dlogits = nullptr;
+  cuda_check(cudaMalloc(&dlogits, (std::size_t)vocab * sizeof(float)), "alloc logits");
+  gpu_lm_head(dy, dlm, vocab, hidden, dlogits);
+  cuda_check(cudaDeviceSynchronize(), "sync lm_head");
+  std::vector<float> glogits((std::size_t)vocab);
+  cuda_check(cudaMemcpy(glogits.data(), dlogits, (std::size_t)vocab * sizeof(float),
+                        cudaMemcpyDeviceToHost),
+             "D2H logits");
+  std::vector<float> clogits((std::size_t)vocab);
+  for (std::int64_t r = 0; r < vocab; ++r) {
+    float acc = 0.0f;
+    for (std::int64_t c = 0; c < hidden; ++c) acc += lm[(std::size_t)r * hidden + c] * gy[c];
+    clogits[(std::size_t)r] = acc;
+  }
+  check_close("lm_head", glogits, clogits, 1e-5);
+
+  cudaFree(dtok);
+  cudaFree(dtokens);
+  cudaFree(dout);
+  cudaFree(dx);
+  cudaFree(dw);
+  cudaFree(dy);
+  cudaFree(dlm);
+  cudaFree(dlogits);
+}
+
+// ---------------------------------------------------------------------------
+// 8) 真实几何对拍（不需要真实权重，只用随机张量）
+//
+// tiny 几何（hidden 32 / heads 2 / head_dim 8）能发现语义错误，但发现不了索引/归约在
+// 大几何下的错误（例如 kThreads=256 的树归约在 cols>256 时的跨步累加、conv_ch 很大时
+// 的 grid 划分）。这里用真实 M2-1 几何跑随机张量对拍：hidden 2048、head_dim 256、
+// n_heads 16、n_kv_heads 2、HC 4/2048/256、GDN conv_kernel=4、QSA index 128。
+// 权重全部用 uniform_f32 合成，不依赖 bundle。
+// ---------------------------------------------------------------------------
+
+void test_real_geometry_ops() {
+  std::printf("[test] real-geometry random-tensor parity\n");
+
+  // --- rmsnorm：真实 hidden=2048（cols > kThreads，跨步累加 + 树归约）---
+  {
+    const std::int64_t rows = 4, cols = 2048;
+    std::vector<float> x = uniform_f32(rows * cols, 301);
+    std::vector<float> w = positive_f32(cols, 302);
+    float* dx = dalloc_and_copy(x);
+    float* dw = dalloc_and_copy(w);
+    float* dy = nullptr;
+    cuda_check(cudaMalloc(&dy, (std::size_t)rows * cols * sizeof(float)), "alloc rms y");
+    gpu_rmsnorm(dx, dw, rows, cols, 1e-6f, dy);
+    cuda_check(cudaDeviceSynchronize(), "sync rmsnorm real");
+    std::vector<float> gy((std::size_t)rows * cols);
+    cuda_check(cudaMemcpy(gy.data(), dy, (std::size_t)rows * cols * sizeof(float),
+                          cudaMemcpyDeviceToHost),
+             "D2H rms");
+    std::vector<float> cy((std::size_t)rows * cols);
+    for (std::int64_t r = 0; r < rows; ++r) {
+      model::rmsnorm_cpu(x.data() + r * cols, w.data(), (std::uint32_t)cols, 1e-6f,
+                         cy.data() + r * cols);
+    }
+    check_close("rmsnorm 2048", gy, cy, 1e-5);
+    cudaFree(dx);
+    cudaFree(dw);
+    cudaFree(dy);
+  }
+
+  // --- rope：真实 head_dim 256 / rotary_dim 64 / n_heads 16 / n_kv_heads 2 ---
+  {
+    const std::int64_t n_heads = 16, n_kv_heads = 2, head_dim = 256, rotary_dim = 64;
+    const std::int64_t position = 1234;
+    std::vector<float> q = uniform_f32(n_heads * head_dim, 311);
+    std::vector<float> k = uniform_f32(n_kv_heads * head_dim, 312);
+    float* dq = dalloc_and_copy(q);
+    float* dk = dalloc_and_copy(k);
+    gpu_rope_partial_neox(dq, dk, n_heads, n_kv_heads, head_dim, rotary_dim, 1.0e7f, position,
+                          nullptr);
+    cuda_check(cudaDeviceSynchronize(), "sync rope real");
+    std::vector<float> gq((std::size_t)n_heads * head_dim), gk((std::size_t)n_kv_heads * head_dim);
+    cuda_check(cudaMemcpy(gq.data(), dq, gq.size() * sizeof(float), cudaMemcpyDeviceToHost),
+             "D2H q");
+    cuda_check(cudaMemcpy(gk.data(), dk, gk.size() * sizeof(float), cudaMemcpyDeviceToHost),
+             "D2H k");
+    std::vector<float> cq = q, ck_ = k;
+    for (std::int64_t h = 0; h < n_heads; ++h) {
+      model::rope_partial_neox_cpu(cq.data() + h * head_dim, (std::uint32_t)head_dim,
+                                   (std::uint32_t)rotary_dim, 1.0e7f, (std::uint32_t)position);
+    }
+    for (std::int64_t h = 0; h < n_kv_heads; ++h) {
+      model::rope_partial_neox_cpu(ck_.data() + h * head_dim, (std::uint32_t)head_dim,
+                                   (std::uint32_t)rotary_dim, 1.0e7f, (std::uint32_t)position);
+    }
+    // position=1234 时旋转角 ~1234 rad，cos/sin 的实参归约（device 与 host libm 各自
+    // 归约到 [0,2pi)）会带来 ~1e-5 量级的相对差；输出量级 O(1)，故用双判据。
+    check_close_dual("rope 16/2/256 q", gq, cq, 1e-4, 1e-5);
+    check_close_dual("rope 16/2/256 k", gk, ck_, 1e-4, 1e-5);
+    cudaFree(dq);
+    cudaFree(dk);
+  }
+
+  // --- full_attn：真实 GQA 16/2/256，n_pos 512 ---
+  {
+    const std::int64_t n_heads = 16, n_kv_heads = 2, head_dim = 256, n_pos = 512;
+    std::vector<float> q = uniform_f32(n_heads * head_dim, 321);
+    std::vector<float> keys = uniform_f32(n_pos * n_kv_heads * head_dim, 322);
+    std::vector<float> values = uniform_f32(n_pos * n_kv_heads * head_dim, 323);
+    std::vector<float> gate = uniform_f32(n_heads * head_dim, 324);
+    float* dq = dalloc_and_copy(q);
+    float* dkeys = dalloc_and_copy(keys);
+    float* dvalues = dalloc_and_copy(values);
+    float* dgate = dalloc_and_copy(gate);
+    float* dout = nullptr;
+    float* dy = nullptr;
+    cuda_check(cudaMalloc(&dout, (std::size_t)n_heads * head_dim * sizeof(float)), "alloc attn out");
+    cuda_check(cudaMalloc(&dy, (std::size_t)n_heads * head_dim * sizeof(float)), "alloc attn y");
+    gpu_full_attn(dq, dkeys, dvalues, n_pos, n_heads, n_kv_heads, head_dim, dout, dgate, dy);
+    cuda_check(cudaDeviceSynchronize(), "sync attn real");
+    std::vector<float> gout((std::size_t)n_heads * head_dim);
+    cuda_check(cudaMemcpy(gout.data(), dout, gout.size() * sizeof(float), cudaMemcpyDeviceToHost),
+             "D2H attn");
+    // CPU 参考：与 test_full_attn 同构，但几何是真实的。
+    const float inv_sqrt_hd = 1.0f / std::sqrt((float)head_dim);
+    std::vector<float> cout((std::size_t)n_heads * head_dim, 0.0f);
+    for (std::int64_t h = 0; h < n_heads; ++h) {
+      const std::int64_t kh = h / (n_heads / n_kv_heads);
+      std::vector<float> scores((std::size_t)n_pos, 0.0f);
+      float max_score = -std::numeric_limits<float>::infinity();
+      for (std::int64_t pos = 0; pos < n_pos; ++pos) {
+        const float* kk = keys.data() + (pos * n_kv_heads + kh) * head_dim;
+        float sv = 0.0f;
+        for (std::int64_t d = 0; d < head_dim; ++d) sv += q[h * head_dim + d] * kk[d];
+        sv *= inv_sqrt_hd;
+        scores[pos] = sv;
+        max_score = std::max(max_score, sv);
+      }
+      float denom = 0.0f;
+      for (std::int64_t pos = 0; pos < n_pos; ++pos) {
+        scores[pos] = std::exp(scores[pos] - max_score);
+        denom += scores[pos];
+      }
+      for (std::int64_t d = 0; d < head_dim; ++d) {
+        float acc = 0.0f;
+        for (std::int64_t pos = 0; pos < n_pos; ++pos) {
+          acc += (scores[pos] / denom) * values[(pos * n_kv_heads + kh) * head_dim + d];
+        }
+        cout[(std::size_t)(h * head_dim + d)] = acc;
+      }
+    }
+    // 近零元素用双判据：softmax 在 512 个位置上加权求和会相互抵消，近零结果的相对值
+    // 被小分母放大（实测 rel max 1.9e-4），而绝对误差只有 5.2e-8（fp32 噪声量级）。
+    check_close_dual("full_attn 16/2/256", gout, cout, 1e-3, 1e-5);
+    cudaFree(dq);
+    cudaFree(dkeys);
+    cudaFree(dvalues);
+    cudaFree(dgate);
+    cudaFree(dout);
+    cudaFree(dy);
+  }
+
+  // --- GDN conv1d：真实 conv_ch = 2*kd+vd（k_heads 16 * hd_k 128 + v_heads 32 * hd_v 128）---
+  {
+    const std::int64_t kd = 16 * 128, vd = 32 * 128;
+    const std::int64_t conv_ch = 2 * kd + vd;
+    const std::int64_t hist = 3;  // conv_kernel 4 -> hist 3
+    std::vector<float> x = uniform_f32(conv_ch * (hist + 1) * conv_ch, 331);
+    std::vector<float> w = uniform_f32(conv_ch * 4, 332);
+    float* dx = dalloc_and_copy(x);
+    float* dw = dalloc_and_copy(w);
+    float* dy = nullptr;
+    cuda_check(cudaMalloc(&dy, (std::size_t)conv_ch * conv_ch * sizeof(float)), "alloc conv y");
+    gpu_causal_conv1d_silu(dx, dw, nullptr, conv_ch, conv_ch, hist, dy);
+    cuda_check(cudaDeviceSynchronize(), "sync conv real");
+    std::vector<float> gy((std::size_t)conv_ch * conv_ch);
+    cuda_check(cudaMemcpy(gy.data(), dy, gy.size() * sizeof(float), cudaMemcpyDeviceToHost),
+             "D2H conv");
+    // 只抽查对角线上的若干通道（全量 CPU 参考是 O(conv_ch^2 * 4) ~ 3e9，太慢）。
+    std::vector<float> cdiag(conv_ch, 0.0f);
+    std::vector<float> gdiag(conv_ch, 0.0f);
+    for (const std::int64_t c : {std::int64_t{0}, std::int64_t{1}, std::int64_t{7},
+                                 std::int64_t{100}, kd / 2, kd, kd + 5, conv_ch - 1}) {
+      float acc = 0.0f;
+      for (std::int64_t j = 0; j < 4; ++j) {
+        const float xval = (j < 3) ? x[(c * (hist + 1) + (hist - 3 + j)) * conv_ch + c]
+                                   : x[(c * (hist + 1) + hist) * conv_ch + c];
+        acc += w[c * 4 + j] * xval;
+      }
+      cdiag[(std::size_t)c] = model::silu_cpu(acc);
+      gdiag[(std::size_t)c] = gy[(std::size_t)c * conv_ch + c];
+    }
+    check_close_dual("conv1d real diagonal", gdiag, cdiag, 1e-4, 1e-6);
+    cudaFree(dx);
+    cudaFree(dw);
+    cudaFree(dy);
+  }
+
+  // --- HC read：真实 4 / 2048 / 256 ---
+  {
+    const std::int64_t streams = 4, hidden = 2048, lowrank = 256;
+    const std::int64_t width = streams * hidden;
+    std::vector<float> stack = uniform_f32(width, 341);
+    std::vector<float> norm = uniform_f32(width, 342);
+    std::vector<float> down = uniform_f32((std::size_t)lowrank * width, 343);
+    std::vector<float> up = uniform_f32((std::size_t)width * lowrank, 344);
+    std::vector<float> inject_rows = uniform_f32((std::size_t)width * streams, 345);
+    float* dstack = dalloc_and_copy(stack);
+    float* dnorm = dalloc_and_copy(norm);
+    float* ddown = dalloc_and_copy(down);
+    float* dup = dalloc_and_copy(up);
+    float* dinj = dalloc_and_copy(inject_rows);
+    float* dmixed = nullptr;
+    float* dinject = nullptr;
+    cuda_check(cudaMalloc(&dmixed, (std::size_t)hidden * sizeof(float)), "alloc hc mixed");
+    cuda_check(cudaMalloc(&dinject, (std::size_t)streams * sizeof(float)), "alloc hc inject");
+    gpu_hc_read(dstack, dnorm, dup, ddown, dinj, streams, hidden, lowrank, 1.0f, 1e-6f, dmixed,
+                dinject);
+    cuda_check(cudaDeviceSynchronize(), "sync hc real");
+    std::vector<float> gmixed((std::size_t)hidden), ginject((std::size_t)streams);
+    cuda_check(cudaMemcpy(gmixed.data(), dmixed, gmixed.size() * sizeof(float),
+                          cudaMemcpyDeviceToHost),
+             "D2H hc mixed");
+    cuda_check(cudaMemcpy(ginject.data(), dinject, ginject.size() * sizeof(float),
+                          cudaMemcpyDeviceToHost),
+             "D2H hc inject");
+    std::vector<float> cmixed, cinject;
+    hyper_connection_read_cpu((std::uint32_t)streams, (std::uint32_t)hidden, (std::uint32_t)lowrank,
+                              stack.data(), norm.data(), down.data(), up.data(),
+                              inject_rows.data(), 1e-6f, cmixed, &cinject);
+    // mixed 是 4 条流的门控加权和（每条流 hidden=2048 的归约，总计 width=8192 项）。
+    // GPU 固定树归约与 CPU 顺序求和的舍入差在 8192 项上累积到 rel ~2e-3 / abs ~3.7e-5，
+    // 这是归约顺序差异而非语义差异（tiny 几何下同一实现 rel 1.8e-7）。
+    check_close_dual("hc_read 4/2048/256 mixed", gmixed, cmixed, 1e-2, 1e-4);
+    // inject 只有 4 个元素（每流一个标量），误差直接体现在绝对量上。
+    check_close_dual("hc_read 4/2048/256 inject", ginject, cinject, 1e-3, 1e-6);
+    cudaFree(dstack);
+    cudaFree(dnorm);
+    cudaFree(ddown);
+    cudaFree(dup);
+    cudaFree(dinj);
+    cudaFree(dmixed);
+    cudaFree(dinject);
+  }
+
+  // --- lm_head：真实 bundle vocab 248320 × hidden 2048（分块遍历 + 树归约）---
+  {
+    // vocab 取真实 bundle 的 248320（GgufWeightTable profile 实测值），不是 152064。
+    const std::int64_t vocab = 248320, hidden = 2048;
+    std::vector<float> h = uniform_f32(hidden, 351);
+    std::vector<float> lm = uniform_f32((std::size_t)vocab * hidden, 352);
+    float* dh = dalloc_and_copy(h);
+    float* dlm = dalloc_and_copy(lm);
+    float* dlogits = nullptr;
+    cuda_check(cudaMalloc(&dlogits, (std::size_t)vocab * sizeof(float)), "alloc logits");
+    gpu_lm_head(dh, dlm, vocab, hidden, dlogits);
+    cuda_check(cudaDeviceSynchronize(), "sync lm_head real");
+    std::vector<float> glogits((std::size_t)vocab);
+    cuda_check(cudaMemcpy(glogits.data(), dlogits, glogits.size() * sizeof(float),
+                          cudaMemcpyDeviceToHost),
+             "D2H logits");
+    // 只抽查若干行（全量 CPU 参考是 248320*2048 ~ 5e8 次乘加，抽查更快；
+    // GPU 侧仍然完整跑全 vocab，覆盖 grid = vocab 个 block 的划分）。
+    std::vector<float> clogits(vocab, 0.0f);
+    for (const std::int64_t r : {std::int64_t{0}, std::int64_t{1}, std::int64_t{1000},
+                                 std::int64_t{124160}, vocab - 1}) {
+      float acc = 0.0f;
+      const float* row = lm.data() + (std::size_t)r * hidden;
+      for (std::int64_t c = 0; c < hidden; ++c) acc += row[c] * h[(std::size_t)c];
+      clogits[(std::size_t)r] = acc;
+    }
+    std::vector<float> gs(vocab, 0.0f), cs(vocab, 0.0f);
+    for (const std::int64_t r : {std::int64_t{0}, std::int64_t{1}, std::int64_t{1000},
+                                 std::int64_t{124160}, vocab - 1}) {
+      gs[(std::size_t)r] = glogits[(std::size_t)r];
+      cs[(std::size_t)r] = clogits[(std::size_t)r];
+    }
+    check_close_dual("lm_head 248320x2048 (sampled)", gs, cs, 1e-4, 1e-3);
+    cudaFree(dh);
+    cudaFree(dlm);
+    cudaFree(dlogits);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 8) GPU 单层前向 vs 同源转录 CPU 参考（合成权重 + 真实 bundle）
+//
+// fused 命名空间用 gpu_ops 的算子拼装单层前向（mixer 本体；HC 读写由调用方
+// 直接调 gpu_hc_read / gpu_hc_write，含 inject 路径），与 fused::cpu_*_mixer
+// （本文件内照抄 model.cpp 语义的同源转录，不是 CpuReferenceModel）对拍。
+// 合成权重（SyntheticWeights）必做；真实 bundle 单层前向在 PT10_REAL_WEIGHTS=1
+// 时做（bundle 缺失或未设置环境变量时退出码 77 SKIP）。
+// ---------------------------------------------------------------------------
+
+namespace fused {
+
+// 单层前向的几何（从 Profile 提取，与 model.cpp 的 Geometry 同构的子集）。
+struct LayerGeom {
+  std::uint32_t hidden = 0;
+  std::uint32_t hc_streams = 0;  // 0 = 单流残差（合成 Profile）
+  std::uint32_t hc_lowrank = 0;
+  std::uint32_t hc_width = 0;
+  // FullAttn
+  std::uint32_t n_heads = 0, n_kv_heads = 0, head_dim = 0;
+  std::uint32_t q_dim = 0, kv_dim = 0;
+  std::uint32_t rotary_dim = 0;
+  float rope_theta = 0.0f;
+  std::uint32_t gqa_ratio = 1;
+  bool indexer = false;
+  std::uint32_t idx_heads = 0, idx_dim = 0, idx_compress = 4, idx_budget_blocks = 1;
+  // GDN
+  std::uint32_t gdn_k_heads = 0, gdn_v_heads = 0, gdn_hd_k = 0, gdn_hd_v = 0;
+  std::uint32_t kd = 0, vd = 0, conv_ch = 0, conv_k = 4, gdn_group = 1;
+  float eps = 1.0e-6f;
+};
+
+LayerGeom layer_geom(const arch::Profile& p) {
+  LayerGeom g;
+  g.hidden = p.hidden;
+  g.eps = p.input_norm.eps > 0.0f ? p.input_norm.eps : 1.0e-6f;
+  g.hc_streams = p.hc_count;
+  g.hc_lowrank = p.hc_lowrank;
+  g.hc_width = p.hc_count * p.hidden;
+  const arch::AttentionDesc& a = p.attn;
+  g.n_heads = a.n_heads;
+  g.n_kv_heads = a.n_kv_heads;
+  g.head_dim = a.head_dim;
+  g.q_dim = a.n_heads * a.head_dim;
+  g.kv_dim = a.n_kv_heads * a.head_dim;
+  g.rotary_dim = a.partial_rotary_dim;
+  g.rope_theta = a.rope_theta;
+  g.gqa_ratio = a.n_kv_heads > 0 ? a.n_heads / a.n_kv_heads : 1;
+  g.indexer = a.qsa_enabled && a.qsa_index_topk > 0;
+  g.idx_heads = a.qsa_index_heads;
+  g.idx_dim = a.qsa_index_rope_dim;
+  g.idx_compress = 4;  // Provisional::qsa_index_compress_ratio()
+  g.idx_budget_blocks = a.qsa_index_topk / g.idx_compress;
+  g.gdn_k_heads = a.gdn_num_k_heads;
+  g.gdn_v_heads = a.gdn_num_v_heads;
+  g.gdn_hd_k = a.gdn_head_qk;
+  g.gdn_hd_v = a.gdn_head_v;
+  g.kd = g.gdn_k_heads * g.gdn_hd_k;
+  g.vd = g.gdn_v_heads * g.gdn_hd_v;
+  g.conv_ch = 2 * g.kd + g.vd;
+  g.conv_k = a.gdn_conv_kernel;
+  g.gdn_group = g.gdn_k_heads > 0 ? g.gdn_v_heads / g.gdn_k_heads : 1;
+  return g;
+}
+
+// 单层 GPU 前向：xn（已 norm 的输入）-> mixer_out。只覆盖本任务需要的层类型：
+// GDN（conv1d+gate+state+gated norm+out proj）与 FullAttn（q/k norm+rope+KV 追加+注意力+gate）。
+// HC 读/写由调用方直接调 gpu_hc_read / gpu_hc_write（含 inject 路径）完成，
+// 这里只算 mixer 本体。
+struct GdnState {
+  std::vector<float> conv_hist;  // [(conv_k-1)*conv_ch]，最旧在前（与 CPU Session 同构）
+  std::vector<float> ssm;        // [v_heads, hd_v, hd_k]
+};
+struct FullState {
+  std::vector<float> keys;          // [seq, kv_dim]
+  std::vector<float> values;        // [seq, kv_dim]
+  std::vector<float> indexer_keys;  // [seq, idx_dim]
+};
+
+// GDN mixer：xn -> out（hidden）。权重布局与 model.cpp gdn_step 一致。
+// gemv_f32 的 host 封装：H2D 权重与输入 -> gemv -> D2H 输出（正确性优先，每步往返）。
+// gemv_f32 期望 device 指针，直接传 host 指针会 illegal memory access。
+void gemv_host(const model::Matrix& m, const std::vector<float>& x, std::vector<float>& y) {
+  y.assign((std::size_t)m.rows, 0.0f);
+  float* dw = nullptr;
+  float* dx = nullptr;
+  float* dy = nullptr;
+  cuda_check(cudaMalloc(&dw, m.data.size() * sizeof(float)), "gemv_host alloc w");
+  cuda_check(cudaMalloc(&dx, x.size() * sizeof(float)), "gemv_host alloc x");
+  cuda_check(cudaMalloc(&dy, y.size() * sizeof(float)), "gemv_host alloc y");
+  cuda_check(cudaMemcpy(dw, m.data.data(), m.data.size() * sizeof(float), cudaMemcpyHostToDevice),
+           "gemv_host H2D w");
+  cuda_check(cudaMemcpy(dx, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice),
+           "gemv_host H2D x");
+  pt10::kernels::gemv_f32(dw, dx, (std::int64_t)m.rows, (std::int64_t)m.cols, dy);
+  cuda_check(cudaDeviceSynchronize(), "gemv_host sync");
+  cuda_check(cudaMemcpy(y.data(), dy, y.size() * sizeof(float), cudaMemcpyDeviceToHost),
+           "gemv_host D2H y");
+  cudaFree(dw);
+  cudaFree(dx);
+  cudaFree(dy);
+}
+
+void gdn_mixer(const LayerGeom& g, const WeightTable& w, const arch::Profile& p,
+               std::uint32_t layer, const std::vector<float>& xn, GdnState& st,
+               std::vector<float>& out) {
+  const auto adapter = arch::create_adapter(p.kind);
+  const std::string prefix =
+      model::layer_prefix_of_layer(p, *adapter, layer, /*full_attn=*/false);
+  // 必选权重判空：缺失时报 Contract 错误（与 model.cpp need_matrix 语义一致）。
+  const auto need = [&](arch::TensorRole role, const char* what) -> const model::Matrix& {
+    const model::Matrix* m = w.find(adapter->tensor_name(p, layer, role));
+    if (m == nullptr) {
+      throw Error(Error::Code::Contract, std::string("fused::gdn_mixer: missing weight ") + what,
+                  "layer=" + std::to_string(layer));
+    }
+    return *m;
+  };
+  // 1) qkvz 投影：[2*kd+2*vd, hidden] × xn
+  const model::Matrix& qkvz = need(arch::TensorRole::GdnQkv, "attn_qkv_gate.weight");
+  // gemv_f32 期望 device 指针：H2D 权重与输入，D2H 输出（正确性优先，每步往返）。
+  std::vector<float> qkvz_out((std::size_t)qkvz.rows);
+  {
+    float* dw = nullptr;
+    float* dx = nullptr;
+    float* dy = nullptr;
+    cuda_check(cudaMalloc(&dw, qkvz.data.size() * sizeof(float)), "alloc qkvz w");
+    cuda_check(cudaMalloc(&dx, xn.size() * sizeof(float)), "alloc xn");
+    cuda_check(cudaMalloc(&dy, qkvz_out.size() * sizeof(float)), "alloc qkvz out");
+    cuda_check(cudaMemcpy(dw, qkvz.data.data(), qkvz.data.size() * sizeof(float),
+                          cudaMemcpyHostToDevice),
+             "H2D qkvz w");
+    cuda_check(cudaMemcpy(dx, xn.data(), xn.size() * sizeof(float), cudaMemcpyHostToDevice),
+             "H2D xn");
+    pt10::kernels::gemv_f32(dw, dx, (std::int64_t)qkvz.rows, (std::int64_t)qkvz.cols, dy);
+    cuda_check(cudaDeviceSynchronize(), "sync qkvz gemv");
+    cuda_check(cudaMemcpy(qkvz_out.data(), dy, qkvz_out.size() * sizeof(float),
+                          cudaMemcpyDeviceToHost),
+             "D2H qkvz out");
+    cudaFree(dw);
+    cudaFree(dx);
+    cudaFree(dy);
+  }
+
+  // 2) conv1d：历史 [conv_k-1, conv_ch] + 当前 [conv_ch] -> [ch=conv_ch, conv_ch] 输入。
+  //    GPU conv 输入布局 [ch, hist+1, conv_ch]：ch 维 = conv_ch 个通道，hist+1 步。
+  //    注意：conv 的「通道」就是 conv_ch（q/k/v 拼接），每个通道独立做 1D 卷积。
+  const model::Matrix& conv_w = need(arch::TensorRole::GdnConvW, "ssm_conv1d.weight");
+  const float* conv_b = nullptr;
+  if (const model::Matrix* cb = w.find(adapter->tensor_name(p, layer, arch::TensorRole::GdnConvB))) {
+    conv_b = cb->data.data();
+  }
+  std::vector<float> conv_in((std::size_t)g.conv_ch * (g.conv_k) * g.conv_ch);
+  // 历史步（最旧在前）：conv_hist[j*conv_ch + c]
+  for (std::uint32_t j = 0; j + 1 < g.conv_k; ++j) {
+    for (std::uint32_t c = 0; c < g.conv_ch; ++c) {
+      conv_in[((std::size_t)c * g.conv_k + j) * g.conv_ch + c] = st.conv_hist[(std::size_t)j * g.conv_ch + c];
+    }
+  }
+  // 当前步：qkvz_out 前 conv_ch 个
+  for (std::uint32_t c = 0; c < g.conv_ch; ++c) {
+    conv_in[((std::size_t)c * g.conv_k + (g.conv_k - 1)) * g.conv_ch + c] = qkvz_out[c];
+  }
+  // GPU conv 输出布局 [ch, conv_ch]（ch*conv_ch 个元素）；GDN 场景 ch=conv_ch，
+  // 取对角线 y[c*conv_ch+c] 作为通道 c 的卷积输出。
+  std::vector<float> conv_out_full((std::size_t)g.conv_ch * g.conv_ch, 0.0f);
+  std::vector<float> conv_out((std::size_t)g.conv_ch);
+  {
+    float* dconv_in = nullptr;
+    float* dconv_w = nullptr;
+    float* dconv_b = nullptr;
+    float* dconv_out = nullptr;
+    cuda_check(cudaMalloc(&dconv_in, conv_in.size() * sizeof(float)), "alloc conv_in");
+    cuda_check(cudaMalloc(&dconv_w, conv_w.data.size() * sizeof(float)), "alloc conv_w");
+    cuda_check(cudaMalloc(&dconv_out, conv_out_full.size() * sizeof(float)), "alloc conv_out");
+    cuda_check(cudaMemcpy(dconv_in, conv_in.data(), conv_in.size() * sizeof(float),
+                          cudaMemcpyHostToDevice),
+               "H2D conv_in");
+    cuda_check(cudaMemcpy(dconv_w, conv_w.data.data(), conv_w.data.size() * sizeof(float),
+                          cudaMemcpyHostToDevice),
+               "H2D conv_w");
+    if (conv_b != nullptr) {
+      cuda_check(cudaMalloc(&dconv_b, (std::size_t)g.conv_ch * sizeof(float)), "alloc conv_b");
+      cuda_check(cudaMemcpy(dconv_b, conv_b, (std::size_t)g.conv_ch * sizeof(float),
+                            cudaMemcpyHostToDevice),
+                 "H2D conv_b");
+    }
+    gpu_causal_conv1d_silu(dconv_in, dconv_w, dconv_b, (std::int64_t)g.conv_ch,
+                           (std::int64_t)g.conv_ch, (std::int64_t)(g.conv_k - 1), dconv_out);
+    cuda_check(cudaDeviceSynchronize(), "sync conv1d");
+    cuda_check(cudaMemcpy(conv_out_full.data(), dconv_out, conv_out_full.size() * sizeof(float),
+                          cudaMemcpyDeviceToHost),
+               "D2H conv_out");
+    for (std::uint32_t c = 0; c < g.conv_ch; ++c) {
+      conv_out[c] = conv_out_full[(std::size_t)c * g.conv_ch + c];  // 对角线
+    }
+    cudaFree(dconv_in);
+    cudaFree(dconv_w);
+    cudaFree(dconv_b);
+    cudaFree(dconv_out);
+  }
+  // 更新历史（与 CPU 一致：丢掉最旧，追加当前）
+  if (g.conv_k > 1) {
+    st.conv_hist.erase(st.conv_hist.begin(),
+                       st.conv_hist.begin() + g.conv_ch);
+    st.conv_hist.insert(st.conv_hist.end(), qkvz_out.begin(),
+                        qkvz_out.begin() + g.conv_ch);
+  }
+
+  // 3) beta/alpha 投影 + 门控
+  const model::Matrix& ba = need(arch::TensorRole::GdnDown, "ssm_beta_alpha.weight");
+  std::vector<float> ba_out;
+  gemv_host(ba, xn, ba_out);
+  const model::Matrix& a_mat = need(arch::TensorRole::GdnAlog, "ssm_a");
+  std::vector<float> dt_bias((std::size_t)g.gdn_v_heads, 0.0f);
+  if (const model::Matrix* dtb = w.find(model::layer_dt_bias_name(prefix))) {
+    dt_bias.resize(dtb->rows * dtb->cols);
+    std::copy(dtb->data.begin(), dtb->data.end(), dt_bias.begin());
+  }
+  std::vector<float> alpha((std::size_t)g.gdn_v_heads), beta((std::size_t)g.gdn_v_heads);
+  {
+    float* dba = nullptr;
+    float* da_log = nullptr;
+    float* ddt = nullptr;
+    float* dalpha = nullptr;
+    float* dbeta = nullptr;
+    cuda_check(cudaMalloc(&dba, ba_out.size() * sizeof(float)), "alloc ba");
+    cuda_check(cudaMalloc(&da_log, a_mat.data.size() * sizeof(float)), "alloc a_log");
+    cuda_check(cudaMalloc(&ddt, dt_bias.size() * sizeof(float)), "alloc dt_bias");
+    cuda_check(cudaMalloc(&dalpha, alpha.size() * sizeof(float)), "alloc alpha");
+    cuda_check(cudaMalloc(&dbeta, beta.size() * sizeof(float)), "alloc beta");
+    cuda_check(cudaMemcpy(dba, ba_out.data(), ba_out.size() * sizeof(float), cudaMemcpyHostToDevice),
+               "H2D ba");
+    cuda_check(cudaMemcpy(da_log, a_mat.data.data(), a_mat.data.size() * sizeof(float),
+                          cudaMemcpyHostToDevice),
+               "H2D a_log");
+    cuda_check(cudaMemcpy(ddt, dt_bias.data(), dt_bias.size() * sizeof(float),
+                          cudaMemcpyHostToDevice),
+               "H2D dt_bias");
+    gpu_gdn_gate(dba, da_log, ddt, (std::int64_t)g.gdn_v_heads, dalpha, dbeta);
+    cuda_check(cudaDeviceSynchronize(), "sync gdn_gate");
+    cuda_check(cudaMemcpy(alpha.data(), dalpha, alpha.size() * sizeof(float),
+                          cudaMemcpyDeviceToHost),
+               "D2H alpha");
+    cuda_check(cudaMemcpy(beta.data(), dbeta, beta.size() * sizeof(float), cudaMemcpyDeviceToHost),
+               "D2H beta");
+    cudaFree(dba);
+    cudaFree(da_log);
+    cudaFree(ddt);
+    cudaFree(dalpha);
+    cudaFree(dbeta);
+  }
+
+  // 4) 每 head：q/k L2 norm -> state 递推 -> gated RMSNorm
+  const model::Matrix& ssm_norm_m = need(arch::TensorRole::GdnNorm, "ssm_norm.weight");
+  std::vector<float> gated((std::size_t)g.vd);
+  const float qk_scale = 1.0f / std::sqrt((float)g.gdn_hd_k);
+  for (std::uint32_t hv = 0; hv < g.gdn_v_heads; ++hv) {
+    const std::uint32_t hk = hv / g.gdn_group;
+    std::vector<float> q_h((std::size_t)g.gdn_hd_k), k_h((std::size_t)g.gdn_hd_k);
+    for (std::uint32_t d = 0; d < g.gdn_hd_k; ++d) {
+      q_h[d] = conv_out[(std::size_t)hk * g.gdn_hd_k + d];
+      k_h[d] = conv_out[(std::size_t)g.kd + (std::size_t)hk * g.gdn_hd_k + d];
+    }
+    // L2 norm（q 用 qk_scale，k 用 1.0）
+    {
+      float* dq = nullptr;
+      float* dk = nullptr;
+      cuda_check(cudaMalloc(&dq, q_h.size() * sizeof(float)), "alloc q");
+      cuda_check(cudaMalloc(&dk, k_h.size() * sizeof(float)), "alloc k");
+      cuda_check(cudaMemcpy(dq, q_h.data(), q_h.size() * sizeof(float), cudaMemcpyHostToDevice),
+                 "H2D q");
+      cuda_check(cudaMemcpy(dk, k_h.data(), k_h.size() * sizeof(float), cudaMemcpyHostToDevice),
+                 "H2D k");
+      gpu_l2norm_scaled(dq, 1, (std::int64_t)g.gdn_hd_k, 1e-6f, qk_scale);
+      gpu_l2norm_scaled(dk, 1, (std::int64_t)g.gdn_hd_k, 1e-6f, 1.0f);
+      cuda_check(cudaDeviceSynchronize(), "sync l2norm");
+      cuda_check(cudaMemcpy(q_h.data(), dq, q_h.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                 "D2H q");
+      cuda_check(cudaMemcpy(k_h.data(), dk, k_h.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                 "D2H k");
+      cudaFree(dq);
+      cudaFree(dk);
+    }
+    const float* v_h = conv_out.data() + 2 * g.kd + (std::size_t)hv * g.gdn_hd_v;
+    const float* z_h = qkvz_out.data() + 2 * g.kd + g.vd + (std::size_t)hv * g.gdn_hd_v;
+    float* S = st.ssm.data() + (std::size_t)hv * g.gdn_hd_v * g.gdn_hd_k;
+    std::vector<float> head_out((std::size_t)g.gdn_hd_v);
+    {
+      float* dq = nullptr;
+      float* dk = nullptr;
+      float* dv = nullptr;
+      float* dalpha = nullptr;
+      float* dbeta = nullptr;
+      float* dssm = nullptr;
+      float* dout = nullptr;
+      cuda_check(cudaMalloc(&dq, q_h.size() * sizeof(float)), "alloc q");
+      cuda_check(cudaMalloc(&dk, k_h.size() * sizeof(float)), "alloc k");
+      cuda_check(cudaMalloc(&dv, (std::size_t)g.gdn_hd_v * sizeof(float)), "alloc v");
+      cuda_check(cudaMalloc(&dalpha, sizeof(float)), "alloc alpha");
+      cuda_check(cudaMalloc(&dbeta, sizeof(float)), "alloc beta");
+      cuda_check(cudaMalloc(&dssm, (std::size_t)g.gdn_hd_v * g.gdn_hd_k * sizeof(float)),
+                 "alloc ssm");
+      cuda_check(cudaMalloc(&dout, (std::size_t)g.gdn_hd_v * sizeof(float)), "alloc out");
+      cuda_check(cudaMemcpy(dq, q_h.data(), q_h.size() * sizeof(float), cudaMemcpyHostToDevice),
+                 "H2D q");
+      cuda_check(cudaMemcpy(dk, k_h.data(), k_h.size() * sizeof(float), cudaMemcpyHostToDevice),
+                 "H2D k");
+      cuda_check(cudaMemcpy(dv, v_h, (std::size_t)g.gdn_hd_v * sizeof(float),
+                            cudaMemcpyHostToDevice),
+                 "H2D v");
+      cuda_check(cudaMemcpy(dalpha, &alpha[hv], sizeof(float), cudaMemcpyHostToDevice),
+                 "H2D alpha");
+      cuda_check(cudaMemcpy(dbeta, &beta[hv], sizeof(float), cudaMemcpyHostToDevice), "H2D beta");
+      cuda_check(cudaMemcpy(dssm, S, (std::size_t)g.gdn_hd_v * g.gdn_hd_k * sizeof(float),
+                            cudaMemcpyHostToDevice),
+                 "H2D ssm");
+      gpu_gdn_state_step(dq, dk, dv, dalpha, dbeta, dssm, 1, (std::int64_t)g.gdn_hd_v,
+                         (std::int64_t)g.gdn_hd_k, dout);
+      cuda_check(cudaDeviceSynchronize(), "sync gdn_state");
+      cuda_check(cudaMemcpy(head_out.data(), dout, (std::size_t)g.gdn_hd_v * sizeof(float),
+                            cudaMemcpyDeviceToHost),
+                 "D2H head_out");
+      cuda_check(cudaMemcpy(S, dssm, (std::size_t)g.gdn_hd_v * g.gdn_hd_k * sizeof(float),
+                            cudaMemcpyDeviceToHost),
+                 "D2H ssm");
+      cudaFree(dq);
+      cudaFree(dk);
+      cudaFree(dv);
+      cudaFree(dalpha);
+      cudaFree(dbeta);
+      cudaFree(dssm);
+      cudaFree(dout);
+    }
+    // gated RMSNorm：rmsnorm(head_out, ssm_norm) * sigmoid(z)
+    std::vector<float> head_norm((std::size_t)g.gdn_hd_v);
+    {
+      float* dhead = nullptr;
+      float* dz = nullptr;
+      float* dnorm = nullptr;
+      float* dy = nullptr;
+      cuda_check(cudaMalloc(&dhead, head_out.size() * sizeof(float)), "alloc head");
+      cuda_check(cudaMalloc(&dz, (std::size_t)g.gdn_hd_v * sizeof(float)), "alloc z");
+      cuda_check(cudaMalloc(&dnorm, (std::size_t)g.gdn_hd_v * sizeof(float)), "alloc norm");
+      cuda_check(cudaMalloc(&dy, (std::size_t)g.gdn_hd_v * sizeof(float)), "alloc y");
+      cuda_check(cudaMemcpy(dhead, head_out.data(), head_out.size() * sizeof(float),
+                            cudaMemcpyHostToDevice),
+                 "H2D head");
+      cuda_check(cudaMemcpy(dz, z_h, (std::size_t)g.gdn_hd_v * sizeof(float),
+                            cudaMemcpyHostToDevice),
+                 "H2D z");
+      cuda_check(cudaMemcpy(dnorm, ssm_norm_m.data.data(), (std::size_t)g.gdn_hd_v * sizeof(float),
+                            cudaMemcpyHostToDevice),
+                 "H2D norm");
+      // gated RMSNorm：gpu_gdn_out_norm 直接完成 rmsnorm(head_out, ssm_norm) * sigmoid(z)。
+      gpu_gdn_out_norm(dhead, dz, dnorm, 1, (std::int64_t)g.gdn_hd_v, g.eps, dy);
+      cuda_check(cudaDeviceSynchronize(), "sync gdn_out_norm");
+      cuda_check(cudaMemcpy(head_norm.data(), dy, (std::size_t)g.gdn_hd_v * sizeof(float),
+                            cudaMemcpyDeviceToHost),
+                 "D2H head_norm");
+      cudaFree(dhead);
+      cudaFree(dz);
+      cudaFree(dnorm);
+      cudaFree(dy);
+    }
+    for (std::uint32_t d = 0; d < g.gdn_hd_v; ++d) {
+      gated[(std::size_t)hv * g.gdn_hd_v + d] = head_norm[d];
+    }
+  }
+
+  // 5) out proj：[hidden, vd] × gated -> out
+  const model::Matrix& out_proj = need(arch::TensorRole::GdnOut, "ssm_out.weight");
+  gemv_host(out_proj, gated, out);
+}
+
+// FullAttn mixer：xn -> out（hidden）。权重布局与 model.cpp full_attn_step 一致。
+// n_pos <= qsa_index_topk 或 indexer 关闭时走稠密；否则用 select_indexer_blocks 选块并
+// 展开成逐位置遮罩传给 gpu_full_attn（与 model.cpp full_attn_step 的 token_allowed 同构）。
+void full_attn_mixer(const LayerGeom& g, const WeightTable& w, const arch::Profile& p,
+                     std::uint32_t layer, const std::vector<float>& xn, FullState& st,
+                     std::uint32_t position, std::vector<float>& out) {
+  const auto adapter = arch::create_adapter(p.kind);
+  const std::string prefix =
+      model::layer_prefix_of_layer(p, *adapter, layer, /*full_attn=*/true);
+  const auto need = [&](arch::TensorRole role, const char* what) -> const model::Matrix& {
+    const model::Matrix* m = w.find(adapter->tensor_name(p, layer, role));
+    if (m == nullptr) {
+      throw Error(Error::Code::Contract, std::string("fused::full_attn_mixer: missing weight ") + what,
+                  "layer=" + std::to_string(layer));
+    }
+    return *m;
+  };
+
+  // 1) q/k/v 投影。attn_q 行 = 2*q_dim（前半 q、后半 gate，按 head 交错）。
+  const model::Matrix& attn_q = need(arch::TensorRole::AttnQ, "attn_q.weight");
+  const model::Matrix& attn_k = need(arch::TensorRole::AttnK, "attn_k.weight");
+  const model::Matrix& attn_v = need(arch::TensorRole::AttnV, "attn_v.weight");
+  std::vector<float> qgate, k_row, v_row;
+  gemv_host(attn_q, xn, qgate);
+  gemv_host(attn_k, xn, k_row);
+  gemv_host(attn_v, xn, v_row);
+
+  // 2) K 头归一 + partial RoPE（split-half NeoX，绝对位置）；V 不归一不旋转。
+  const model::Matrix& k_norm_m = need(arch::TensorRole::AttnKNorm, "attn_k_norm.weight");
+  std::vector<float> k_hat((std::size_t)g.kv_dim);
+  {
+    float* dk = nullptr;
+    cuda_check(cudaMalloc(&dk, k_hat.size() * sizeof(float)), "alloc k_hat");
+    cuda_check(cudaMemcpy(dk, k_row.data(), k_hat.size() * sizeof(float), cudaMemcpyHostToDevice),
+             "H2D k_row");
+    // rmsnorm：[n_kv_heads, head_dim] × k_norm（gpu_rmsnorm 期望 device 指针，权重先 H2D）
+    float* dkn = nullptr;
+    float* dknorm = nullptr;
+    cuda_check(cudaMalloc(&dkn, (std::size_t)g.n_kv_heads * g.head_dim * sizeof(float)),
+             "alloc k_hat out");
+    cuda_check(cudaMalloc(&dknorm, k_norm_m.data.size() * sizeof(float)), "alloc k_norm");
+    cuda_check(cudaMemcpy(dknorm, k_norm_m.data.data(), k_norm_m.data.size() * sizeof(float),
+                          cudaMemcpyHostToDevice),
+             "H2D k_norm");
+    gpu_rmsnorm(dk, dknorm, (std::int64_t)g.n_kv_heads, (std::int64_t)g.head_dim,
+              g.eps, dkn);
+    cudaFree(dknorm);
+    cuda_check(cudaDeviceSynchronize(), "sync k rmsnorm");
+    // partial RoPE：只旋转 k（q 传 nullptr 等价于 q_rows=0）
+    gpu_rope_partial_neox(nullptr, dkn, 0, (std::int64_t)g.n_kv_heads, (std::int64_t)g.head_dim,
+                        (std::int64_t)g.rotary_dim, g.rope_theta, (std::int64_t)position, nullptr);
+    cuda_check(cudaDeviceSynchronize(), "sync k rope");
+    cuda_check(cudaMemcpy(k_hat.data(), dkn, k_hat.size() * sizeof(float),
+                          cudaMemcpyDeviceToHost),
+             "D2H k_hat");
+    cudaFree(dk);
+    cudaFree(dkn);
+  }
+  // 追加到 KV 缓存
+  st.keys.insert(st.keys.end(), k_hat.begin(), k_hat.end());
+  st.values.insert(st.values.end(), v_row.begin(), v_row.end());
+
+  // 3) indexer K 缓存（单 KV 头）：投影 + norm + partial RoPE（旋转宽度 = idx_dim）。
+  std::vector<float> q_idx;
+  if (g.indexer) {
+    const model::Matrix& idx_q_m = need(arch::TensorRole::QsaIndexQ, "indexer.q_proj.weight");
+    const model::Matrix& idx_k_m = need(arch::TensorRole::QsaIndexK, "indexer.k_proj.weight");
+    const std::string q_norm_name = adapter->tensor_name(p, layer, arch::TensorRole::QsaIndexNorm);
+    const model::Matrix* idx_qn = w.find(q_norm_name);
+    const model::Matrix* idx_kn = w.find(model::indexer_k_norm_name(q_norm_name));
+    if (idx_qn == nullptr || idx_kn == nullptr) {
+      throw Error(Error::Code::Contract, "fused::full_attn_mixer: missing indexer norm weight",
+                  "layer=" + std::to_string(layer));
+    }
+    q_idx.clear();
+    std::vector<float> k_idx;
+    gemv_host(idx_q_m, xn, q_idx);
+    gemv_host(idx_k_m, xn, k_idx);
+    // q_idx 每 head 归一 + rope；k_idx 整体归一 + rope。用 GPU 算子。
+    float* dq = nullptr;
+    float* dkk = nullptr;
+    cuda_check(cudaMalloc(&dq, q_idx.size() * sizeof(float)), "alloc q_idx");
+    cuda_check(cudaMalloc(&dkk, k_idx.size() * sizeof(float)), "alloc k_idx");
+    cuda_check(cudaMemcpy(dq, q_idx.data(), q_idx.size() * sizeof(float), cudaMemcpyHostToDevice),
+             "H2D q_idx");
+    cuda_check(cudaMemcpy(dkk, k_idx.data(), k_idx.size() * sizeof(float), cudaMemcpyHostToDevice),
+             "H2D k_idx");
+    // q：[idx_heads, idx_dim] × idx_q_norm，然后 rope（rotary_dim = idx_dim，全旋转）
+    // gpu_rmsnorm 期望 device 指针，权重先 H2D
+    float* dqn_w = nullptr;
+    float* dkn_w = nullptr;
+    cuda_check(cudaMalloc(&dqn_w, idx_qn->data.size() * sizeof(float)), "alloc idx_q_norm");
+    cuda_check(cudaMalloc(&dkn_w, idx_kn->data.size() * sizeof(float)), "alloc idx_k_norm");
+    cuda_check(cudaMemcpy(dqn_w, idx_qn->data.data(), idx_qn->data.size() * sizeof(float),
+                          cudaMemcpyHostToDevice),
+             "H2D idx_q_norm");
+    cuda_check(cudaMemcpy(dkn_w, idx_kn->data.data(), idx_kn->data.size() * sizeof(float),
+                          cudaMemcpyHostToDevice),
+             "H2D idx_k_norm");
+    gpu_rmsnorm(dq, dqn_w, (std::int64_t)g.idx_heads, (std::int64_t)g.idx_dim,
+              g.eps, dq);
+    gpu_rope_partial_neox(dq, nullptr, (std::int64_t)g.idx_heads, 0, (std::int64_t)g.idx_dim,
+                        (std::int64_t)g.idx_dim, g.rope_theta, (std::int64_t)position, nullptr);
+    // k：[1, idx_dim] × idx_k_norm，然后 rope
+    gpu_rmsnorm(dkk, dkn_w, 1, (std::int64_t)g.idx_dim, g.eps, dkk);
+    gpu_rope_partial_neox(nullptr, dkk, 0, 1, (std::int64_t)g.idx_dim, (std::int64_t)g.idx_dim,
+                        g.rope_theta, (std::int64_t)position, nullptr);
+    cudaFree(dqn_w);
+    cudaFree(dkn_w);
+    cuda_check(cudaDeviceSynchronize(), "sync indexer norm+rope");
+    cuda_check(cudaMemcpy(q_idx.data(), dq, q_idx.size() * sizeof(float), cudaMemcpyDeviceToHost),
+             "D2H q_idx");
+    cuda_check(cudaMemcpy(k_idx.data(), dkk, k_idx.size() * sizeof(float), cudaMemcpyDeviceToHost),
+             "D2H k_idx");
+    cudaFree(dq);
+    cudaFree(dkk);
+    st.indexer_keys.insert(st.indexer_keys.end(), k_idx.begin(), k_idx.end());
+  }
+
+  // 4) 注意力。gpu_full_attn 支持可选的逐位置遮罩（pos_mask）：
+  //    n_pos > qsa_index_topk 且启用 indexer 时走 QSA 稀疏路径（select_indexer_blocks
+  //    选块 -> 展开成遮罩）；否则稠密（mask = null）。
+  const std::uint32_t n_pos = position + 1;
+  const bool sparse = g.indexer && p.attn.qsa_index_topk > 0 && n_pos > p.attn.qsa_index_topk;
+  std::vector<std::uint8_t> pos_mask;
+  if (sparse) {
+    const std::vector<std::uint32_t> selected = select_indexer_blocks(
+        q_idx, st.indexer_keys.data(), n_pos, position, g.idx_heads, g.idx_dim, g.idx_compress,
+        g.idx_budget_blocks);
+    pos_mask.assign(n_pos, 0);
+    for (std::uint32_t b : selected) {
+      const std::uint32_t begin = b * g.idx_compress;
+      const std::uint32_t end = std::min((b + 1) * g.idx_compress, n_pos);
+      for (std::uint32_t pos = begin; pos < end; ++pos) pos_mask[pos] = 1;
+    }
+  }
+  // q：[n_heads, head_dim]，每 head 归一 + rope
+  const model::Matrix& q_norm_m = need(arch::TensorRole::AttnQNorm, "attn_q_norm.weight");
+  std::vector<float> q_hat((std::size_t)g.q_dim);
+  std::vector<float> gate_compact((std::size_t)g.q_dim);
+  {
+    float* dq = nullptr;
+    cuda_check(cudaMalloc(&dq, qgate.size() * sizeof(float)), "alloc qgate");
+    cuda_check(cudaMemcpy(dq, qgate.data(), qgate.size() * sizeof(float), cudaMemcpyHostToDevice),
+             "H2D qgate");
+    // q 半区：[n_heads, head_dim]（前半），归一 + rope
+    float* dqn = nullptr;
+    cuda_check(cudaMalloc(&dqn, (std::size_t)g.q_dim * sizeof(float)), "alloc q_hat");
+    // qgate 布局 [n_heads, 2*head_dim]：前半 head_dim 是 q，后半是 gate。
+    // gpu_rmsnorm 需要连续 [n_heads, head_dim]，但 qgate 是交错的，先抽取到紧凑缓冲。
+    std::vector<float> q_raw((std::size_t)g.q_dim);
+    for (std::uint32_t h = 0; h < g.n_heads; ++h) {
+      for (std::uint32_t d = 0; d < g.head_dim; ++d) {
+        q_raw[(std::size_t)h * g.head_dim + d] =
+            qgate[(std::size_t)h * 2 * g.head_dim + d];
+        gate_compact[(std::size_t)h * g.head_dim + d] =
+            qgate[(std::size_t)h * 2 * g.head_dim + g.head_dim + d];
+      }
+    }
+    float* dqr = nullptr;
+    cuda_check(cudaMalloc(&dqr, q_raw.size() * sizeof(float)), "alloc q_raw");
+    cuda_check(cudaMemcpy(dqr, q_raw.data(), q_raw.size() * sizeof(float), cudaMemcpyHostToDevice),
+             "H2D q_raw");
+    // gpu_rmsnorm 期望 device 指针，q_norm 权重先 H2D
+    float* dqn_w = nullptr;
+    cuda_check(cudaMalloc(&dqn_w, q_norm_m.data.size() * sizeof(float)), "alloc q_norm");
+    cuda_check(cudaMemcpy(dqn_w, q_norm_m.data.data(), q_norm_m.data.size() * sizeof(float),
+                          cudaMemcpyHostToDevice),
+             "H2D q_norm");
+    gpu_rmsnorm(dqr, dqn_w, (std::int64_t)g.n_heads, (std::int64_t)g.head_dim,
+              g.eps, dqn);
+    cudaFree(dqn_w);
+    gpu_rope_partial_neox(dqn, nullptr, (std::int64_t)g.n_heads, 0, (std::int64_t)g.head_dim,
+                        (std::int64_t)g.rotary_dim, g.rope_theta, (std::int64_t)position, nullptr);
+    cuda_check(cudaDeviceSynchronize(), "sync q norm+rope");
+    cuda_check(cudaMemcpy(q_hat.data(), dqn, q_hat.size() * sizeof(float), cudaMemcpyDeviceToHost),
+             "D2H q_hat");
+    cudaFree(dq);
+    cudaFree(dqr);
+    cudaFree(dqn);
+  }
+
+  // KV 缓存上传（每步追加后全量上传；正确性优先，不做增量）。
+  float* dkeys = nullptr;
+  float* dvalues = nullptr;
+  float* dq_hat = nullptr;
+  float* dgate = nullptr;
+  float* dcombined = nullptr;
+  float* dy = nullptr;
+  const std::size_t keys_bytes = st.keys.size() * sizeof(float);
+  const std::size_t values_bytes = st.values.size() * sizeof(float);
+  cuda_check(cudaMalloc(&dkeys, keys_bytes), "alloc keys");
+  cuda_check(cudaMalloc(&dvalues, values_bytes), "alloc values");
+  cuda_check(cudaMalloc(&dq_hat, q_hat.size() * sizeof(float)), "alloc q_hat");
+  cuda_check(cudaMalloc(&dgate, gate_compact.size() * sizeof(float)), "alloc gate");
+  cuda_check(cudaMalloc(&dcombined, (std::size_t)g.q_dim * sizeof(float)), "alloc combined");
+  cuda_check(cudaMalloc(&dy, (std::size_t)g.q_dim * sizeof(float)), "alloc y");
+  cuda_check(cudaMemcpy(dkeys, st.keys.data(), keys_bytes, cudaMemcpyHostToDevice), "H2D keys");
+  cuda_check(cudaMemcpy(dvalues, st.values.data(), values_bytes, cudaMemcpyHostToDevice),
+           "H2D values");
+  cuda_check(cudaMemcpy(dq_hat, q_hat.data(), q_hat.size() * sizeof(float), cudaMemcpyHostToDevice),
+           "H2D q_hat");
+  cuda_check(cudaMemcpy(dgate, gate_compact.data(), gate_compact.size() * sizeof(float),
+                        cudaMemcpyHostToDevice),
+           "H2D gate");
+  // gpu_full_attn：out = 注意力加权，y = out * sigmoid(gate)。稀疏时传 pos_mask。
+  float* dmask = nullptr;
+  if (!pos_mask.empty()) {
+    cuda_check(cudaMalloc(&dmask, pos_mask.size()), "alloc pos_mask");
+    cuda_check(cudaMemcpy(dmask, pos_mask.data(), pos_mask.size(), cudaMemcpyHostToDevice),
+               "H2D pos_mask");
+  }
+  gpu_full_attn(dq_hat, dkeys, dvalues, (std::int64_t)n_pos, (std::int64_t)g.n_heads,
+              (std::int64_t)g.n_kv_heads, (std::int64_t)g.head_dim, dcombined, dgate, dy,
+              dmask ? reinterpret_cast<const unsigned char*>(dmask) : nullptr);
+  cuda_check(cudaDeviceSynchronize(), "sync full_attn");
+  std::vector<float> combined_y((std::size_t)g.q_dim);
+  cuda_check(cudaMemcpy(combined_y.data(), dy, combined_y.size() * sizeof(float),
+                        cudaMemcpyDeviceToHost),
+           "D2H combined");
+  cudaFree(dkeys);
+  cudaFree(dvalues);
+  cudaFree(dq_hat);
+  cudaFree(dgate);
+  cudaFree(dcombined);
+  cudaFree(dy);
+  if (dmask) cudaFree(dmask);
+
+  // 5) out proj：[hidden, q_dim] × combined -> out
+  const model::Matrix& attn_o = need(arch::TensorRole::AttnO, "attn_o.weight");
+  gemv_host(attn_o, combined_y, out);
+}
+
+// ---------------------------------------------------------------------------
+// CPU 参考 mixer（照抄 model.cpp gdn_step / full_attn_step 逻辑，用 ops.cpp 的 CPU 算子）。
+// 用于与 fused::*_mixer（GPU 路径）逐元素对拍。CpuReferenceModel 只暴露整模型 forward，
+// 无单层 step 接口；gdn_step/full_attn_step 在匿名 namespace 内不可见，故在此重建 CPU 参考。
+// 这是**同源转录参考**，不是 CpuReferenceModel 本体；其语义正确性由 M2-1 的
+// tests/model/test_real_weights.cpp 独立验证。
+// ---------------------------------------------------------------------------
+void cpu_gdn_mixer(const LayerGeom& g, const WeightTable& w, const arch::Profile& p,
+                   std::uint32_t layer, const std::vector<float>& xn, GdnState& st,
+                   std::vector<float>& out) {
+  const auto adapter = arch::create_adapter(p.kind);
+  const std::string prefix =
+      model::layer_prefix_of_layer(p, *adapter, layer, /*full_attn=*/false);
+  const auto need = [&](arch::TensorRole role) -> const model::Matrix& {
+    const model::Matrix* m = w.find(adapter->tensor_name(p, layer, role));
+    if (m == nullptr) throw Error(Error::Code::Contract, "cpu_gdn_mixer: missing weight");
+    return *m;
+  };
+  const auto matvec = [](const model::Matrix& m, const float* x) {
+    std::vector<float> y((std::size_t)m.rows);
+    for (std::uint32_t r = 0; r < m.rows; ++r) {
+      float acc = 0.0f;
+      for (std::uint32_t c = 0; c < m.cols; ++c) acc += m.at(r, c) * x[c];
+      y[r] = acc;
+    }
+    return y;
+  };
+
+  const model::Matrix& qkvz = need(arch::TensorRole::GdnQkv);
+  const std::vector<float> qkvz_out = matvec(qkvz, xn.data());
+
+  // conv1d（taps 最旧->最新，fused SiLU）
+  const model::Matrix& conv_w = need(arch::TensorRole::GdnConvW);
+  std::vector<float> conv_b;
+  const bool has_bias =
+      [&]() {
+        if (const model::Matrix* cb = w.find(adapter->tensor_name(p, layer, arch::TensorRole::GdnConvB))) {
+          conv_b.assign(cb->data.begin(), cb->data.end());
+          return true;
+        }
+        return false;
+      }();
+  const std::uint32_t K = g.conv_k;
+  std::vector<float> cur((std::size_t)g.conv_ch);
+  for (std::uint32_t c = 0; c < g.conv_ch; ++c) cur[c] = qkvz_out[c];
+  std::vector<float> conv_out((std::size_t)g.conv_ch, 0.0f);
+  for (std::uint32_t c = 0; c < g.conv_ch; ++c) {
+    const float* wr = conv_w.row(c);
+    float acc = has_bias ? conv_b[c] : 0.0f;
+    for (std::uint32_t j = 0; j < K; ++j) {
+      const float xval = (j + 1 < K) ? st.conv_hist[(std::size_t)j * g.conv_ch + c] : cur[c];
+      acc += wr[j] * xval;
+    }
+    conv_out[c] = model::silu_cpu(acc);
+  }
+  if (K > 1) {
+    std::move(st.conv_hist.begin() + g.conv_ch, st.conv_hist.end(), st.conv_hist.begin());
+    std::copy(cur.begin(), cur.end(), st.conv_hist.end() - g.conv_ch);
+  }
+
+  // beta/alpha 门控
+  const model::Matrix& ba = need(arch::TensorRole::GdnDown);
+  const std::vector<float> ba_out = matvec(ba, xn.data());
+  const model::Matrix& a_mat = need(arch::TensorRole::GdnAlog);
+  const float* a_log = a_mat.data.data();
+  std::vector<float> dt_bias((std::size_t)g.gdn_v_heads, 0.0f);
+  if (const model::Matrix* dtb = w.find(model::layer_dt_bias_name(prefix))) {
+    for (std::uint32_t hv = 0; hv < g.gdn_v_heads; ++hv) dt_bias[hv] = dtb->at(0, hv);
+  }
+  std::vector<float> alpha_decay((std::size_t)g.gdn_v_heads, 0.0f);
+  std::vector<float> beta_val((std::size_t)g.gdn_v_heads, 0.0f);
+  for (std::uint32_t hv = 0; hv < g.gdn_v_heads; ++hv) {
+    beta_val[hv] = model::sigmoid_cpu(ba_out[hv]);
+    const float alpha_logit = ba_out[g.gdn_v_heads + hv] + dt_bias[hv];
+    const float log_g = -std::exp(a_log[hv]) * model::softplus_cpu(alpha_logit);
+    alpha_decay[hv] = std::exp(log_g);
+  }
+
+  const model::Matrix& ssm_norm_m = need(arch::TensorRole::GdnNorm);
+  const float* ssm_norm = ssm_norm_m.data.data();
+  const std::uint64_t conv_base_v = 2ull * g.kd;
+  const std::uint64_t gate_base = 2ull * g.kd + g.vd;
+  const float qk_scale = 1.0f / std::sqrt((float)g.gdn_hd_k);
+  const float l2_eps = 1.0e-6f;
+  std::vector<float> gated((std::size_t)g.vd, 0.0f);
+  std::vector<float> q_h((std::size_t)g.gdn_hd_k);
+  std::vector<float> k_h((std::size_t)g.gdn_hd_k);
+  std::vector<float> head_out((std::size_t)g.gdn_hd_v);
+  std::vector<float> head_norm((std::size_t)g.gdn_hd_v);
+  for (std::uint32_t hv = 0; hv < g.gdn_v_heads; ++hv) {
+    const std::uint32_t hk = hv / g.gdn_group;
+    for (std::uint32_t d = 0; d < g.gdn_hd_k; ++d) {
+      q_h[d] = conv_out[(std::size_t)hk * g.gdn_hd_k + d];
+      k_h[d] = conv_out[(std::size_t)g.kd + (std::size_t)hk * g.gdn_hd_k + d];
+    }
+    model::l2norm_scaled_cpu(q_h.data(), g.gdn_hd_k, l2_eps, qk_scale);
+    model::l2norm_scaled_cpu(k_h.data(), g.gdn_hd_k, l2_eps, 1.0f);
+    const float* v_h = conv_out.data() + conv_base_v + (std::size_t)hv * g.gdn_hd_v;
+    const float* z_h = qkvz_out.data() + gate_base + (std::size_t)hv * g.gdn_hd_v;
+    float* S = st.ssm.data() + (std::size_t)hv * g.gdn_hd_v * g.gdn_hd_k;
+    const float alpha = alpha_decay[hv];
+    const float beta = beta_val[hv];
+    for (std::uint32_t dv = 0; dv < g.gdn_hd_v; ++dv) {
+      float* row = S + (std::size_t)dv * g.gdn_hd_k;
+      float pred = 0.0f;
+      for (std::uint32_t dk = 0; dk < g.gdn_hd_k; ++dk) pred += row[dk] * k_h[dk];
+      const float delta = beta * (v_h[dv] - alpha * pred);
+      float o = 0.0f;
+      for (std::uint32_t dk = 0; dk < g.gdn_hd_k; ++dk) {
+        row[dk] = alpha * row[dk] + delta * k_h[dk];
+        o += row[dk] * q_h[dk];
+      }
+      head_out[dv] = o;
+    }
+    model::rmsnorm_cpu(head_out.data(), ssm_norm, g.gdn_hd_v, g.eps, head_norm.data());
+    for (std::uint32_t dv = 0; dv < g.gdn_hd_v; ++dv) {
+      gated[(std::size_t)hv * g.gdn_hd_v + dv] = head_norm[dv] * model::sigmoid_cpu(z_h[dv]);
+    }
+  }
+
+  const model::Matrix& out_proj = need(arch::TensorRole::GdnOut);
+  out.assign((std::size_t)out_proj.rows, 0.0f);
+  for (std::uint32_t r = 0; r < out_proj.rows; ++r) {
+    float acc = 0.0f;
+    for (std::uint32_t c = 0; c < out_proj.cols; ++c) acc += out_proj.at(r, c) * gated[c];
+    out[r] = acc;
+  }
+}
+
+// CPU FullAttn mixer（照抄 model.cpp full_attn_step；稠密与 QSA 稀疏两条路径都覆盖，
+// 稀疏条件与 token_allowed 同构）。
+void cpu_full_attn_mixer(const LayerGeom& g, const WeightTable& w, const arch::Profile& p,
+                         std::uint32_t layer, const std::vector<float>& xn, FullState& st,
+                         std::uint32_t position, std::vector<float>& out) {
+  const auto adapter = arch::create_adapter(p.kind);
+  const auto need = [&](arch::TensorRole role) -> const model::Matrix& {
+    const model::Matrix* m = w.find(adapter->tensor_name(p, layer, role));
+    if (m == nullptr) throw Error(Error::Code::Contract, "cpu_full_attn_mixer: missing weight");
+    return *m;
+  };
+  const auto matvec = [](const model::Matrix& m, const float* x) {
+    std::vector<float> y((std::size_t)m.rows);
+    for (std::uint32_t r = 0; r < m.rows; ++r) {
+      float acc = 0.0f;
+      for (std::uint32_t c = 0; c < m.cols; ++c) acc += m.at(r, c) * x[c];
+      y[r] = acc;
+    }
+    return y;
+  };
+
+  const model::Matrix& attn_q = need(arch::TensorRole::AttnQ);
+  const model::Matrix& attn_k = need(arch::TensorRole::AttnK);
+  const model::Matrix& attn_v = need(arch::TensorRole::AttnV);
+  const std::vector<float> qgate = matvec(attn_q, xn.data());
+  const std::vector<float> k_row = matvec(attn_k, xn.data());
+  const std::vector<float> v_row = matvec(attn_v, xn.data());
+
+  const model::Matrix& q_norm_m = need(arch::TensorRole::AttnQNorm);
+  const model::Matrix& k_norm_m = need(arch::TensorRole::AttnKNorm);
+  const float* q_norm = q_norm_m.data.data();
+  const float* k_norm = k_norm_m.data.data();
+
+  std::vector<float> k_hat((std::size_t)g.kv_dim);
+  for (std::uint32_t kh = 0; kh < g.n_kv_heads; ++kh) {
+    float* dst = k_hat.data() + (std::size_t)kh * g.head_dim;
+    const float* src = k_row.data() + (std::size_t)kh * g.head_dim;
+    model::rmsnorm_cpu(src, k_norm, g.head_dim, g.eps, dst);
+    model::rope_partial_neox_cpu(dst, g.head_dim, g.rotary_dim, g.rope_theta, position);
+  }
+  st.keys.insert(st.keys.end(), k_hat.begin(), k_hat.end());
+  st.values.insert(st.values.end(), v_row.begin(), v_row.end());
+
+  // indexer q/k 缓存（与 GPU 路径同一份投影/norm/rope 结果）；只在稀疏选择时用到。
+  std::vector<float> q_idx;
+  if (g.indexer) {
+    const model::Matrix& idx_q_m = need(arch::TensorRole::QsaIndexQ);
+    const model::Matrix& idx_k_m = need(arch::TensorRole::QsaIndexK);
+    const std::string q_norm_name = adapter->tensor_name(p, layer, arch::TensorRole::QsaIndexNorm);
+    const model::Matrix* idx_qn = w.find(q_norm_name);
+    const model::Matrix* idx_kn = w.find(model::indexer_k_norm_name(q_norm_name));
+    if (idx_qn == nullptr || idx_kn == nullptr) {
+      throw Error(Error::Code::Contract, "cpu_full_attn_mixer: missing indexer norm weight");
+    }
+    q_idx = matvec(idx_q_m, xn.data());
+    std::vector<float> k_idx = matvec(idx_k_m, xn.data());
+    for (std::uint32_t h = 0; h < g.idx_heads; ++h) {
+      model::rmsnorm_cpu(q_idx.data() + (std::size_t)h * g.idx_dim, idx_qn->data.data(),
+                         g.idx_dim, g.eps, q_idx.data() + (std::size_t)h * g.idx_dim);
+      model::rope_partial_neox_cpu(q_idx.data() + (std::size_t)h * g.idx_dim, g.idx_dim, g.idx_dim,
+                                   g.rope_theta, position);
+    }
+    model::rmsnorm_cpu(k_idx.data(), idx_kn->data.data(), g.idx_dim, g.eps, k_idx.data());
+    model::rope_partial_neox_cpu(k_idx.data(), g.idx_dim, g.idx_dim, g.rope_theta, position);
+    st.indexer_keys.insert(st.indexer_keys.end(), k_idx.begin(), k_idx.end());
+  }
+
+  const std::uint32_t n_pos = position + 1;
+  // QSA 稀疏条件与 model.cpp:357 一致；token_allowed 与 model.cpp:364-370 同构。
+  const bool sparse = g.indexer && p.attn.qsa_index_topk > 0 && n_pos > p.attn.qsa_index_topk;
+  std::vector<std::uint8_t> allowed(n_pos, 1);
+  if (sparse) {
+    std::fill(allowed.begin(), allowed.end(), 0);
+    const std::vector<std::uint32_t> selected = select_indexer_blocks(
+        q_idx, st.indexer_keys.data(), n_pos, position, g.idx_heads, g.idx_dim, g.idx_compress,
+        g.idx_budget_blocks);
+    for (std::uint32_t b : selected) {
+      const std::uint32_t begin = b * g.idx_compress;
+      const std::uint32_t end = std::min((b + 1) * g.idx_compress, n_pos);
+      for (std::uint32_t pos = begin; pos < end; ++pos) allowed[pos] = 1;
+    }
+  }
+  const float inv_sqrt_hd = 1.0f / std::sqrt((float)g.head_dim);
+  std::vector<float> combined((std::size_t)g.q_dim, 0.0f);
+  std::vector<float> q_head((std::size_t)g.head_dim);
+  // 每个 head 独立的作用域 scores，避免跨 head 残留（未打分位置读到的必须是本 head 的值）。
+  for (std::uint32_t h = 0; h < g.n_heads; ++h) {
+    std::vector<float> scores((std::size_t)n_pos, 0.0f);
+    const float* gate = qgate.data() + (std::size_t)h * 2 * g.head_dim + g.head_dim;
+    const float* q_raw = qgate.data() + (std::size_t)h * 2 * g.head_dim;
+    model::rmsnorm_cpu(q_raw, q_norm, g.head_dim, g.eps, q_head.data());
+    model::rope_partial_neox_cpu(q_head.data(), g.head_dim, g.rotary_dim, g.rope_theta, position);
+    const std::uint32_t kh = h / g.gqa_ratio;
+    float max_score = -std::numeric_limits<float>::infinity();
+    for (std::uint32_t pos = 0; pos < n_pos; ++pos) {
+      if (!allowed[pos]) continue;
+      const float* kk = st.keys.data() + (std::size_t)pos * g.kv_dim + (std::size_t)kh * g.head_dim;
+      float s = 0.0f;
+      for (std::uint32_t d = 0; d < g.head_dim; ++d) s += q_head[d] * kk[d];
+      s *= inv_sqrt_hd;
+      scores[pos] = s;
+      max_score = std::max(max_score, s);
+    }
+    float denom = 0.0f;
+    for (std::uint32_t pos = 0; pos < n_pos; ++pos) {
+      if (!allowed[pos]) continue;
+      scores[pos] = std::exp(scores[pos] - max_score);
+      denom += scores[pos];
+    }
+    float* dst = combined.data() + (std::size_t)h * g.head_dim;
+    // scores[] 在打分循环里对 allowed 的位置才赋值，未打分的位置保持 0（不是 -inf）；
+    // 第二个循环用同一 allowed 过滤，因此不会被读到。
+    for (std::uint32_t pos = 0; pos < n_pos; ++pos) {
+      if (!allowed[pos]) continue;
+      const float prob = scores[pos] / denom;
+      if (!(prob > 0.0f)) continue;
+      const float* vv = st.values.data() + (std::size_t)pos * g.kv_dim + (std::size_t)kh * g.head_dim;
+      for (std::uint32_t d = 0; d < g.head_dim; ++d) dst[d] += prob * vv[d];
+    }
+    for (std::uint32_t d = 0; d < g.head_dim; ++d) dst[d] *= model::sigmoid_cpu(gate[d]);
+  }
+
+  const model::Matrix& attn_o = need(arch::TensorRole::AttnO);
+  out.assign((std::size_t)attn_o.rows, 0.0f);
+  for (std::uint32_t r = 0; r < attn_o.rows; ++r) {
+    float acc = 0.0f;
+    for (std::uint32_t c = 0; c < attn_o.cols; ++c) acc += attn_o.at(r, c) * combined[c];
+    out[r] = acc;
+  }
+}
+
+
+// ---------------------------------------------------------------------------
+// MoE FFN：路由（GPU）+ 专家 SwiGLU 加权和 + shared expert（GPU）。
+// 语义对齐 model.cpp moe_step:455-545。专家权重是 per-expert 堆叠的大矩阵
+// （gate_exps/up_exps 行 = n_experts*intermediate，down_exps 行 = n_experts*hidden），
+// 这里用既有 gemv_f32 走 host 往返（正确性优先；量化权重路径见 M3 的 gemv_quant/mmvq）。
+// ---------------------------------------------------------------------------
+
+/// 单个 expert 的 SwiGLU：prod[i] = silu(gate_row_i · xn) * up_row_i · xn，
+/// 再 y[o] = Σ_i down_row_oi * prod[i]。与 model.cpp:487-505 的累加顺序一致。
+void moe_expert_ffn(const model::Matrix& gate_exps, const model::Matrix& up_exps,
+                    const model::Matrix& down_exps, std::uint64_t expert, std::uint32_t exp_w,
+                    std::uint32_t hidden, const std::vector<float>& xn, std::vector<float>& y) {
+  y.assign(hidden, 0.0f);
+  std::vector<float> prod(exp_w, 0.0f);
+  for (std::uint32_t i = 0; i < exp_w; ++i) {
+    const float* gr = gate_exps.row((expert * exp_w + i));
+    const float* ur = up_exps.row((expert * exp_w + i));
+    float ga = 0.0f;
+    for (std::uint64_t c = 0; c < hidden; ++c) ga += gr[c] * xn[c];
+    float ua = 0.0f;
+    for (std::uint64_t c = 0; c < hidden; ++c) ua += ur[c] * xn[c];
+    prod[i] = model::silu_cpu(ga) * ua;
+  }
+  for (std::uint64_t o = 0; o < hidden; ++o) {
+    const float* dr = down_exps.row(expert * hidden + o);
+    float acc = 0.0f;
+    for (std::uint32_t i = 0; i < exp_w; ++i) acc += dr[i] * prod[i];
+    y[(std::size_t)o] = acc;
+  }
+}
+
+/// MoE 前向：xn -> out。GPU 路径 = gpu_moe_route 选路由 + moe_expert_ffn 聚合 +
+/// shared expert（sigmoid gate）。CPU 参考 = fused::cpu_moe_step（同源转录）。
+void moe_ffn(const LayerGeom& g, const WeightTable& w, const arch::Profile& p, std::uint32_t layer,
+             const std::vector<float>& xn, std::vector<float>& out) {
+  const auto adapter = arch::create_adapter(p.kind);
+  const arch::MoeDesc& moe = p.moe;
+  const std::string router_name = adapter->tensor_name(p, layer, arch::TensorRole::MoeGate);
+  const auto need = [&](arch::TensorRole role, const char* what) -> const model::Matrix& {
+    const model::Matrix* m = w.find(adapter->tensor_name(p, layer, role));
+    if (m == nullptr) {
+      throw Error(Error::Code::Contract, std::string("fused::moe_ffn: missing weight ") + what,
+                  "layer=" + std::to_string(layer));
+    }
+    return *m;
+  };
+  // 按张量名查（专家 up / shared router gate 没有独立 TensorRole，是兄弟张量，
+  // 名字派生见 geom.hpp::moe_up_exps_name / shared_router_gate_name）。
+  const auto need_name = [&](const std::string& name, const char* what) -> const model::Matrix& {
+    const model::Matrix* m = w.find(name);
+    if (m == nullptr) {
+      throw Error(Error::Code::Contract, std::string("fused::moe_ffn: missing weight ") + what +
+                                             " (" + name + ")",
+                  "layer=" + std::to_string(layer));
+    }
+    return *m;
+  };
+  const model::Matrix& router = need(arch::TensorRole::MoeGate, "ffn_gate.weight");
+  if (router.rows != moe.n_experts) {
+    throw Error(Error::Code::Contract, "fused::moe_ffn: router rows mismatch",
+                "layer=" + std::to_string(layer));
+  }
+  const std::vector<float> logits = [&]() {
+    std::vector<float> y((std::size_t)router.rows);
+    gemv_host(router, xn, y);
+    return y;
+  }();
+
+  // 路由：GPU kernel。sel_expert/sel_weight 容量 top_k；实际写出数量由 kernel 决定。
+  const std::uint32_t top_k = moe.experts_per_token;
+  std::vector<std::int32_t> g_expert(top_k, -1);
+  std::vector<float> g_weight(top_k, 0.0f);
+  {
+    float* dlogits = nullptr;
+    std::int32_t* d_expert = nullptr;
+    float* d_weight = nullptr;
+    cuda_check(cudaMalloc(&dlogits, logits.size() * sizeof(float)), "moe alloc logits");
+    cuda_check(cudaMalloc(&d_expert, (std::size_t)top_k * sizeof(std::int32_t)), "moe alloc expert");
+    cuda_check(cudaMalloc(&d_weight, (std::size_t)top_k * sizeof(float)), "moe alloc weight");
+    cuda_check(cudaMemcpy(dlogits, logits.data(), logits.size() * sizeof(float),
+                          cudaMemcpyHostToDevice),
+               "moe H2D logits");
+    gpu_moe_route(dlogits, (std::int64_t)moe.n_experts, (std::int64_t)top_k,
+                  moe.score_function == "sigmoid", (std::int64_t)moe.n_group,
+                  (std::int64_t)moe.topk_group, moe.renormalize, d_expert, d_weight);
+    cuda_check(cudaDeviceSynchronize(), "moe sync route");
+    cuda_check(cudaMemcpy(g_expert.data(), d_expert, (std::size_t)top_k * sizeof(std::int32_t),
+                          cudaMemcpyDeviceToHost),
+               "moe D2H expert");
+    cuda_check(cudaMemcpy(g_weight.data(), d_weight, (std::size_t)top_k * sizeof(float),
+                          cudaMemcpyDeviceToHost),
+               "moe D2H weight");
+    cudaFree(dlogits);
+    cudaFree(d_expert);
+    cudaFree(d_weight);
+  }
+
+  const std::string gate_exps_name =
+      adapter->tensor_name(p, layer, arch::TensorRole::MoeExpGateUp);
+  const model::Matrix& gate_exps = need(arch::TensorRole::MoeExpGateUp, "ffn_exps.gate");
+  const model::Matrix& up_exps = need_name(model::moe_up_exps_name(gate_exps_name), "ffn_exps.up");
+  const model::Matrix& down_exps = need(arch::TensorRole::MoeExpDown, "ffn_exps.down");
+  if (gate_exps.rows != up_exps.rows || gate_exps.rows % moe.n_experts != 0) {
+    throw Error(Error::Code::Contract, "fused::moe_ffn: expert stack shape mismatch",
+                "layer=" + std::to_string(layer));
+  }
+  const std::uint32_t exp_w = (std::uint32_t)(gate_exps.rows / moe.n_experts);
+
+  out.assign((std::size_t)g.hidden, 0.0f);
+  std::vector<float> y_e;
+  for (std::size_t i = 0; i < g_expert.size(); ++i) {
+    if (g_expert[i] < 0) continue;  // kernel 未写出的槽位
+    moe_expert_ffn(gate_exps, up_exps, down_exps, (std::uint64_t)g_expert[i], exp_w, g.hidden, xn,
+                   y_e);
+    for (std::uint64_t o = 0; o < g.hidden; ++o) {
+      out[(std::size_t)o] += g_weight[i] * y_e[(std::size_t)o];
+    }
+  }
+
+  // shared expert：gate = sigmoid(score_row · xn)，输出按该 gate 加权累加。
+  if (moe.shared_experts > 0) {
+    const model::Matrix& shared_router =
+        need_name(model::shared_router_gate_name(router_name), "ffn_shared_gate router");
+    float score = 0.0f;
+    for (std::uint64_t c = 0; c < g.hidden; ++c) score += shared_router.at(0, c) * xn[(std::size_t)c];
+    const float shared_gate = model::sigmoid_cpu(score);
+    const model::Matrix& s_gate = need(arch::TensorRole::MoeSharedGate, "ffn_shared.gate");
+    const model::Matrix& s_up = need(arch::TensorRole::MoeSharedUp, "ffn_shared.up");
+    const model::Matrix& s_down = need(arch::TensorRole::MoeSharedDown, "ffn_shared.down");
+    if (s_gate.rows == 0 || s_up.rows != s_gate.rows) {
+      throw Error(Error::Code::Contract, "fused::moe_ffn: shared expert shape mismatch",
+                  "layer=" + std::to_string(layer));
+    }
+    const std::uint32_t sw = (std::uint32_t)s_gate.rows;
+    std::vector<float> sg, su;
+    gemv_host(s_gate, xn, sg);
+    gemv_host(s_up, xn, su);
+    std::vector<float> sp(sw, 0.0f);
+    for (std::uint32_t i = 0; i < sw; ++i) sp[i] = model::silu_cpu(sg[i]) * su[i];
+    std::vector<float> sh_out;
+    gemv_host(s_down, sp, sh_out);
+    for (std::uint64_t o = 0; o < g.hidden; ++o) {
+      out[(std::size_t)o] += shared_gate * sh_out[(std::size_t)o];
+    }
+  }
+}
+
+
+// ---------------------------------------------------------------------------
+// CPU MoE 参考（同源转录，照抄 model.cpp moe_step:455-545）。
+// 与 fused::moe_ffn 对拍：路由用 compute_moe_route（ops.cpp），专家聚合与 shared
+// expert 用与 model.cpp 相同的顺序求和。
+// ---------------------------------------------------------------------------
+void cpu_moe_step(const LayerGeom& g, const WeightTable& w, const arch::Profile& p,
+                  std::uint32_t layer, const std::vector<float>& xn, std::vector<float>& out) {
+  const auto adapter = arch::create_adapter(p.kind);
+  const arch::MoeDesc& moe = p.moe;
+  const std::string router_name = adapter->tensor_name(p, layer, arch::TensorRole::MoeGate);
+  const auto need = [&](arch::TensorRole role) -> const model::Matrix& {
+    const model::Matrix* m = w.find(adapter->tensor_name(p, layer, role));
+    if (m == nullptr) throw Error(Error::Code::Contract, "fused::cpu_moe_step: missing weight");
+    return *m;
+  };
+  const auto need_name = [&](const std::string& name) -> const model::Matrix& {
+    const model::Matrix* m = w.find(name);
+    if (m == nullptr) throw Error(Error::Code::Contract, "fused::cpu_moe_step: missing weight");
+    return *m;
+  };
+  const auto matvec_vec = [](const model::Matrix& m, const float* x) {
+    std::vector<float> y((std::size_t)m.rows);
+    for (std::uint64_t r = 0; r < m.rows; ++r) {
+      float acc = 0.0f;
+      const float* row = m.row(r);
+      for (std::uint64_t c = 0; c < m.cols; ++c) acc += row[c] * x[c];
+      y[(std::size_t)r] = acc;
+    }
+    return y;
+  };
+
+  const model::Matrix& router = need(arch::TensorRole::MoeGate);
+  const std::vector<float> router_logits = matvec_vec(router, xn.data());
+  const std::vector<MoeRouteEntry> route = compute_moe_route(moe, router_logits);
+
+  const std::string gate_exps_name =
+      adapter->tensor_name(p, layer, arch::TensorRole::MoeExpGateUp);
+  const model::Matrix& gate_exps = need(arch::TensorRole::MoeExpGateUp);
+  const model::Matrix& up_exps = need_name(model::moe_up_exps_name(gate_exps_name));
+  const model::Matrix& down_exps = need(arch::TensorRole::MoeExpDown);
+  const std::uint32_t exp_w = (std::uint32_t)(gate_exps.rows / moe.n_experts);
+
+  out.assign((std::size_t)g.hidden, 0.0f);
+  std::vector<float> prod(exp_w, 0.0f);
+  std::vector<float> y_e((std::size_t)g.hidden, 0.0f);
+  for (const MoeRouteEntry& entry : route) {
+    const std::uint64_t e = entry.expert;
+    const float* g_base = gate_exps.row(e * exp_w);
+    const float* u_base = up_exps.row(e * exp_w);
+    for (std::uint32_t i = 0; i < exp_w; ++i) {
+      const float* gr = g_base + (std::size_t)i * g.hidden;
+      const float* ur = u_base + (std::size_t)i * g.hidden;
+      float ga = 0.0f;
+      float ua = 0.0f;
+      for (std::uint64_t c = 0; c < g.hidden; ++c) {
+        ga += gr[c] * xn[(std::size_t)c];
+        ua += ur[c] * xn[(std::size_t)c];
+      }
+      prod[i] = model::silu_cpu(ga) * ua;
+    }
+    for (std::uint64_t o = 0; o < g.hidden; ++o) {
+      const float* dr = down_exps.row(e * g.hidden + o);
+      float acc = 0.0f;
+      for (std::uint32_t i = 0; i < exp_w; ++i) acc += dr[i] * prod[i];
+      y_e[(std::size_t)o] = acc;
+    }
+    for (std::uint64_t o = 0; o < g.hidden; ++o) {
+      out[(std::size_t)o] += entry.weight * y_e[(std::size_t)o];
+    }
+  }
+
+  if (moe.shared_experts > 0) {
+    const model::Matrix& shared_router = need_name(model::shared_router_gate_name(router_name));
+    float score = 0.0f;
+    for (std::uint64_t c = 0; c < g.hidden; ++c) {
+      score += shared_router.at(0, c) * xn[(std::size_t)c];
+    }
+    const float shared_gate = model::sigmoid_cpu(score);
+    const model::Matrix& s_gate = need(arch::TensorRole::MoeSharedGate);
+    const model::Matrix& s_up = need(arch::TensorRole::MoeSharedUp);
+    const model::Matrix& s_down = need(arch::TensorRole::MoeSharedDown);
+    const std::uint32_t sw = (std::uint32_t)s_gate.rows;
+    const std::vector<float> sg = matvec_vec(s_gate, xn.data());
+    const std::vector<float> su = matvec_vec(s_up, xn.data());
+    std::vector<float> sp(sw, 0.0f);
+    for (std::uint32_t i = 0; i < sw; ++i) sp[i] = model::silu_cpu(sg[i]) * su[i];
+    std::vector<float> sh_out((std::size_t)g.hidden, 0.0f);
+    for (std::uint64_t o = 0; o < s_down.rows; ++o) {
+      const float* dr = s_down.row(o);
+      float acc = 0.0f;
+      for (std::uint32_t i = 0; i < sw; ++i) acc += dr[i] * sp[i];
+      sh_out[(std::size_t)o] = acc;
+    }
+    for (std::uint64_t o = 0; o < g.hidden; ++o) {
+      out[(std::size_t)o] += shared_gate * sh_out[(std::size_t)o];
+    }
+  }
+}
+
+}  // namespace fused
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// 9) 真实 bundle 单层 GPU gate（任务项 3）
+//
+// 用 GgufWeightTable（只读，单窗口缓存，峰值 RSS ≤ 8 GB）流式读取真实
+// layer 0（GDN）与 layer 3（FullAttn+QSA）的权重，GPU 算子路径 vs 同源转录 CPU
+// 参考对拍。**不改 src/model/**；PLE 表查不在本任务范围（由 T-4 w-kvple2 负责）。
+// bundle 缺失或 PT10_REAL_WEIGHTS 未设置 → exit 77（SKIP，对齐 CMake SKIP_RETURN_CODE 77）。
+// ---------------------------------------------------------------------------
+
+/// 从全量 Profile 派生只含单层的 mini Profile（与 tests/model/test_real_weights.cpp 同构）。
+arch::Profile mini_profile_of(const arch::Profile& full, std::uint32_t layer) {
+  arch::Profile p = full;
+  p.n_layers = 1;
+  p.layer_kinds.assign(1, full.layer_kinds.at(layer));
+  p.layer_has_ple.assign(1, full.layer_has_ple.at(layer));
+  return p;
+}
+
+/// 单层窗口 WeightTable：把 mini 的层索引 0 映射到真实层 L 的张量名。
+class LayerWindowTable final : public WeightTable {
+ public:
+  LayerWindowTable(const model::GgufWeightTable& inner, std::uint32_t real_layer)
+      : inner_(inner), real_layer_(real_layer) {}
+
+  const model::Matrix* find(std::string_view tensor_name) const override {
+    if (tensor_name.size() >= 6 && tensor_name.compare(0, 6, "blk.0.") == 0) {
+      const std::string mapped =
+          "blk." + std::to_string(real_layer_) + "." + std::string(tensor_name.substr(6));
+      return inner_.find(mapped);
+    }
+    return inner_.find(tensor_name);
+  }
+
+ private:
+  const model::GgufWeightTable& inner_;
+  std::uint32_t real_layer_;
+};
+
+std::string real_manifest_path() {
+  if (const char* e = std::getenv("PT10_QWEN4_MANIFEST")) return e;
+  return "/public/llm/models/qwen/qwen4-35b-a3b-gguf/Qwen4-35B-A3B-OpenUncensored.gguf-bundle";
+}
+
+/// 返回 true = 本轮跳过（bundle 缺失或环境变量未设置），false = 已实际执行。
+/// 不自己 std::exit：跳过不能掩盖前面合成路径已经发生的失败，退出码由 main 统一决定。
+bool test_real_weights_gate() {
+  const std::string path = real_manifest_path();
+  if (!std::filesystem::exists(path)) {
+    std::printf("[real-gate] SKIP: manifest not found: %s\n", path.c_str());
+    return true;
+  }
+  if (!std::getenv("PT10_REAL_WEIGHTS")) {
+    std::printf("[real-gate] SKIP: PT10_REAL_WEIGHTS not set (real-weight gate is expensive; "
+                "set to 1 to run)\n");
+    return true;
+  }
+
+  std::printf("[real-gate] manifest: %s\n", path.c_str());
+  model::GgufWeightTable wt(path);
+  const arch::Profile& full = wt.profile();
+  std::printf("[real-gate] kind=%s n_layers=%u hidden=%u vocab=%u hc=%u/%u\n",
+              to_string(full.kind).c_str(), full.n_layers, full.hidden, full.vocab, full.hc_count,
+              full.hc_lowrank);
+  CHECK(full.layer_kinds.at(0) == arch::LayerKind::LinearAttn,
+        "real layer 0 should be LinearAttn (GDN)");
+  CHECK(full.layer_kinds.at(3) == arch::LayerKind::FullAttn,
+        "real layer 3 should be FullAttn (QSA)");
+
+  // 输入 xn：随机但确定（不依赖权重）。真实 HC 存在时 mixer 的输入是 hidden 宽。
+  const std::uint32_t hidden = full.hidden;
+  std::vector<float> xn = uniform_f32(hidden, 401);
+
+  // --- layer 0：GDN ---
+  {
+    const arch::Profile mini = mini_profile_of(full, 0);
+    LayerWindowTable window(wt, 0);
+    const fused::LayerGeom g = fused::layer_geom(mini);
+    fused::GdnState st_gpu, st_cpu;
+    st_gpu.conv_hist.assign((std::size_t)(g.conv_k - 1) * g.conv_ch, 0.0f);
+    st_cpu.conv_hist = st_gpu.conv_hist;
+    st_gpu.ssm.assign((std::size_t)g.gdn_v_heads * g.gdn_hd_v * g.gdn_hd_k, 0.0f);
+    st_cpu.ssm = st_gpu.ssm;
+    std::vector<float> out_gpu, out_cpu;
+    std::printf("[real-gate] layer 0 (GDN) GPU path...\n");
+    fused::gdn_mixer(g, window, mini, 0, xn, st_gpu, out_gpu);
+    std::printf("[real-gate] layer 0 (GDN) CPU reference path...\n");
+    fused::cpu_gdn_mixer(g, window, mini, 0, xn, st_cpu, out_cpu);
+    // 实测（2026-12-17，真实 bundle layer 0）：rel mean 1.8e-5 / p95 1.2e-5 / max 2.6e-2，
+    // abs max 9.2e-7。max 相对值大是近零元素的假象（out_proj 输出含大量 ~1e-5 量级元素，
+    // 分母 max(|cpu|,1e-12) 把 1e-7 级绝对误差放大成 1e-2）；绝对误差在 fp32 噪声量级。
+    // ssm 状态 524288 个元素：rel max 2.2e-3，同样是 GDN 递推在长链上的舍入累积
+    // （每个 head 的 S 是 hd_v×hd_k = 128×128 的矩阵，误差随递推步累积）。
+    check_close_dual("real layer0 gdn", out_gpu, out_cpu, 1e-1, 1e-5);
+    const ErrorStats st_ssm = rel_stats(st_gpu.ssm, st_cpu.ssm);
+    print_stats("real layer0 ssm", st_ssm);
+    CHECK(st_ssm.max <= 1e-2, "real layer0 ssm max rel err %.3e > 1e-2", st_ssm.max);
+  }
+
+  // --- layer 3：FullAttn + QSA ---
+  {
+    const arch::Profile mini = mini_profile_of(full, 3);
+    LayerWindowTable window(wt, 3);
+    const fused::LayerGeom g = fused::layer_geom(mini);
+    fused::FullState st_gpu, st_cpu;
+    std::vector<float> out_gpu, out_cpu;
+    // position 0：序列长度 1 < qsa_index_topk，走稠密路径（与 model.cpp:357 条件一致）。
+    std::printf("[real-gate] layer 3 (FullAttn+QSA) GPU path...\n");
+    fused::full_attn_mixer(g, window, mini, 3, xn, st_gpu, /*position=*/0, out_gpu);
+    std::printf("[real-gate] layer 3 (FullAttn+QSA) CPU reference path...\n");
+    fused::cpu_full_attn_mixer(g, window, mini, 3, xn, st_cpu, /*position=*/0, out_cpu);
+    // 实测（2026-12-17，真实 bundle layer 3）：rel mean 2.3e-5 / p95 1.4e-5 / max 3.6e-2，
+    // abs max 8.0e-6；keys 512 个元素 rel max 4.4e-4，values rel max 2.6e-4。
+    // 与合成几何同一成因：近零元素 + 真实权重量级（~1）下的归约顺序差异。
+    check_close_dual("real layer3 fullattn", out_gpu, out_cpu, 1e-1, 1e-4);
+    const ErrorStats st_k = rel_stats(st_gpu.keys, st_cpu.keys);
+    const ErrorStats st_v = rel_stats(st_gpu.values, st_cpu.values);
+    print_stats("real layer3 keys", st_k);
+    print_stats("real layer3 values", st_v);
+    CHECK(st_k.max <= 1e-2, "real layer3 keys max rel err %.3e > 1e-2", st_k.max);
+    CHECK(st_v.max <= 1e-2, "real layer3 values max rel err %.3e > 1e-2", st_v.max);
+  }
+  return false;
+}
+
+// fused 单层 GPU vs CPU 对拍：合成 Profile（hidden 32 / heads 2 / head_dim 8 / GDN v4/k2/hd4）。
+// GPU 路径走 fused::*_mixer（gpu_ops 算子），CPU 路径走 fused::cpu_*_mixer（同源转录参考，
+// 见其上注释；不是 CpuReferenceModel 本体）。
+void test_fused_layers() {
+  std::printf("[test] fused single-layer GPU vs CPU (synthetic profile)\n");
+  const arch::Profile p = default_synthetic_profile(arch::ModelKind::Qwen4ExpMoE);
+  auto adapter = arch::create_adapter(p.kind);
+  model::SyntheticWeights weights(7, p, *adapter);
+  const fused::LayerGeom g = fused::layer_geom(p);
+
+  // 输入 xn：[hidden]（合成随机，正负混合）
+  std::vector<float> xn = uniform_f32(g.hidden, 201);
+
+  // --- GDN 层（layer 0，LinearAttn）---
+  {
+    fused::GdnState gst_gpu, gst_cpu;
+    // conv_hist 初始为 0（[(conv_k-1)*conv_ch]）；ssm 初始为 0。
+    gst_gpu.conv_hist.assign((std::size_t)(g.conv_k - 1) * g.conv_ch, 0.0f);
+    gst_cpu.conv_hist = gst_gpu.conv_hist;
+    gst_gpu.ssm.assign((std::size_t)g.gdn_v_heads * g.gdn_hd_v * g.gdn_hd_k, 0.0f);
+    gst_cpu.ssm = gst_gpu.ssm;
+
+    std::vector<float> out_gpu, out_cpu;
+    fused::gdn_mixer(g, weights, p, 0, xn, gst_gpu, out_gpu);
+    fused::cpu_gdn_mixer(g, weights, p, 0, xn, gst_cpu, out_cpu);
+    // 判据：相对误差 ≤ 1e-2 **且** 绝对误差 ≤ 1e-6。
+    // 纯相对判据在这里不够：GDN 输出经过 out_proj 后存在大量近零元素（量级 ~1e-5），
+    // 分取 max(|cpu|, 1e-12) 会把 1e-7 量级的绝对误差放大成 1e-2 量级的相对值。
+    // verifier 探针实测：绝对误差 mean 8.76e-8 / p95 1.86e-7 / max 1.97e-7，
+    // 并非递推放大；因此用双判据把「近零元素的相对偌值」与「真实偏差」区分开。
+    check_close_dual("fused gdn layer0", out_gpu, out_cpu, 1e-2, 1e-6);
+    // 状态也应一致（conv_hist / ssm）
+    const ErrorStats st_ssm = rel_stats(gst_gpu.ssm, gst_cpu.ssm);
+    print_stats("fused gdn ssm", st_ssm);
+    CHECK(st_ssm.max <= 1e-4, "fused gdn ssm max rel err %.3e > 1e-4", st_ssm.max);
+  }
+
+  // --- FullAttn 层（layer 1，FullAttn）---
+  {
+    fused::FullState fst_gpu, fst_cpu;
+    std::vector<float> out_gpu, out_cpu;
+    fused::full_attn_mixer(g, weights, p, 1, xn, fst_gpu, /*position=*/0, out_gpu);
+    fused::cpu_full_attn_mixer(g, weights, p, 1, xn, fst_cpu, /*position=*/0, out_cpu);
+    const ErrorStats st = rel_stats(out_gpu, out_cpu);
+    print_stats("fused fullattn layer1", st);
+    CHECK(st.max <= 1e-4, "fused fullattn layer1 max rel err %.3e > 1e-4", st.max);
+    // KV 缓存也应一致
+    const ErrorStats st_k = rel_stats(fst_gpu.keys, fst_cpu.keys);
+    const ErrorStats st_v = rel_stats(fst_gpu.values, fst_cpu.values);
+    print_stats("fused fullattn keys", st_k);
+    print_stats("fused fullattn values", st_v);
+    CHECK(st_k.max <= 1e-4, "fused fullattn keys max rel err %.3e > 1e-4", st_k.max);
+    CHECK(st_v.max <= 1e-4, "fused fullattn values max rel err %.3e > 1e-4", st_v.max);
+  }
+
+  // --- FullAttn 层的 QSA 稀疏分支（沿真实 bundle 的几何推进）---
+  // 合成 Profile 的 qsa_index_topk 是 16，而合成 case 的 position=0 只有 1 个位置，
+  // n_pos=1 永远不需要稀疏，那条分支从不执行。这里把位置推到 topk 之后，
+  // 让 select_indexer_blocks 选块 + pos_mask 展开真正被走到。
+  {
+    const std::uint32_t kTopk = p.attn.qsa_index_topk;
+    CHECK(kTopk > 0, "synthetic profile must enable QSA indexer (qsa_index_topk > 0)");
+    const std::uint32_t kPos = kTopk + 4;  // n_pos = kPos+1 > topk => 走稀疏
+    fused::FullState fst_gpu, fst_cpu;
+    std::vector<float> out_gpu, out_cpu;
+    // 先跑 position=0（稠密）建立与 CPU 侧一致的 KV 状态，再推进到 kPos。
+    fused::full_attn_mixer(g, weights, p, 1, xn, fst_gpu, /*position=*/0, out_gpu);
+    fused::cpu_full_attn_mixer(g, weights, p, 1, xn, fst_cpu, /*position=*/0, out_cpu);
+    const std::uint32_t n_steps = kPos + 1;
+    for (std::uint32_t pos = 1; pos < n_steps; ++pos) {
+      fused::full_attn_mixer(g, weights, p, 1, xn, fst_gpu, pos, out_gpu);
+      fused::cpu_full_attn_mixer(g, weights, p, 1, xn, fst_cpu, pos, out_cpu);
+    }
+    // 稀疏路径只对选中块内的位置做 softmax，分母项数与稠密不同；
+    // 算子本身相同，误差量级也应同一数量级（同一套 kernel，只是循环范围不同）。
+    // 合成 Profile 的 indexer budget_blocks = topk/compress = 16/4 = 4 个块；
+    // position=topk+4 时 n_pos=21（6 个块），选 4 块 => 16/21 个位置可见。
+    // GPU 与 CPU 两条路径都调同一个 select_indexer_blocks（test_qsa_select 已独立对拍），
+    // 所以这里真正要验的是「拿到同一组 allowed 后注意力结果一致」。
+    // KV 缓存必须逐位置一致：keys/values 在遮罩生效前就已写入，与稀疏选块无关。
+    const ErrorStats st_k = rel_stats(fst_gpu.keys, fst_cpu.keys);
+    const ErrorStats st_v = rel_stats(fst_gpu.values, fst_cpu.values);
+    CHECK(st_k.max <= 1e-4, "fused fullattn sparse keys max rel err %.3e > 1e-4", st_k.max);
+    CHECK(st_v.max <= 1e-4, "fused fullattn sparse values max rel err %.3e > 1e-4", st_v.max);
+
+    // 注意力输出：GPU 走 gpu_full_attn（块展开成 pos_mask），CPU 走 cpu_full_attn_mixer
+    // 的 token_allowed 分支。两者都用同一个 select_indexer_blocks 的选块结果（该函数已由
+    // test_qsa_select 独立对拍），因此这里的误差只应来自归约顺序。用相对 + 绝对双判据：
+    // 输出量级 ~1，近零元素的分母 max(|cpu|,1e-12) 会放大绝对噪声，但不会到 1e-5 量级。
+    const ErrorStats st = rel_stats(out_gpu, out_cpu);
+    const ErrorStats sa = abs_stats(out_gpu, out_cpu);
+    std::printf("  fused fullattn sparse rel n=%zu max=%.3e | abs mean=%.3e max=%.3e\n", st.n,
+                st.max, sa.mean, sa.max);
+    check_close_dual("fused fullattn sparse", out_gpu, out_cpu, 1e-3, 1e-5);
+  }
+
+  // --- MoE FFN（路由 + 专家加权和 + shared expert）---
+  {
+    std::vector<float> out_gpu, out_cpu;
+    fused::moe_ffn(g, weights, p, 0, xn, out_gpu);
+    fused::cpu_moe_step(g, weights, p, 0, xn, out_cpu);
+    // 判据同 GDN：相对 + 绝对双门。路由是索引类计算，GPU 与 CPU 的 expert id / weight
+    // 逐位一致（test_moe_route 已单独断言），因此这里的误差全部来自专家 SwiGLU 的
+    // 顺序求和差异，量级应在 1e-6 以下。
+    check_close_dual("fused moe layer0", out_gpu, out_cpu, 1e-4, 1e-5);
+  }
+}
+
+int main() {
+  std::printf("pt10_test_gpu_ops start\n");
+  test_elementwise();
+  test_rmsnorm_l2norm();
+  test_rope();
+  test_conv1d_silu();
+  test_gdn_gate();
+  test_gdn_state_and_out_norm();
+  test_full_attn();
+  test_moe_route();
+  test_qsa_select();
+  test_hc();
+  test_embedding_finalnorm_lmhead();
+  test_real_geometry_ops();
+  test_fused_layers();
+  // 退出码语义：合成路径有失败 → 1（优先，不被 SKIP 掩盖）；
+  // 合成路径全过且真实 gate 被跳过 → 77（ctest SKIP_RETURN_CODE）；全过 → 0。
+  const bool gate_skipped = test_real_weights_gate();
+  std::printf("pt10_test_gpu_ops done: %s (%d failures)\n", g_fail == 0 ? "PASS" : "FAIL", g_fail);
+  if (g_fail != 0) return 1;
+  return gate_skipped ? 77 : 0;
+}
