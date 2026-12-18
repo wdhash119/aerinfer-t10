@@ -43,6 +43,9 @@ void usage() {
                "  --default-max-tokens N  默认 1024\n"
                "  --no-anthropic-version  不强制 anthropic-version 头\n"
                "  --delay-us N            MockEngine 每 token 延迟（微秒）\n"
+               "  --topology SPEC         真实 Engine 多 rank TP 拓扑：tp2 / tp4（空=单卡；\n"
+               "                          pp!=1 不支持；仅真实 bundle + GPU 前向；\n"
+               "                          需在 CUDA 初始化前调用，子进程 CUDA_VISIBLE_DEVICES 范围内映射）\n"
                "环境变量：PT10_ENGINE_BACKEND=cpu|gpu|auto（真实引擎前向选择，默认 auto）\n");
 }
 
@@ -145,6 +148,7 @@ int main(int argc, char** argv) {
   int delay_us = 0;
   int max_concurrency = 1;
   bool mock_flag = false;
+  std::string topology_spec;
 
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -174,6 +178,7 @@ int main(int argc, char** argv) {
     else if (a == "--default-max-tokens") cfg.default_max_tokens = uint32_t(std::strtoul(next("--default-max-tokens").c_str(), nullptr, 10));
     else if (a == "--no-anthropic-version") cfg.require_anthropic_version = false;
     else if (a == "--delay-us") delay_us = std::atoi(next("--delay-us").c_str());
+    else if (a == "--topology") topology_spec = next("--topology");
     else if (a == "--help" || a == "-h") { usage(); return 0; }
     else {
       std::fprintf(stderr, "unknown arg: %s\n", a.c_str());
@@ -184,6 +189,11 @@ int main(int argc, char** argv) {
 
   // --gguf 且未 --mock-model => 真实 Engine；否则 MockEngine（--gguf 只换分词器）。
   const bool real_mode = !gguf_path.empty() && !mock_flag;
+  if (!topology_spec.empty() && !real_mode) {
+    std::fprintf(stderr,
+                 "error: --topology requires real engine (--gguf <bundle> without --mock-model)\n");
+    return 2;
+  }
   const std::string model_id =
       !model_id_flag.empty() ? model_id_flag : (real_mode ? "pt10-real" : "mock-model");
 
@@ -222,12 +232,21 @@ int main(int argc, char** argv) {
     pt10::EngineConfig ecfg;
     ecfg.model_path = gguf_path;
     ecfg.max_concurrency = std::max<std::uint32_t>(1u, static_cast<std::uint32_t>(max_concurrency));
-    auto eng = pt10::Engine::create(ecfg, pt10::TopologyHandle{}, *tokenizer);
+    pt10::TopologyHandle th;
+    th.spec = topology_spec;
+    std::unique_ptr<pt10::Engine> eng;
+    try {
+      eng = pt10::Engine::create(ecfg, th, *tokenizer);
+    } catch (const pt10::Error& e) {
+      std::fprintf(stderr, "error: Engine::create failed: %s\n", e.what());
+      return 2;
+    }
     const pt10::Engine::Info info = eng->info();
     std::fprintf(stderr,
-                 "engine: real bundle %s (kind=%d, vocab=%u, context=%u, topology=%s, model=%s)\n",
+                 "engine: real bundle %s (kind=%d, vocab=%u, context=%u, topology=%s, devices=%zu, "
+                 "model=%s)\n",
                  gguf_path.c_str(), static_cast<int>(info.kind), info.vocab, info.context,
-                 info.topology.c_str(), info.model.c_str());
+                 info.topology.c_str(), info.devices.size(), info.model.c_str());
     registry.add(model_id, std::move(eng));
     real_engine = true;
   }
@@ -251,9 +270,13 @@ int main(int argc, char** argv) {
   auto server = pt10::api::HttpServer::create(cfg, registry);
   server->set_tokenizer(tokenizer);
 
-  std::fprintf(stderr, "pt10-serve listening on %s:%u (model '%s', %s, %zu api key(s))\n",
+  std::fprintf(stderr,
+               "pt10-serve listening on %s:%u (model '%s', %s%s%s, %zu api key(s))\n",
                cfg.bind_address.c_str(), cfg.port, model_id.c_str(),
-               real_engine ? "real-engine" : "mock-engine", cfg.api_keys.size());
+               real_engine ? "real-engine" : "mock-engine",
+               (real_engine && !topology_spec.empty()) ? ", topology=" : "",
+               (real_engine && !topology_spec.empty()) ? topology_spec.c_str() : "",
+               cfg.api_keys.size());
   server->start(/*block=*/true);
   server->stop();
   return 0;

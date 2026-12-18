@@ -25,9 +25,9 @@ tensor ← gguf ← kernels ← model/engine ← server/serve
 | 内核层 | `pt10_kernels`（w-kernel） | api, tensor | sm_75 内核（GEMV/MMQ、QSA/GDN 语义的注意力、lm_head 剪枝等） |
 | KV / PLE | `pt10_kv` / `pt10_ple`（w-kvple） | api, tensor, kernels | 分页 KV + codec 接口；PLE host-RAM n-gram 表 |
 | 并行 | `pt10_parallel`（w-tp） | api, arch | rank 进程模型、shard plan、peer-write allreduce |
-| 模型/引擎 | `pt10_model` / `pt10_engine`（w-model） | api, arch, tensor, gguf, kernels, kv, ple, parallel | 前向组装、decode 循环（MoE/Dense 同一代码路径）、采样、TokenSink |
+| 模型/引擎 | `pt10_model` / `pt10_engine`（w-model / w-engine） | api, arch, tensor, gguf, kernels, kv, ple, parallel | 前向组装、decode 循环（MoE/Dense 同一代码路径）、采样、TokenSink；`Engine::create` 多 rank TP 进程编排（fork worker + 控制帧 + `gpu_forward_hc_tp`，见 `docs/ENGINE_TP.md`） |
 | 分词器 | `pt10_tokenizer`（w-api） | api, gguf | BPE + chat template 子集（从 GGUF metadata 读取） |
-| API 服务 | `pt10_server` / `pt10_serve`（w-api） | api, tokenizer, engine | OpenAI + Anthropic HTTP/SSE 两套协议、MockEngine |
+| API 服务 | `pt10_server` / `pt10_serve`（w-api） | api, tokenizer, engine | OpenAI + Anthropic HTTP/SSE 两套协议；真实 Engine 路由（`--gguf` → `Engine::create`，含 `--topology tp2|tp4` 多 rank TP 透传）与 MockEngine 降级路径（`--mock-model`/无 `--gguf`） |
 
 约束要点：
 
@@ -37,6 +37,10 @@ tensor ← gguf ← kernels ← model/engine ← server/serve
   与 `src/tensor/tensor.cpp` 定义（docs/CONTRACTS.md 二·补充）。`src/arch/types.cpp` 只定义
   `pt10::arch::to_string(ModelKind/TensorRole)`，不再定义任何 `DType` 函数。
 - **公共头不可改**：需要改 `include/pt10/*.hpp` 时在看板发 `decision_needed`，由协调器裁决。
+- **Engine 多 rank TP（M4-4）**：`pt10_engine` 在 `pt10_kernels` + `pt10_parallel` 可用时提供
+  `TpGpuRunner`；`Engine::create` 对非空 `TopologyHandle::spec`（仅 `tp2`/`tp4`、`pp==1`）
+  在任何 CUDA 初始化前 fork N-1 个 worker rank，rank0 在本进程参与 `gpu_forward_hc_tp`，
+  worker 纯命令循环；进程模型/控制帧/边界见 `docs/ENGINE_TP.md`。空 spec 保持原单进程路径不变。
 
 ## arch 层（`src/arch/`）
 
@@ -188,8 +192,9 @@ kind 判定：`general.architecture == "qwen4exp"`；
 
 - **v0**：GGUF mmap 直读 + bundle（单文件 / `-of-` 分片 / 目录 / `.gguf-bundle` manifest）；
   CPU 块解码 + GPU 上传；OpenAI + Anthropic HTTP/SSE + `/v1/models` + `/health` + `count_tokens`；
-  `Qwen4ExpMoE`/`Qwen4Dense` 由 metadata 切换；4 卡 TP 结构 + 2-rank 通信 smoke test；
-  PLE host-RAM n-gram 表；单流 decode；KV 用 F16 + 可插拔 `KvCodec` 接口。
+  `Qwen4ExpMoE`/`Qwen4Dense` 由 metadata 切换；4 卡 TP 结构 + 2/4-rank 集合通信与 Engine
+  多 rank TP 路径（`tp2`/`tp4`，`pp==1`）；PLE host-RAM n-gram 表；单流 decode；KV 用 F16 +
+  可插拔 `KvCodec` 接口。
 - **v1**：rk4v4 级 4-bit KV（Lloyd-Max + Hadamard）、CUDA Graph、投机解码（MTP/DFlash2 按域开关）、
   连续批处理、prefix/context 缓存恢复、IQ3_XXS 等重表量化解码。
 

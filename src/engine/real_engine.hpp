@@ -14,9 +14,11 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "pt10/engine.hpp"
+#include "pt10/parallel.hpp"
 
 namespace pt10::engine {
 
@@ -44,6 +46,9 @@ struct RealEngineOptions {
   /// info() 可用，generate() 抛 Error{Unsupported}。
   bool dry_run = false;
   RealBackend backend = RealBackend::kAuto;
+  /// 非空 = 多 rank TP 拓扑（tp2/tp4、pp==1；由 Engine::create 解析校验后填入）。
+  /// 空 = 保持现有单进程路径不变。
+  std::optional<parallel::Topology> tp_topology;
 };
 
 /// 打开真实 bundle 并构造 Engine。bundle 缺失抛 Error{Io}；GPU 后端未编入而要求 kGpu 抛 Error{Unsupported}。

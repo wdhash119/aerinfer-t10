@@ -30,3 +30,31 @@ if(TARGET pt10_tokenizer)
   set_tests_properties(engine_real PROPERTIES SKIP_RETURN_CODE 77)
   set_tests_properties(engine_real PROPERTIES LABELS "real-weights")
 endif()
+
+# pt10_test_engine_tp — M4-4 Engine 多 rank TP 协议/启动器/清理无 GPU 单测。
+# 不初始化 CUDA：控制帧编解码、socketpair I/O、worker 命令循环、TpWorkerGroup fork/
+# 握手/错误传播/清理、Engine::create 拓扑拒绝（pp!=1、非 tp2/tp4、合成 TP）。
+add_executable(pt10_test_engine_tp test_engine_tp.cpp)
+target_link_libraries(pt10_test_engine_tp PRIVATE pt10_engine pt10_model pt10_arch)
+if(TARGET pt10_gguf)
+  target_link_libraries(pt10_test_engine_tp PRIVATE pt10_gguf)
+else()
+  target_sources(pt10_test_engine_tp PRIVATE gguf_link_stubs.cpp)
+endif()
+target_compile_options(pt10_test_engine_tp PRIVATE -Wall -Wextra)
+add_test(NAME engine_tp COMMAND pt10_test_engine_tp)
+
+# pt10_test_engine_tp_real — M4-4 Engine 多 rank TP 真实 bundle e2e（opt-in）。
+# 默认 SKIP（退出码 77）；PT10_REAL_ENGINE_TP=1 时按 PT10_ENGINE_TP_SPEC（默认 tp2）跑，
+# 需要独占 GPU 窗口与 /public/src/pt10-gpu.lock（由调用方管理）。
+add_executable(pt10_test_engine_tp_real test_engine_tp_real.cpp)
+if(TARGET pt10_tokenizer)
+  target_link_libraries(pt10_test_engine_tp_real PRIVATE pt10_engine pt10_tokenizer pt10_model pt10_arch)
+  if(TARGET pt10_gguf)
+    target_link_libraries(pt10_test_engine_tp_real PRIVATE pt10_gguf)
+  endif()
+  target_compile_options(pt10_test_engine_tp_real PRIVATE -Wall -Wextra)
+  add_test(NAME engine_tp_real COMMAND pt10_test_engine_tp_real)
+  set_tests_properties(engine_tp_real PROPERTIES SKIP_RETURN_CODE 77)
+  set_tests_properties(engine_tp_real PROPERTIES LABELS "real-weights")
+endif()

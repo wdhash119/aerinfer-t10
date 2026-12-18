@@ -12,7 +12,12 @@
   前向由环境变量 `PT10_ENGINE_BACKEND=cpu|gpu|auto` 选择（大小写不敏感，未设/空/未知值 = `auto`：
   构建里编入 GPU 整模前向 `src/model/gpu_model.cu` 就用 GPU（`info().topology=="gpu-model"`），
   否则退回 CPU 参考（`"cpu-reference"`）；显式 `gpu` 但未编入 GPU 前向时 `create` 抛 `Unsupported`）。
-  **单 rank / 单卡**：`TopologyHandle` 在真实路径里尚未消费（多 rank TP 设计见 `docs/ENGINE_TP.md`）。
+  **多 rank TP（M4-4）**：`--topology SPEC` 显式传入 `TopologyHandle::spec`（`tp2` / `tp4`，
+  `pp` 必须为 1；空 = 现有单进程单卡路径不变）。非空时 `Engine::create` 在任何 CUDA 初始化前
+  fork N-1 个 worker rank，rank0 本进程起 HTTP 并经控制帧驱动 worker，共同进入
+  `gpu_forward_hc_tp`；`pp != 1`、非 tp2/tp4、合成路径或显式 `PT10_ENGINE_BACKEND=cpu` 抛
+  `Unsupported`，可见设备不足/语法错抛 `InvalidArgument`。`--mock-model` 与 `--topology` 互斥
+  （退出码 2）。用法与协议细节见 `docs/ENGINE_TP.md`。
 - **MockEngine**（`--mock-model`，或既不给 `--gguf` 也不给 `--mock-model`）：降级/回归路径，按
   `--mock-pieces` 输出固定片段；此时 `--gguf` **只**替换分词器（GGUF metadata 的 BPE + chat template）。
   没有 `--gguf` 时用内置字节分词器（每字节一个 token、ChatML 风格模板），仅用于 `--mock-model` 联调。
@@ -28,6 +33,11 @@ prefill 180.7 s。该前向是「逐算子 H2D/sync/D2H + 每层全量 F32 解�
 PT10_ENGINE_BACKEND=gpu ./build/src/serve/pt10-serve \
     --gguf /path/to/Qwen4-35B-A3B-OpenUncensored.gguf-bundle \
     --model-id pt10-real --port 8080
+
+# 1b) 真实 Engine 多 rank TP（tp2 / tp4；需要对应可见 GPU，独占运行）
+CUDA_VISIBLE_DEVICES=0,1 ./build/src/serve/pt10-serve \
+    --gguf /path/to/Qwen4-35B-A3B-OpenUncensored.gguf-bundle \
+    --topology tp2 --model-id pt10-real --port 8080
 
 # 2) MockEngine（无鉴权，随机端口）
 ./build/src/serve/pt10-serve --mock-model --model-id mock-model \
@@ -199,10 +209,17 @@ curl -s http://127.0.0.1:8080/v1/messages/count_tokens \
 
 HTTP 层只通过 `ModelRegistry`（别名 → `Engine`）工作，不直接解析 GGUF/bundle。GGUF 直读与 bundle 形态（单文件、`-of-` 分片目录、普通 gguf 目录、`.gguf-bundle` manifest JSON）由 T-2（`docs/BUNDLE-QWEN4.md`）负责。`pt10-serve` 的 `--gguf` 有两个角色：
 
-- **模型路径 + 分词器来源**（不带 `--mock-model`）：`Engine::create` 识别 `.gguf` / `.gguf-bundle` / 目录，走 `engine::create_real_engine`（`src/engine/real_engine.hpp`）：`GgufWeightTable` 按需解码权重，前向按 `PT10_ENGINE_BACKEND` 选 GPU 整模（`gpu_forward_hc`）或 CPU 参考（`CpuReferenceModel`）。成功时启动日志打印 `engine: real bundle ... (kind=..., vocab=..., context=..., topology=..., model=...)`。
+- **模型路径 + 分词器来源**（不带 `--mock-model`）：`Engine::create` 识别 `.gguf` / `.gguf-bundle` / 目录，走 `engine::create_real_engine`（`src/engine/real_engine.hpp`）：`GgufWeightTable` 按需解码权重，前向按 `PT10_ENGINE_BACKEND` 选 GPU 整模（`gpu_forward_hc`）或 CPU 参考（`CpuReferenceModel`）。成功时启动日志打印 `engine: real bundle ... (kind=..., vocab=..., context=..., topology=..., devices=..., model=...)`。
 - **只做分词器来源**（带 `--mock-model`）：`GgufFile::open` → `Tokenizer::from_gguf`，引擎仍为 `MockEngine`。
 
-当前限制：真实引擎是**单 rank / 单卡单进程**，`Engine::create` 的 `TopologyHandle` 参数被忽略；多 rank TP 前向（`gpu_forward_hc_tp` / `TpWeightProvider` / `RankRuntime`）已有模型层入口与合成/真实验证，但尚未接入 Engine 进程编排与 HTTP，设计见 `docs/ENGINE_TP.md`。`HttpServer::create` 的同一个 `ModelRegistry` 可注册多个别名；真实引擎路径下 `info().devices` 为空（暂无 per-device 遥测）。
+多 rank TP（M4-4）：`pt10-serve --topology tp2|tp4` 或 `Engine::create(cfg, TopologyHandle{"tp2"}, tok)`
+会 fork N-1 个 worker rank 子进程并在 rank0 起 HTTP；`info().topology` 为 `parallel::to_string(topo)`
+（如 `"tp2"`），`info().devices` 填该拓扑各 rank 的设备信息（单卡路径仍为空），
+`Usage.tp_exchange_bytes` / `RequestTelemetry.tp_exchange_bytes` 为本次 `generate` 期间 rank0
+的集合通信字节数。限制：仅 `tp2`/`tp4` 且 `pp==1`（`2tp2pp` 抛 `Unsupported`）；仅真实 bundle +
+GPU 前向；`--mock-model` 不支持；`max_concurrency=1` 为预期用法；逐请求取消/采样仍在 rank0。
+协议、进程清理与边界见 `docs/ENGINE_TP.md`。`HttpServer::create` 的同一个 `ModelRegistry`
+可注册多个别名。
 
 ## 八、测试入口
 
@@ -210,11 +227,15 @@ HTTP 层只通过 `ModelRegistry`（别名 → `Engine`）工作，不直接解�
 - `pt10_test_tokenizer`（`tests/tokenizer/test_tokenizer.cpp`）：合成词表 BPE/特殊 token/UTF-8 续接/不支持构造收集；Qwen4 模板 fixture 渲染；`PT10_QWEN4_GGUF` 指向真实 GGUF 时执行 20 条中英样本往返（实测 20/20）与真模板渲染断言（无该环境变量时自动跳过真实词表部分）。
 - `pt10_test_engine`（`tests/engine/test_engine.cpp`，离线、合成 Profile/权重/分词器）：`Engine::create` 选路、贪心/采样边界、stop 序列、取消、eos、Usage/Telemetry，以及多步 decode 与多轮 `generate` 的 reset/position 语义（`test_multi_step_and_multi_turn`：增量 decode 与逐步重新 prefill 等价、换不同长度 prompt 后结果与全新实例一致、`kv_tokens_committed` 不跨调用累计、stop 截断后下一次调用从干净状态开始）。
 - `pt10_test_engine_real`（`tests/engine/test_engine_real.cpp`，**opt-in**）：真实 bundle 打开 + 真实分词器 + `dry_run` 结构检查；bundle 不存在或未设 `PT10_REAL_ENGINE=1` 时 SKIP（退出码 77），整模前向一次很贵（M2 单卡 GPU 3-token 144.3 s，CPU 参考 40 层约 9 分钟），不属常规快路。
+- `pt10_test_engine_tp`（`tests/engine/test_engine_tp.cpp`，无 GPU）：多 rank TP 控制帧编解码、socketpair I/O、worker 命令循环、`TpWorkerGroup` fork/握手/错误传播/异常回收（无僵尸）、拓扑拒绝（`pp!=1`、非 `tp2/tp4`、合成 TP、可见设备不足）与空 spec 单进程回归；必跑，147 断言。
+- `pt10_test_engine_tp_real`（`tests/engine/test_engine_tp_real.cpp`，**opt-in**）：真实 bundle 的 TP topology `dry_run`/`pp!=1` 检查；设 `PT10_REAL_ENGINE_TP=1`（`PT10_ENGINE_TP_SPEC` 默认 `tp2`，可设 `tp4`；`PT10_ENGINE_TP_MAX_TOKENS` 默认 1）后跑 `Engine::create` 多 rank + prompt `{1,2,3}` 贪心生成并校验 golden top-1；未设 env 或 bundle 缺失返回 77（SKIP），需独占 GPU 窗口并自行持有 `/public/src/pt10-gpu.lock`。
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
-cmake --build build -j 8 --target pt10_test_server pt10_test_tokenizer pt10_test_engine pt10_test_engine_real pt10-serve
+cmake --build build -j 8 --target pt10_test_server pt10_test_tokenizer pt10_test_engine pt10_test_engine_real pt10_test_engine_tp pt10_test_engine_tp_real pt10-serve
 ./build/tests/server/pt10_test_server
 ./build/tests/engine/pt10_test_engine
+./build/tests/engine/pt10_test_engine_tp
 PT10_QWEN4_GGUF=/path/to/Qwen4-text-UD-Q4_K_XL.gguf ./build/tests/tokenizer/pt10_test_tokenizer
+PT10_REAL_ENGINE_TP=1 PT10_ENGINE_TP_SPEC=tp2 CUDA_VISIBLE_DEVICES=0,1 ./build/tests/engine/pt10_test_engine_tp_real
 ```

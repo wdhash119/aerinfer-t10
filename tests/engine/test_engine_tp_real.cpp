@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: Apache-2.0
+// tests/engine/pt10_test_engine_tp_real：M4-4 Engine 多 rank TP 真实 bundle 端到端（opt-in）。
+//
+// 默认（未设 PT10_REAL_ENGINE_TP 或 bundle 不存在）返回 77（CTest SKIP）：只跑无 GPU 的
+// 拓扑 dry_run 检查。设 PT10_REAL_ENGINE_TP=1 时，独占 GPU 窗口内跑真实 bundle 多 rank
+// 前向（默认 tp2，spec 可用 PT10_ENGINE_TP_SPEC 覆盖，如 tp4；CUDA_VISIBLE_DEVICES 决定
+// 可见设备映射）：
+//   * Engine::create(model_path=bundle, topology=spec)（fork N-1 worker + GPU 前向）
+//   * prompt {1,2,3} 贪心生成 max_tokens（PT10_ENGINE_TP_MAX_TOKENS，默认 1）
+//   * 对照单卡 golden top-1=4960（prompt {1,2,3} 的 M2-1/M3 golden），检查
+//     Usage.tp_exchange_bytes > 0 / info().topology / devices / kv_bytes 等。
+// 运行前请确认所需 GPU 空闲并持有 /public/src/pt10-gpu.lock；测试本身不碰锁文件。
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+#include "pt10/arch.hpp"
+#include "pt10/engine.hpp"
+#include "pt10/gguf.hpp"
+#include "pt10/parallel.hpp"
+#include "pt10/tokenizer.hpp"
+#include "pt10/types.hpp"
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+#define CHECK(cond)                                                              \
+  do {                                                                           \
+    if (!(cond)) {                                                               \
+      std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);       \
+      ++g_failures;                                                              \
+    } else {                                                                     \
+      ++g_checks;                                                                \
+    }                                                                            \
+  } while (0)
+
+constexpr const char* kDefaultBundle =
+    "/public/llm/models/qwen/qwen4-35b-a3b-gguf/Qwen4-35B-A3B-OpenUncensored.gguf-bundle";
+
+std::string env_string(const char* name) {
+  const char* v = std::getenv(name);
+  return (v == nullptr) ? std::string() : std::string(v);
+}
+
+std::string printable(const std::string& s) {
+  std::string out;
+  for (unsigned char c : s) {
+    if (c >= 0x20 && c < 0x7f && c != '\\') {
+      out.push_back(static_cast<char>(c));
+    } else {
+      char buf[8];
+      std::snprintf(buf, sizeof(buf), "\\x%02x", static_cast<unsigned>(c));
+      out += buf;
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+int main() {
+  setvbuf(stdout, nullptr, _IOLBF, 0);
+  const std::string env_bundle = env_string("PT10_BUNDLE");
+  const std::string bundle = env_bundle.empty() ? std::string(kDefaultBundle) : env_bundle;
+
+  std::error_code ec;
+  if (!std::filesystem::exists(bundle, ec)) {
+    std::printf("[tp-real] SKIP: bundle 不存在: %s\n", bundle.c_str());
+    return 77;
+  }
+
+  // 1) 真实分词器（bundle 的 primary 分片）。
+  pt10::GgufBundle opened = pt10::GgufBundle::open(bundle);
+  const std::string text_gguf = opened.primary().path();
+  auto file = pt10::GgufFile::open(text_gguf);
+  auto tok = pt10::Tokenizer::from_gguf(file);
+  CHECK(tok != nullptr);
+  if (tok == nullptr) {
+    std::printf("test_engine_tp_real: %d passed, %d failed\n", g_checks, g_failures);
+    return 1;
+  }
+  CHECK(tok->vocab_size() == 248320);
+
+  // 2) 无 GPU 的拓扑校验（dry_run 不 fork、不初始化 CUDA）。
+  {
+    pt10::EngineConfig cfg;
+    cfg.model_path = bundle;
+    cfg.dry_run = true;
+    pt10::TopologyHandle th;
+    th.spec = "tp2";
+    auto dry = pt10::Engine::create(cfg, th, *tok);
+    CHECK(dry != nullptr);
+    CHECK(dry->info().topology.rfind("tp2", 0) == 0);
+    bool threw_pp = false;
+    try {
+      pt10::TopologyHandle bad;
+      bad.spec = "2tp2pp";
+      (void)pt10::Engine::create(cfg, bad, *tok);
+    } catch (const pt10::Error& e) {
+      threw_pp = e.code() == pt10::Error::Code::Unsupported;
+    }
+    CHECK(threw_pp);
+    std::printf("[tp-real] dry_run topology=%s devices=%zu\n", dry->info().topology.c_str(),
+                dry->info().devices.size());
+  }
+
+  // 3) 真实多 rank e2e 需要 opt-in。
+  const std::string tp_env = env_string("PT10_REAL_ENGINE_TP");
+  if (tp_env.empty() || tp_env == "0") {
+    std::printf(
+        "[tp-real] SKIP 多 rank e2e：PT10_REAL_ENGINE_TP 未设/为 0（set PT10_REAL_ENGINE_TP=1；"
+        "PT10_ENGINE_TP_SPEC 默认 tp2，可用 tp4；需要独占对应 GPU）\n");
+    std::printf("test_engine_tp_real: %d passed, %d failed (SKIP e2e)\n", g_checks, g_failures);
+    return g_failures == 0 ? 77 : 1;
+  }
+
+  const std::string spec_env = env_string("PT10_ENGINE_TP_SPEC");
+  const std::string spec = spec_env.empty() ? std::string("tp2") : spec_env;
+  int max_tokens = 1;
+  if (const char* mt = std::getenv("PT10_ENGINE_TP_MAX_TOKENS")) {
+    max_tokens = std::atoi(mt);
+  }
+  if (max_tokens < 1) max_tokens = 1;
+  if (max_tokens > 32) max_tokens = 32;
+  pt10::parallel::Topology parsed = pt10::parallel::parse_topology(spec, 0);
+  std::printf("[tp-real] spec=%s n_ranks=%u max_tokens=%d CUDA_VISIBLE_DEVICES=%s\n",
+              spec.c_str(), parsed.n_ranks(), max_tokens,
+              env_string("CUDA_VISIBLE_DEVICES").c_str());
+
+  pt10::EngineConfig cfg;
+  cfg.model_path = bundle;
+  cfg.max_concurrency = 1;
+  pt10::TopologyHandle th;
+  th.spec = spec;
+
+  // Engine::create 负责 fork worker 并建立 RankRuntime；调用前本进程不得初始化 CUDA。
+  const auto t_create0 = std::chrono::steady_clock::now();
+  auto eng = pt10::Engine::create(cfg, th, *tok);
+  const double create_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_create0)
+          .count();
+  CHECK(eng != nullptr);
+  if (eng == nullptr) {
+    std::printf("test_engine_tp_real: %d passed, %d failed\n", g_checks, g_failures);
+    return 1;
+  }
+  const pt10::Engine::Info info = eng->info();
+  std::printf(
+      "[tp-real] engine: topology=%s devices=%zu model=%s vocab=%u context=%u create_ms=%.1f\n",
+      info.topology.c_str(), info.devices.size(), info.model.c_str(), info.vocab, info.context,
+      create_ms);
+  CHECK(info.topology.rfind("tp", 0) == 0);
+  CHECK(info.devices.size() == parsed.n_ranks());
+  CHECK(info.vocab == 248320);
+
+  // prompt {1,2,3}：与 M2-1/M3 golden / TP 模型层测试同一序列。
+  const std::vector<int> prompt = {1, 2, 3};
+  pt10::SamplingParams sp;
+  sp.temperature = 0.0f;
+  sp.max_tokens = static_cast<std::uint32_t>(max_tokens);
+  const auto t0 = std::chrono::steady_clock::now();
+  const std::string out = eng->generate(prompt, sp, nullptr, nullptr);
+  const double wall_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  const pt10::Usage u = eng->last_usage();
+  const pt10::RequestTelemetry tel = eng->last_telemetry();
+
+  std::printf(
+      "[tp-real] e2e: wall_ms=%.1f prefill_ms=%.1f decode_ms=%.1f ttft_ms=%.1f completion=%u "
+      "finish=%s kv_tokens=%llu kv_bytes=%llu tp_exchange_bytes=%llu text=\"%s\"\n",
+      wall_ms, u.prefill_ms, u.decode_ms, u.ttft_ms, u.completion_tokens,
+      u.finish_reason.c_str(), static_cast<unsigned long long>(u.kv_tokens_committed),
+      static_cast<unsigned long long>(tel.kv_bytes),
+      static_cast<unsigned long long>(u.tp_exchange_bytes), printable(out).c_str());
+
+  CHECK(u.prompt_tokens == 3);
+  CHECK(u.completion_tokens >= 1);
+  CHECK(u.completion_tokens <= static_cast<std::uint32_t>(max_tokens));
+  CHECK(u.prefill_ms > 0.0);
+  CHECK(u.tp_exchange_bytes > 0);
+  CHECK(tel.tp_exchange_bytes == u.tp_exchange_bytes);
+  CHECK(tel.kv_bytes > 0);
+  CHECK(u.kv_tokens_committed >= prompt.size());
+  CHECK(u.finish_reason == "length" || u.finish_reason == "stop" || u.finish_reason == "eos");
+
+  // 单 token 贪心 top-1 应与 golden top-1=4960 一致（用同一分词器 decode_incremental 对比）。
+  if (max_tokens == 1 && u.completion_tokens == 1) {
+    std::vector<int> carry;
+    const std::string expected = tok->decode_incremental({4960}, &carry);
+    std::printf("[tp-real] golden top-1=4960 decode=\"%s\" (len %zu), got=\"%s\" (len %zu)\n",
+                printable(expected).c_str(), expected.size(), printable(out).c_str(),
+                out.size());
+    if (!expected.empty()) {
+      CHECK(out == expected);
+    }
+  }
+
+  // 主动销毁 Engine：验证 worker 进程组 shutdown 握手 + waitpid 回收（无残留/僵尸）。
+  eng.reset();
+  std::printf("test_engine_tp_real: %d passed, %d failed\n", g_checks, g_failures);
+  return g_failures == 0 ? 0 : 1;
+}

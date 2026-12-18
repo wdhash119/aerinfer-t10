@@ -10,10 +10,17 @@
 //     GgufWeightTable（M2-1）+ 真实前向。前向默认后端：编进了 src/model/gpu_model.cu（M2-2b）
 //     就用 GPU 整模前向，否则 CPU 参考；可用环境变量 PT10_ENGINE_BACKEND=cpu|gpu|auto 覆盖。
 //
+// 拓扑（M4-4）：
+//   - TopologyHandle::spec 为空：保持单进程/单卡路径不变；
+//   - 非空：解析为 tp2/tp4（pp 必须为 1），fork N-1 个 worker rank 子进程（在任何 CUDA
+//     初始化之前），rank0 本进程持有 GgufWeightTable + RankRuntime + TpWeightProvider，
+//     用 TpGpuRunner 经 gpu_forward_hc_tp 参与集合通信，并经 socketpair 控制帧驱动 worker；
+//     各 rank 各自打开 GgufWeightTable（mmap 共享文件页）。
+//
 // 不做什么（如实登记，见报告）：
-//   - 不接多 rank 拓扑（TopologyHandle 非空被忽略，单卡/单进程）；
 //   - 不接 PLE 注入（GgufWeightTable/CpuReferenceModel 前向本身不含 PLE；归 M2-4）；
-//   - 不接并行 KV arena / DeviceArena（真实引擎的 KV 状态在主机 Session/GpuModelState 里）。
+//   - 不接并行 KV arena / DeviceArena（真实引擎的 KV 状态在主机 Session/GpuModelState 里）；
+//   - 2TP+2PP（pp != 1）抛 Unsupported；TP 仅支持真实 bundle + GPU 前向（合成/CPU 路径拒绝）。
 #include "cpu_reference_engine.hpp"
 
 #include <algorithm>
@@ -21,9 +28,11 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <random>
 #include <string>
 #include <string_view>
@@ -31,11 +40,18 @@
 #include <vector>
 
 #include "pt10/arch.hpp"
+#include "pt10/parallel.hpp"
 #include "real_engine.hpp"
 #include "real_weights.hpp"
 #include "sampler.hpp"
+#include "tp_control.hpp"
 #ifdef PT10_ENGINE_HAS_GPU_MODEL
 #include "gpu_model.hpp"
+#endif
+#ifdef PT10_ENGINE_HAS_TP
+#include <unistd.h>
+
+#include "tp_forward.hpp"
 #endif
 
 namespace pt10 {
@@ -68,6 +84,8 @@ class ForwardRunner {
                     std::vector<float>* last_hidden, std::vector<float>* logits) = 0;
   /// 前向状态字节数（Usage/Telemetry 的 kv_bytes；CPU 参考口径 = 主机 float 字节）。
   virtual std::uint64_t kv_state_bytes() const = 0;
+  /// 累计 TP 集合通信字节（单卡/CPU 为 0；TP runner 返回 RankRuntime::exchange_bytes()）。
+  virtual std::uint64_t tp_exchange_bytes() const { return 0; }
 };
 
 /// CPU 参考前向后端（CpuReferenceModel）。weights 可以是 SyntheticWeights（合成路径）
@@ -109,6 +127,21 @@ class CpuRunner final : public ForwardRunner {
 };
 
 #ifdef PT10_ENGINE_HAS_GPU_MODEL
+/// 清零 GPU 前向状态（GDN conv_hist/ssm、FullAttn KV/indexer；position = 0）。
+void reset_gpu_state(const arch::Profile& profile, const model::GpuModelGeom& geom,
+                     model::GpuModelState& state) {
+  state.reset(profile.n_layers);
+  for (std::uint32_t l = 0; l < profile.n_layers; ++l) {
+    if (l < geom.layer_full.size() && !geom.layer_full[l]) {
+      const std::size_t hist_len =
+          static_cast<std::size_t>(geom.conv_k > 0 ? geom.conv_k - 1 : 0) * geom.conv_ch;
+      state.gdn[l].conv_hist.assign(hist_len, 0.0f);
+      state.gdn[l].ssm.assign(
+          static_cast<std::size_t>(geom.gdn_v_heads) * geom.gdn_hd_v * geom.gdn_hd_k, 0.0f);
+    }
+  }
+}
+
 /// GPU 整模前向后端（M2-2b：src/model/gpu_model.cu 的 gpu_forward_hc）。逐层 host→device
 /// 流式（权重表仍是 GgufWeightTable 的按需解码）；状态是主机侧 GpuModelState。
 /// 仅支持 HC 路径 + MoE FFN（真实 35B-A3B bundle 满足）；其它情形 gpu_forward_hc 抛 Contract。
@@ -120,19 +153,7 @@ class GpuRunner final : public ForwardRunner {
     reset();
   }
 
-  void reset() override {
-    state_.reset(profile_.n_layers);
-    for (std::uint32_t l = 0; l < profile_.n_layers; ++l) {
-      if (l < geom_.layer_full.size() && !geom_.layer_full[l]) {
-        const std::size_t hist_len =
-            static_cast<std::size_t>(geom_.conv_k > 0 ? geom_.conv_k - 1 : 0) * geom_.conv_ch;
-        state_.gdn[l].conv_hist.assign(hist_len, 0.0f);
-        state_.gdn[l].ssm.assign(static_cast<std::size_t>(geom_.gdn_v_heads) * geom_.gdn_hd_v *
-                                     geom_.gdn_hd_k,
-                                 0.0f);
-      }
-    }
-  }
+  void reset() override { reset_gpu_state(profile_, geom_, state_); }
   std::uint32_t position() const override { return state_.position; }
   void step(const std::vector<int>& tokens, std::uint32_t start_pos,
             std::vector<float>* last_hidden, std::vector<float>* logits) override {
@@ -161,7 +182,181 @@ class GpuRunner final : public ForwardRunner {
   model::GpuModelGeom geom_;
   model::GpuModelState state_;
 };
-#endif
+
+#ifdef PT10_ENGINE_HAS_TP
+// TP 路径的 DeviceArena / 交换池大小与 tests/model/test_gpu_model_tp.cu 的实测口径一致。
+constexpr std::size_t kTpArenaPoolBytes = 96u << 20;
+constexpr std::size_t kTpExchangePoolBytes = 32u << 20;
+
+/// GPU 多 rank TP 前向后端：rank0 本地进入 gpu_forward_hc_tp 参与集合通信，同时经
+/// 控制帧（sockpair）驱动 worker ranks；所有 rank 同序进入/退出每步前向。
+class TpGpuRunner final : public ForwardRunner {
+ public:
+  TpGpuRunner(arch::Profile profile, std::unique_ptr<model::WeightTable> weights,
+              const parallel::Topology& topo, std::unique_ptr<tp::TpWorkerGroup> group)
+      : profile_(std::move(profile)),
+        weights_(std::move(weights)),
+        topo_(topo),
+        group_(std::move(group)) {
+    geom_ = model::gpu_model_geom(profile_);
+    reset_gpu_state(profile_, geom_, state_);
+    arena_ = std::make_unique<DeviceArena>(topo_.device_ids[0], kTpArenaPoolBytes);
+    parallel::RankRuntime::Options o;
+    o.topology = topo_;
+    o.rank = 0;
+    o.collectives = parallel::Collectives::Auto;
+    o.exchange_pool_bytes = kTpExchangePoolBytes;
+    rt_ = parallel::RankRuntime::bootstrap(o, *arena_);
+    rt_->attach_profile(profile_);
+    pv_ = std::make_unique<parallel::TpWeightProvider>(*rt_);
+    if (group_) group_->wait_ready();
+  }
+
+  ~TpGpuRunner() override {
+    if (group_) (void)group_->shutdown(nullptr);
+  }
+
+  void reset() override {
+    reset_gpu_state(profile_, geom_, state_);
+    if (!group_) return;
+    const std::vector<std::uint32_t> positions = group_->reset_all();
+    for (std::uint32_t p : positions) {
+      if (p != 0) {
+        (void)group_->terminate(nullptr);
+        throw Error(Error::Code::Contract, "engine: tp worker reset position mismatch",
+                    std::to_string(p));
+      }
+    }
+  }
+
+  std::uint32_t position() const override { return state_.position; }
+
+  void step(const std::vector<int>& tokens, std::uint32_t start_pos,
+            std::vector<float>* last_hidden, std::vector<float>* logits) override {
+    if (start_pos != state_.position) {
+      throw Error(Error::Code::Contract, "engine: gpu forward position mismatch",
+                  std::to_string(start_pos) + " vs " + std::to_string(state_.position));
+    }
+    if (!group_) {
+      throw Error(Error::Code::Contract, "engine: tp worker group is not available");
+    }
+    group_->send_step(tokens, start_pos);
+    try {
+      model::gpu_forward_hc_tp(geom_, profile_, *weights_, tokens, state_, last_hidden, logits,
+                               *pv_, *rt_);
+    } catch (...) {
+      // worker 可能仍阻塞在集合通信里；强制回收，避免残留进程/显存。
+      (void)group_->terminate(nullptr);
+      throw;
+    }
+    const std::vector<std::uint32_t> positions = group_->wait_step_replies();
+    for (std::uint32_t p : positions) {
+      if (p != state_.position) {
+        (void)group_->terminate(nullptr);
+        throw Error(Error::Code::Contract, "engine: tp worker position mismatch",
+                    std::to_string(p) + " vs " + std::to_string(state_.position));
+      }
+    }
+  }
+
+  std::uint64_t kv_state_bytes() const override {
+    std::uint64_t bytes = 0;
+    for (const auto& layer : state_.full) {
+      bytes += (layer.keys.size() + layer.values.size() + layer.indexer_keys.size()) *
+               sizeof(float);
+    }
+    for (const auto& layer : state_.gdn) {
+      bytes += (layer.conv_hist.size() + layer.ssm.size()) * sizeof(float);
+    }
+    return bytes;
+  }
+
+  std::uint64_t tp_exchange_bytes() const override {
+    return rt_ ? rt_->exchange_bytes() : 0;
+  }
+
+ private:
+  arch::Profile profile_;
+  std::unique_ptr<model::WeightTable> weights_;
+  parallel::Topology topo_;
+  model::GpuModelGeom geom_;
+  model::GpuModelState state_;
+  std::unique_ptr<DeviceArena> arena_;
+  std::unique_ptr<parallel::RankRuntime> rt_;
+  std::unique_ptr<parallel::TpWeightProvider> pv_;
+  std::unique_ptr<tp::TpWorkerGroup> group_;
+};
+
+/// worker rank 子进程入口：打开自己的 GgufWeightTable（mmap 共享文件页），bootstrap
+/// RankRuntime、attach_profile、构造 TpWeightProvider，上报 READY，然后进入纯命令循环。
+int gpu_worker_main(std::uint32_t rank, int ctrl_fd, const RealEngineOptions& opts,
+                    const parallel::Topology& topo, const std::string& rdzv_key) {
+  try {
+    ::setenv("PT10_RDZV_KEY", rdzv_key.c_str(), 1);
+    ::setenv("PT10_TP_TIMING", "0", 1);
+    ::unsetenv("PT10_FORCE_HOST_STAGING");
+    auto table = std::make_unique<model::GgufWeightTable>(opts.model_path);
+    arch::Profile profile = table->profile();
+    if (opts.max_context > 0) profile.context_train = opts.max_context;
+    if (profile.context_train == 0) {
+      throw Error(Error::Code::Contract, "engine: real profile context_train == 0",
+                  opts.model_path);
+    }
+    if (profile.vocab == 0) {
+      throw Error(Error::Code::Contract, "engine: real profile vocab == 0", opts.model_path);
+    }
+    const model::GpuModelGeom geom = model::gpu_model_geom(profile);
+    DeviceArena arena(topo.device_ids[rank], kTpArenaPoolBytes);
+    parallel::RankRuntime::Options ro;
+    ro.topology = topo;
+    ro.rank = rank;
+    ro.collectives = parallel::Collectives::Auto;
+    ro.exchange_pool_bytes = kTpExchangePoolBytes;
+    auto rt = parallel::RankRuntime::bootstrap(ro, arena);
+    rt->attach_profile(profile);
+    parallel::TpWeightProvider pv(*rt);
+    model::GpuModelState state;
+    reset_gpu_state(profile, geom, state);
+    std::string rerr;
+    if (!tp::send_ready_frame(ctrl_fd, rank, state.position, &rerr)) {
+      std::fprintf(stderr, "[pt10 tp worker %u] failed to send READY: %s\n", rank,
+                   rerr.c_str());
+      return 1;
+    }
+    tp::WorkerOps ops;
+    ops.reset = [&]() -> std::uint32_t {
+      reset_gpu_state(profile, geom, state);
+      return state.position;
+    };
+    ops.step = [&](std::uint32_t start_pos, const std::vector<int>& tokens) -> std::uint32_t {
+      if (start_pos != state.position) {
+        throw Error(Error::Code::Contract, "engine: tp worker forward position mismatch",
+                    "rank " + std::to_string(rank) + ": " + std::to_string(start_pos) + " vs " +
+                        std::to_string(state.position));
+      }
+      std::vector<float> hidden;
+      std::vector<float> logits;
+      // 所有 rank 都以非空输出指针进入，保证集合通信代码路径一致（避免条件分支死锁）。
+      model::gpu_forward_hc_tp(geom, profile, *table, tokens, state, &hidden, &logits, pv, *rt);
+      return state.position;
+    };
+    return tp::run_worker_loop(ctrl_fd, ops);
+  } catch (const Error& e) {
+    (void)tp::write_frame_fd(ctrl_fd, tp::make_err_frame(e.code(), e.what()));
+    std::fprintf(stderr, "[pt10 tp worker %u] startup failed: %s\n", rank, e.what());
+    return 1;
+  } catch (const std::exception& e) {
+    (void)tp::write_frame_fd(ctrl_fd, tp::make_err_frame(Error::Code::Internal, e.what()));
+    std::fprintf(stderr, "[pt10 tp worker %u] startup failed: %s\n", rank, e.what());
+    return 1;
+  } catch (...) {
+    (void)tp::write_frame_fd(ctrl_fd,
+                             tp::make_err_frame(Error::Code::Internal, "unknown worker error"));
+    return 1;
+  }
+}
+#endif  // PT10_ENGINE_HAS_TP
+#endif  // PT10_ENGINE_HAS_GPU_MODEL
 
 bool compiled_with_gpu_model() noexcept {
 #ifdef PT10_ENGINE_HAS_GPU_MODEL
@@ -188,14 +383,16 @@ class ReferenceEngine final : public Engine {
  public:
   ReferenceEngine(arch::Profile profile, std::string model_name, std::string topology,
                   std::uint32_t max_concurrency, std::unique_ptr<ForwardRunner> backend,
-                  const Tokenizer* tokenizer, std::uint32_t sampling_seed)
+                  const Tokenizer* tokenizer, std::uint32_t sampling_seed,
+                  std::vector<DeviceInfo> devices = {})
       : profile_(std::move(profile)),
         model_name_(std::move(model_name)),
         topology_(std::move(topology)),
         max_concurrency_(max_concurrency == 0 ? 1u : max_concurrency),
         backend_(std::move(backend)),
         tokenizer_(tokenizer),
-        sampling_seed_(sampling_seed) {
+        sampling_seed_(sampling_seed),
+        devices_(std::move(devices)) {
     if (profile_.context_train == 0) {
       throw Error(Error::Code::Contract, "engine: profile context_train == 0");
     }
@@ -211,7 +408,7 @@ class ReferenceEngine final : public Engine {
     out.vocab = profile_.vocab;
     out.kv_format = kv::KvFormat::F16;
     out.kv_capacity_tokens = profile_.context_train;
-    out.devices.clear();  // CPU 参考无设备；GPU 后端暂无 per-device 遥测
+    out.devices = devices_;  // 单卡/CPU 为空；TP 路径填各 rank 的 DeviceInfo
     out.max_concurrency = max_concurrency_;
     out.topology = topology_;
     return out;
@@ -245,11 +442,12 @@ class ReferenceEngine final : public Engine {
     // 取消：进入前已置位则不做 prefill。
     if (cancel_flag != nullptr && cancel_flag->load()) {
       usage.finish_reason = "cancelled";
-      finalize(usage, tel, t_start, t_start, 0.0, false);
+      finalize(usage, tel, t_start, t_start, 0.0, false, 0);
       return "";
     }
 
     backend_->reset();
+    const std::uint64_t tp_bytes_start = backend_->tp_exchange_bytes();
     std::vector<float> logits;
     backend_->step(prompt_tokens, 0, nullptr, &logits);
     const auto t_prefill = Clock::now();
@@ -368,7 +566,10 @@ class ReferenceEngine final : public Engine {
       }
     }
     usage.completion_tokens = completion;
-    finalize(usage, tel, t_start, t_prefill, ttft_ms, ttft_recorded);
+    const std::uint64_t tp_bytes_end = backend_->tp_exchange_bytes();
+    const std::uint64_t tp_bytes_delta =
+        tp_bytes_end >= tp_bytes_start ? (tp_bytes_end - tp_bytes_start) : 0;
+    finalize(usage, tel, t_start, t_prefill, ttft_ms, ttft_recorded, tp_bytes_delta);
     return result;
   }
 
@@ -401,7 +602,8 @@ class ReferenceEngine final : public Engine {
   }
 
   void finalize(Usage& usage, RequestTelemetry& tel, const Clock::time_point& t_start,
-                const Clock::time_point& t_prefill, double ttft_ms, bool ttft_recorded) {
+                const Clock::time_point& t_prefill, double ttft_ms, bool ttft_recorded,
+                std::uint64_t tp_exchange_bytes) {
     const double total_ms = ms_since(t_start);
     const double prefill_ms = usage.prefill_ms;
     const double decode_ms =
@@ -415,7 +617,7 @@ class ReferenceEngine final : public Engine {
         decode_ms > 0.0 ? static_cast<double>(usage.completion_tokens) / (decode_ms / 1000.0) : 0.0;
     usage.peak_device_bytes = 0;
     usage.kv_tokens_committed = backend_ != nullptr ? backend_->position() : 0;
-    usage.tp_exchange_bytes = 0;
+    usage.tp_exchange_bytes = tp_exchange_bytes;
 
     // 冻结的 Engine::generate 签名没有 request_id / endpoint 参数：由 HTTP 层（w-api）盖章，
     // 这里如实留空。
@@ -427,7 +629,7 @@ class ReferenceEngine final : public Engine {
     tel.total_ms = total_ms;
     tel.peak_device_bytes = 0;
     tel.kv_bytes = backend_ != nullptr ? backend_->kv_state_bytes() : 0;
-    tel.tp_exchange_bytes = 0;
+    tel.tp_exchange_bytes = tp_exchange_bytes;
     tel.finish_reason = usage.finish_reason;
 
     last_usage_ = usage;
@@ -441,11 +643,114 @@ class ReferenceEngine final : public Engine {
   std::unique_ptr<ForwardRunner> backend_;
   const Tokenizer* tokenizer_ = nullptr;
   std::uint32_t sampling_seed_ = 0;
+  std::vector<DeviceInfo> devices_;
   Usage last_usage_;
   RequestTelemetry last_telemetry_;
 };
 
+#ifdef PT10_ENGINE_HAS_TP
+/// 多 rank TP 真实引擎构造：fork(N-1) worker 子进程（先于任何 CUDA 初始化），
+/// rank0 本进程打开自己的 GgufWeightTable + 建 RankRuntime/TpGpuRunner 并起服务。
+std::unique_ptr<Engine> create_tp_engine(RealEngineOptions opts, const parallel::Topology& topo) {
+  std::error_code ec;
+  if (!std::filesystem::exists(opts.model_path, ec)) {
+    throw Error(Error::Code::Io, "engine: model path not found", opts.model_path);
+  }
+  static std::atomic<std::uint64_t> key_counter{0};
+  const std::string rdzv_key =
+      "pt10eng-" + std::to_string(static_cast<long>(::getpid())) + "-" +
+      std::to_string(key_counter.fetch_add(1, std::memory_order_relaxed));
+  ::setenv("PT10_RDZV_KEY", rdzv_key.c_str(), 1);
+  ::setenv("PT10_TP_TIMING", "0", 1);
+  ::unsetenv("PT10_FORCE_HOST_STAGING");
+
+  auto group = tp::TpWorkerGroup::spawn(
+      topo.n_ranks(), [opts, topo, rdzv_key](std::uint32_t rank, int ctrl_fd) -> int {
+        return gpu_worker_main(rank, ctrl_fd, opts, topo, rdzv_key);
+      });
+
+  // rank0 自己的权重表：mmap 与 worker 进程共享文件页，各自独立解码/直算。
+  auto table = std::make_unique<model::GgufWeightTable>(opts.model_path);
+  arch::Profile profile = table->profile();
+  if (opts.max_context > 0) profile.context_train = opts.max_context;
+  if (profile.context_train == 0) {
+    throw Error(Error::Code::Contract, "engine: real profile context_train == 0", opts.model_path);
+  }
+  if (profile.vocab == 0) {
+    throw Error(Error::Code::Contract, "engine: real profile vocab == 0", opts.model_path);
+  }
+
+  // 设备探测必须在 fork 之后（会初始化 CUDA）；按拓扑 device_ids 顺序填 Info.devices。
+  const std::vector<DeviceInfo> all_devices = probe_devices();
+  std::vector<DeviceInfo> selected;
+  selected.reserve(topo.n_ranks());
+  for (std::uint32_t r = 0; r < topo.n_ranks(); ++r) {
+    const int want = topo.device_ids[r];
+    const DeviceInfo* found = nullptr;
+    for (const auto& d : all_devices) {
+      if (d.id == want) {
+        found = &d;
+        break;
+      }
+    }
+    if (found == nullptr) {
+      throw Error(Error::Code::InvalidArgument, "engine: topology requests a non-visible device",
+                  "device " + std::to_string(want) + ", visible count " +
+                      std::to_string(all_devices.size()));
+    }
+    selected.push_back(*found);
+  }
+
+  const std::string model_name = opts.model_name.empty() ? profile.model_name : opts.model_name;
+  auto runner = std::make_unique<TpGpuRunner>(profile, std::move(table), topo, std::move(group));
+  return std::make_unique<ReferenceEngine>(
+      profile, model_name, parallel::to_string(topo), opts.max_concurrency, std::move(runner),
+      opts.tokenizer, opts.sampling_seed, std::move(selected));
+}
+#endif  // PT10_ENGINE_HAS_TP
+
 }  // namespace
+
+std::uint32_t visible_device_count_from_env() {
+  const char* cvd = std::getenv("CUDA_VISIBLE_DEVICES");
+  if (cvd == nullptr || cvd[0] == '\0') return 0;
+  std::uint32_t n = 0;
+  bool in_item = false;
+  for (const char* p = cvd; *p != '\0'; ++p) {
+    if (*p == ',') {
+      if (in_item) {
+        ++n;
+        in_item = false;
+      }
+    } else if (*p != ' ') {
+      in_item = true;
+    }
+  }
+  if (in_item) ++n;
+  return n;
+}
+
+/// 解析 TopologyHandle::spec（空 = 单卡单进程）。只接受 pp==1 且 tp∈{2,4}。
+std::optional<parallel::Topology> parse_engine_topology(const TopologyHandle& handle) {
+  if (handle.spec.empty()) return std::nullopt;
+  // 先不带设备数校验解析，保证不支持的 pp/tp 度优先报 Unsupported；再按可见设备数校验。
+  parallel::Topology t = parallel::parse_topology(handle.spec, 0);
+  if (t.pp != 1) {
+    throw Error(Error::Code::Unsupported,
+                "engine: pipeline parallelism (pp != 1) is not supported by Engine TP",
+                handle.spec);
+  }
+  if (t.tp != 2 && t.tp != 4) {
+    throw Error(Error::Code::Unsupported,
+                "engine: unsupported tp degree (only tp2 / tp4 are supported)", handle.spec);
+  }
+  const std::uint32_t n_visible = visible_device_count_from_env();
+  if (n_visible > 0) {
+    t = parallel::parse_topology(handle.spec, n_visible);
+  }
+  t.rendezvous = "ipc";
+  return t;
+}
 
 std::unique_ptr<Engine> create_cpu_reference_engine(SyntheticEngineOptions opts) {
   arch::Profile profile = std::move(opts.profile);
@@ -482,6 +787,40 @@ RealBackend real_backend_from_env() {
 }
 
 std::unique_ptr<Engine> create_real_engine(RealEngineOptions opts) {
+  if (opts.tp_topology.has_value()) {
+    if (opts.dry_run) {
+      // dry_run 不 fork、不做 CUDA 初始化：只打开 bundle 报结构/拓扑。
+      auto table = std::make_unique<model::GgufWeightTable>(opts.model_path);
+      arch::Profile profile = table->profile();
+      if (opts.max_context > 0) profile.context_train = opts.max_context;
+      if (profile.context_train == 0) {
+        throw Error(Error::Code::Contract, "engine: real profile context_train == 0",
+                    opts.model_path);
+      }
+      if (profile.vocab == 0) {
+        throw Error(Error::Code::Contract, "engine: real profile vocab == 0", opts.model_path);
+      }
+      const std::string model_name =
+          opts.model_name.empty() ? profile.model_name : opts.model_name;
+      return std::make_unique<ReferenceEngine>(
+          std::move(profile), model_name, parallel::to_string(*opts.tp_topology),
+          opts.max_concurrency, nullptr, opts.tokenizer, opts.sampling_seed);
+    }
+    if (opts.backend == RealBackend::kCpu) {
+      throw Error(Error::Code::Unsupported,
+                  "engine: multi-rank TP topology requires GPU forward "
+                  "(PT10_ENGINE_BACKEND=cpu is unsupported with a non-empty topology)",
+                  opts.model_path);
+    }
+#ifdef PT10_ENGINE_HAS_TP
+    const parallel::Topology topo = *opts.tp_topology;
+    return create_tp_engine(std::move(opts), topo);
+#else
+    throw Error(Error::Code::Unsupported,
+                "engine: multi-rank TP forward not built in (requires GPU model + parallel)",
+                opts.model_path);
+#endif
+  }
   // 打开 bundle：mmap 头 + 张量目录 + Profile（不解码权重）。缺失/格式错按 pt10_gguf 的
   // Error{Io}/Error{Unsupported} 原样上抛。
   auto table = std::make_unique<model::GgufWeightTable>(opts.model_path);
@@ -525,11 +864,16 @@ std::unique_ptr<Engine> create_real_engine(RealEngineOptions opts) {
 
 std::unique_ptr<Engine> Engine::create(const EngineConfig& cfg, const TopologyHandle& topo,
                                        const Tokenizer& tok) {
-  // 单卡/单 rank：TopologyHandle 在真实路径里暂不消费（TP 前向集成归 M2-3）。
-  (void)topo;
+  // 空 spec = 现有单进程/单卡路径；非空则解析为 tp2/tp4（pp!=1 抛 Unsupported）。
+  const std::optional<parallel::Topology> parsed_tp = engine::parse_engine_topology(topo);
   static constexpr const char* kSyntheticPrefix = "synthetic:";
   const std::string& path = cfg.model_path;
   if (path.rfind(kSyntheticPrefix, 0) == 0) {
+    if (parsed_tp.has_value()) {
+      throw Error(Error::Code::Unsupported,
+                  "engine: multi-rank TP topology requires a real bundle with GPU forward",
+                  topo.spec);
+    }
     const std::string kind_name = path.substr(std::char_traits<char>::length(kSyntheticPrefix));
     arch::ModelKind kind = arch::ModelKind::Unknown;
     if (kind_name == "moe") {
@@ -565,6 +909,7 @@ std::unique_ptr<Engine> Engine::create(const EngineConfig& cfg, const TopologyHa
   opts.max_concurrency = cfg.max_concurrency;
   opts.dry_run = cfg.dry_run;
   opts.backend = engine::real_backend_from_env();
+  opts.tp_topology = parsed_tp;
   return engine::create_real_engine(std::move(opts));
 }
 
