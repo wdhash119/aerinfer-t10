@@ -15,9 +15,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <string>
@@ -209,6 +211,330 @@ void gemv_dev(const DevWeight& w, const float* x, float* y) {
 }
 
 // ---------------------------------------------------------------------------
+// M4-2（T-8）进程级缓存：全局权重（lm_head / output_hc_* / embedding）+ 模型状态（KV/GDN）。
+//
+// 生命周期：进程级 heap 单例（故意不设静态析构，避免 CUDA runtime 卸载后的析构顺序问题；
+// 设备显存在进程退出时由 CUDA context 回收）；缓存条目只做数值键比较（device id + 权重表
+// 对象地址 + 张量 host 数据地址/字节数/几何/dtype + 内容抽样摘要），从不持有/解引用 host
+// 地址；权重表切换、设备切换、几何变化、预算压力或前向异常时显式失效/释放（cudaFree 自带
+// 流同步语义）。host 状态影子只用于校验 GpuModelState 未被外部改写与增量写回。
+// ---------------------------------------------------------------------------
+constexpr std::size_t kWeightCacheBudgetBytes = 1536ull << 20;  // 1.5 GiB（权重缓存上限）
+constexpr std::size_t kStateCacheBudgetBytes = 768ull << 20;    // 768 MiB（设备状态缓存上限）
+constexpr std::size_t kEmbdRowCacheBudgetBytes = 8ull << 20;    // 8 MiB（embedding 行缓存上限）
+
+inline std::uint64_t fnv1a_update(const void* data, std::size_t n, std::uint64_t h) {
+  const unsigned char* p = static_cast<const unsigned char*>(data);
+  for (std::size_t i = 0; i < n; ++i) {
+    h ^= static_cast<std::uint64_t>(p[i]);
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
+/// 权重内容抽样摘要：<=4 KB 全量，否则等距 32×64 B。用于区分地址复用但内容不同的表。
+inline std::uint64_t host_weight_digest(const void* data, std::size_t n_bytes) {
+  std::uint64_t h = 1469598103934665603ull;
+  if (data == nullptr || n_bytes == 0) return h;
+  const unsigned char* p = static_cast<const unsigned char*>(data);
+  if (n_bytes <= 4096) return fnv1a_update(p, n_bytes, h);
+  constexpr std::size_t kChunk = 64;
+  constexpr std::size_t kSamples = 32;
+  for (std::size_t i = 0; i < kSamples; ++i) {
+    const std::size_t off = (n_bytes - kChunk) * i / (kSamples - 1);
+    h = fnv1a_update(p + off, kChunk, h);
+  }
+  return h;
+}
+
+inline int current_cuda_device() {
+  int dev = -1;
+  if (cudaGetDevice(&dev) != cudaSuccess) return -1;
+  return dev;
+}
+
+std::uint64_t g_call_epoch = 0;  ///< 每次 gpu_forward_hc 调用 +1（保护当次调用在用的缓存条目）
+
+struct WeightCacheEntry {
+  std::string key;
+  void* alloc = nullptr;  ///< 设备分配基址（cudaFree 用）
+  DevWeight w;
+  std::size_t bytes = 0;         ///< 缓存占用的显存字节
+  std::size_t source_bytes = 0;  ///< 命中时免于 H2D 的 host 源字节
+  std::uint64_t last_epoch = 0;
+  std::uint64_t last_touch = 0;
+};
+
+struct WeightCache {
+  int device = -1;
+  std::vector<WeightCacheEntry> entries;
+  std::size_t total_bytes = 0;
+  std::uint64_t clock = 0;
+};
+
+inline WeightCache& weight_cache() {
+  static WeightCache* c = new WeightCache();
+  return *c;
+}
+
+inline void weight_cache_clear(WeightCache& c, int cur_dev) {
+  if (!c.entries.empty()) {
+    const int old = c.device;
+    if (old >= 0 && cur_dev >= 0 && old != cur_dev) cudaSetDevice(old);
+    for (auto& e : c.entries) {
+      if (e.alloc != nullptr) cudaFree(e.alloc);
+    }
+    if (old >= 0 && cur_dev >= 0 && old != cur_dev) cudaSetDevice(cur_dev);
+  }
+  c.entries.clear();
+  c.total_bytes = 0;
+  c.device = cur_dev;
+}
+
+inline void weight_cache_sync_device(WeightCache& c, int dev) {
+  if (c.device != dev) weight_cache_clear(c, dev);
+}
+
+inline bool weight_cache_lookup(WeightCache& c, const std::string& key, std::uint64_t epoch,
+                                WeightCacheEntry*& out) {
+  for (auto& e : c.entries) {
+    if (e.key == key) {
+      e.last_epoch = epoch;
+      e.last_touch = ++c.clock;
+      out = &e;
+      return true;
+    }
+  }
+  return false;
+}
+
+inline bool weight_cache_make_room(WeightCache& c, std::size_t bytes, std::uint64_t epoch) {
+  if (bytes > kWeightCacheBudgetBytes) return false;
+  while (c.total_bytes + bytes > kWeightCacheBudgetBytes) {
+    WeightCacheEntry* victim = nullptr;
+    for (auto& e : c.entries) {
+      if (e.last_epoch == epoch) continue;  // 当次调用正在使用的条目不驱逐
+      if (victim == nullptr || e.last_touch < victim->last_touch) victim = &e;
+    }
+    if (victim == nullptr) return false;
+    if (victim->alloc != nullptr) cudaFree(victim->alloc);
+    c.total_bytes -= victim->bytes;
+    for (std::size_t i = 0; i < c.entries.size(); ++i) {
+      if (&c.entries[i] == victim) {
+        c.entries.erase(c.entries.begin() + static_cast<std::ptrdiff_t>(i));
+        break;
+      }
+    }
+  }
+  return true;
+}
+
+inline void weight_cache_add(WeightCache& c, const std::string& key, void* alloc,
+                             const DevWeight& w, std::size_t bytes, std::size_t source_bytes,
+                             std::uint64_t epoch) {
+  WeightCacheEntry e;
+  e.key = key;
+  e.alloc = alloc;
+  e.w = w;
+  e.bytes = bytes;
+  e.source_bytes = source_bytes;
+  e.last_epoch = epoch;
+  e.last_touch = ++c.clock;
+  c.total_bytes += bytes;
+  c.entries.push_back(std::move(e));
+}
+
+inline std::string make_weight_key(int dev, const WeightTable* table, const std::string& name,
+                                   const HostWeight& h, const char* role, std::uint64_t digest) {
+  std::string k;
+  k.reserve(160 + name.size());
+  k += role;
+  k.push_back('|');
+  k += name;
+  k.push_back('|');
+  k += std::to_string(dev);
+  k.push_back('|');
+  k += std::to_string(reinterpret_cast<std::uintptr_t>(table));
+  k.push_back('|');
+  k += std::to_string(reinterpret_cast<std::uintptr_t>(h.data));
+  k.push_back('|');
+  k += std::to_string(h.n_bytes);
+  k.push_back('|');
+  k += std::to_string(static_cast<unsigned>(h.dtype));
+  k.push_back('|');
+  k += std::to_string(h.rows);
+  k.push_back('|');
+  k += std::to_string(h.cols);
+  k.push_back('|');
+  k += std::to_string(digest);
+  return k;
+}
+
+// ---------------------------------------------------------------------------
+// embedding token 行设备缓存（默认模式；不预传整表，避免首次调用额外 286 MB H2D）
+// ---------------------------------------------------------------------------
+struct EmbdRowCache {
+  int device = -1;
+  std::string identity;
+  std::vector<void*> slabs;
+  std::size_t slab_size = 0;
+  std::size_t cur_used = 0;
+  std::size_t total_bytes = 0;
+  std::unordered_map<std::uint64_t, const void*> rows;  ///< token id -> device row ptr
+  std::uint64_t hits = 0, misses = 0, bytes_saved = 0;
+
+  void reset(int dev) {
+    for (void* p : slabs) {
+      if (p != nullptr) cudaFree(p);
+    }
+    slabs.clear();
+    slab_size = 0;
+    cur_used = 0;
+    total_bytes = 0;
+    rows.clear();
+    identity.clear();
+    device = dev;
+  }
+  void sync_device(int dev) {
+    if (device != dev) reset(dev);
+  }
+  void set_identity(const std::string& id) {
+    if (id == identity) return;
+    for (void* p : slabs) {
+      if (p != nullptr) cudaFree(p);
+    }
+    slabs.clear();
+    slab_size = 0;
+    cur_used = 0;
+    total_bytes = 0;
+    rows.clear();
+    identity = id;
+  }
+  const void* find(std::uint64_t token) const {
+    const auto it = rows.find(token);
+    return it == rows.end() ? nullptr : it->second;
+  }
+  /// 分配一个行槽位；预算不足返回 nullptr（调用方回退到 per-call 上传）。
+  void* alloc_slot(std::size_t row_bytes) {
+    if (row_bytes == 0) return nullptr;
+    const std::size_t aligned = (row_bytes + 63) / 64 * 64;
+    if (total_bytes + aligned > kEmbdRowCacheBudgetBytes) return nullptr;
+    if (slabs.empty() || cur_used + aligned > slab_size) {
+      std::size_t slab = std::max<std::size_t>(aligned, 256u << 10);
+      if (total_bytes + slab > kEmbdRowCacheBudgetBytes) slab = aligned;
+      void* p = nullptr;
+      if (cudaMalloc(&p, slab) != cudaSuccess) return nullptr;
+      slabs.push_back(p);
+      slab_size = slab;
+      cur_used = 0;
+      total_bytes += slab;
+    }
+    void* ptr = static_cast<char*>(slabs.back()) + cur_used;
+    cur_used += aligned;
+    return ptr;
+  }
+};
+
+inline EmbdRowCache& embd_row_cache() {
+  static EmbdRowCache* c = new EmbdRowCache();
+  return *c;
+}
+
+// ---------------------------------------------------------------------------
+// 设备端模型状态缓存（FullAttn KV/indexer KV 按槽位持久；GDN conv/ssm 持久）。
+// ---------------------------------------------------------------------------
+struct StateLayerDev {
+  float* conv = nullptr;     ///< [(K-1)*conv_ch]
+  float* ssm = nullptr;      ///< [v_heads, hd_v, hd_k]
+  float* keys = nullptr;     ///< [cap_pos, kv_dim]
+  float* values = nullptr;   ///< [cap_pos, kv_dim]
+  float* indexer = nullptr;  ///< [cap_pos, idx_dim]（g_.indexer 时）
+};
+
+struct StateCache {
+  int device = -1;
+  std::uint64_t geom_hash = 0;
+  bool valid = false;
+  std::uint32_t n_layers = 0;
+  std::uint32_t cached_position = 0;
+  std::uint32_t cap_pos = 0;
+  std::uint32_t kv_dim = 0;
+  std::uint32_t idx_dim = 0;
+  std::uint32_t conv_n = 0;
+  std::uint32_t ssm_n = 0;
+  bool indexer = false;
+  std::vector<bool> layer_full;
+  std::vector<StateLayerDev> layers;
+  // host 状态影子（校验外部改写 + 增量提交）
+  std::vector<std::vector<float>> sh_conv, sh_ssm, sh_keys, sh_values, sh_idx;
+  std::size_t device_bytes = 0;
+  std::uint64_t hits = 0, misses = 0;
+};
+
+inline StateCache& state_cache() {
+  static StateCache* c = new StateCache();
+  return *c;
+}
+
+inline void state_cache_free_buffers(StateCache& c, int cur_dev) {
+  const int old = c.device;
+  bool switched = false;
+  if (old >= 0 && cur_dev >= 0 && old != cur_dev) {
+    cudaSetDevice(old);
+    switched = true;
+  }
+  for (auto& l : c.layers) {
+    if (l.conv != nullptr) cudaFree(l.conv);
+    if (l.ssm != nullptr) cudaFree(l.ssm);
+    if (l.keys != nullptr) cudaFree(l.keys);
+    if (l.values != nullptr) cudaFree(l.values);
+    if (l.indexer != nullptr) cudaFree(l.indexer);
+  }
+  if (switched) cudaSetDevice(cur_dev);
+  c.layers.clear();
+  c.sh_conv.clear();
+  c.sh_ssm.clear();
+  c.sh_keys.clear();
+  c.sh_values.clear();
+  c.sh_idx.clear();
+  c.layer_full.clear();
+  c.device_bytes = 0;
+  c.cap_pos = 0;
+  c.valid = false;
+}
+
+inline void state_cache_sync_device(StateCache& c, int dev) {
+  if (c.device != dev) {
+    state_cache_free_buffers(c, dev);
+    c.device = dev;
+    c.n_layers = 0;
+    c.geom_hash = 0;
+    c.cached_position = 0;
+  }
+}
+
+inline std::uint64_t state_geom_hash(const GpuModelGeom& g) {
+  std::uint64_t h = 1469598103934665603ull;
+  auto mix = [&](std::uint64_t v) {
+    h ^= v;
+    h *= 1099511628211ull;
+  };
+  mix(g.n_layers);
+  mix(g.hidden);
+  mix(g.kv_dim);
+  mix(g.idx_dim);
+  mix(g.indexer ? 1u : 0u);
+  mix(g.idx_compress);
+  mix(g.conv_k);
+  mix(g.conv_ch);
+  mix(g.gdn_v_heads);
+  mix(g.gdn_hd_v);
+  mix(g.gdn_hd_k);
+  for (std::uint32_t l = 0; l < g.n_layers; ++l) mix(g.layer_full[l] ? 1u : 0u);
+  return h;
+}
+
+// ---------------------------------------------------------------------------
 // 层内权重/状态/缓冲结构（lpool_ 里的指针，每层 reset 后重新装载）
 // ---------------------------------------------------------------------------
 struct GdnW {
@@ -308,11 +634,12 @@ struct MoeW {
 class FastForward {
  public:
   FastForward(const GpuModelGeom& g, const arch::Profile& p, const WeightSource& src,
-              const std::vector<int>& tokens, GpuModelState& st,
+              const WeightTable* table, const std::vector<int>& tokens, GpuModelState& st,
               std::vector<float>* last_hidden, std::vector<float>* logits)
       : g_(g),
         p_(p),
         src_(src),
+        table_(table),
         tokens_(tokens),
         st_(st),
         last_hidden_(last_hidden),
@@ -343,14 +670,25 @@ class FastForward {
   const float* ensure_f32(DevWeight& w, DevPool& pool, const char* what);
   RawExps make_exps(const std::string& name, std::uint64_t n_experts, std::uint64_t rows_per_exp,
                     std::uint64_t cols, const char* what);
+  // M4-2 跨调用全局权重缓存（lm_head / output_hc_* / 可选 token_embd 整表）
+  DevWeight cached_weight(const std::string& name, std::uint64_t rows, std::uint64_t cols,
+                          const char* what, bool need_f32);
+  const float* cached_f32_vec(const std::string& name, std::uint64_t n, const char* what,
+                              bool required);
+  void init_embedding_fullcache(const std::string& name, std::uint64_t hidden, float* row_f32);
 
   void init_embedding();
   void run_layer(std::uint32_t l);
   void load_mixer(std::uint32_t l, bool full, const std::string& prefix);
   void load_moe(std::uint32_t l);
+  void load_dense(std::uint32_t l);
   void prepare_state(std::uint32_t l, bool full);
-  void writeback_state(std::uint32_t l, bool full);
+  bool state_cache_validate(std::uint32_t pos_base);
+  void state_cache_prepare(std::uint32_t max_pos, int dev);
+  void state_cache_commit();
+  void invalidate_state_cache();
   void gdn_step(const float* xn, float* out);
+  void dense_step(const float* xn, float* out);
   void full_attn_step(std::uint32_t pos, const float* xn, float* out);
   void moe_step(const float* xn, float* out);
   void slice_gemv(const RawExps& r, const void* dslice, const float* x, float* y) const;
@@ -362,6 +700,7 @@ class FastForward {
   const GpuModelGeom& g_;
   const arch::Profile& p_;
   const WeightSource& src_;
+  const WeightTable* table_ = nullptr;
   const std::vector<int>& tokens_;
   GpuModelState& st_;
   std::vector<float>* last_hidden_;
@@ -391,6 +730,16 @@ class FastForward {
   GdnW gdn_;
   FullW full_;
   MoeW moe_;
+  struct DenseW {
+    DevWeight gate;  ///< [mlp_width, hidden]
+    DevWeight up;    ///< [mlp_width, hidden]
+    DevWeight down;  ///< [hidden, mlp_width]
+    float* g = nullptr;
+    float* u = nullptr;
+    float* prod = nullptr;
+    std::uint32_t width = 0;
+  };
+  DenseW dense_;
   struct StateDev {
     float* conv_hist = nullptr;  ///< [(K-1)*conv_ch]
     float* ssm = nullptr;        ///< [v_heads, hd_v, hd_k]
@@ -399,6 +748,23 @@ class FastForward {
     float* indexer_keys = nullptr;  ///< [max_pos, idx_dim]
   };
   StateDev sd_;
+
+  // M4-2：跨调用缓存/统计状态
+  std::uint64_t epoch_ = 0;
+  bool use_state_cache_ = false;
+  bool state_cache_hit_ = false;
+  bool state_cache_used_ = false;
+  std::vector<StateLayerDev> call_state_;
+  std::size_t state_upload_bytes_ = 0;
+  std::size_t state_writeback_bytes_ = 0;
+  std::size_t state_cache_saved_bytes_ = 0;
+  std::size_t weight_hits_ = 0;
+  std::size_t weight_saved_bytes_ = 0;
+  std::size_t embd_row_hits_ = 0;
+  std::size_t embd_row_saved_bytes_ = 0;
+  bool embd_full_cache_ = false;
+  bool lm_head_hit_ = false;
+  std::size_t output_hc_hits_ = 0;
 
   std::size_t bytes_uploaded_ = 0;
   std::size_t expert_slices_ = 0;
@@ -511,6 +877,132 @@ const float* FastForward::ensure_f32(DevWeight& w, DevPool& pool, const char* wh
   return d;
 }
 
+// ---- M4-2 跨调用全局权重缓存（lm_head / output_hc_* / 可选 token_embd 整表）----
+
+DevWeight FastForward::cached_weight(const std::string& name, std::uint64_t rows,
+                                     std::uint64_t cols, const char* what, bool need_f32) {
+  HostWeight h = src_.get(name);
+  if (!h.valid()) {
+    throw Error(Error::Code::Contract, std::string("gpu_model: missing weight ") + what, name);
+  }
+  if (h.rows != rows || h.cols != cols) {
+    throw Error(Error::Code::Contract, std::string("gpu_model: weight shape mismatch ") + what,
+                name + " got=[" + std::to_string(h.cols) + "," + std::to_string(h.rows) +
+                    "] expected=[" + std::to_string(cols) + "," + std::to_string(rows) + "]");
+  }
+  const std::uint64_t nelem = rows * cols;
+  const bool to_f32 = need_f32 || h.dtype == DType::F16 || h.dtype == DType::BF16;
+  std::size_t cache_bytes = 0;
+  if (h.dtype == DType::F32) {
+    if (h.n_bytes != nelem * sizeof(float)) {
+      throw Error(Error::Code::Contract,
+                  std::string("gpu_model: F32 weight byte size mismatch ") + what, name);
+    }
+    cache_bytes = h.n_bytes;
+  } else if (h.dtype == DType::F16 || h.dtype == DType::BF16) {
+    if (h.n_bytes != nelem * 2) {
+      throw Error(Error::Code::Contract,
+                  std::string("gpu_model: 16-bit weight byte size mismatch ") + what, name);
+    }
+    cache_bytes = static_cast<std::size_t>(nelem * sizeof(float));
+  } else if (is_quant_gemv_dtype(h.dtype)) {
+    const std::size_t rb = row_bytes_or_throw(h.dtype, cols, what, name);
+    if (static_cast<std::uint64_t>(rb) * rows != h.n_bytes) {
+      throw Error(Error::Code::Contract,
+                  std::string("gpu_model: quantized weight byte geometry mismatch ") + what,
+                  name + " row_bytes=" + std::to_string(rb) + " rows=" + std::to_string(rows) +
+                      " n_bytes=" + std::to_string(h.n_bytes));
+    }
+    cache_bytes = to_f32 ? static_cast<std::size_t>(nelem * sizeof(float)) : h.n_bytes;
+  } else {
+    throw Error(Error::Code::Unsupported,
+                std::string("gpu_model: weight dtype not supported on GPU path: ") + what,
+                name + " dtype=" + to_string(h.dtype));
+  }
+
+  const int dev = current_cuda_device();
+  WeightCache& wc = weight_cache();
+  weight_cache_sync_device(wc, dev);
+  const std::uint64_t digest = host_weight_digest(h.data, h.n_bytes);
+  const char* role = to_f32 ? "f32" : "native";
+  const std::string key = make_weight_key(dev, table_, name, h, role, digest);
+  WeightCacheEntry* ent = nullptr;
+  if (dev >= 0 && weight_cache_lookup(wc, key, epoch_, ent)) {
+    ++weight_hits_;
+    weight_saved_bytes_ += ent->source_bytes;
+    return ent->w;
+  }
+
+  if (dev < 0 || !weight_cache_make_room(wc, cache_bytes, epoch_)) {
+    // 预算不足/无设备：回退到当次调用上传（语义同上）。
+    DevWeight fb = upload(h, ppool_, what, name);
+    if (need_f32) ensure_f32(fb, ppool_, what);
+    return fb;
+  }
+
+  void* alloc = nullptr;
+  ck(cudaMalloc(&alloc, cache_bytes), what);
+  DevWeight w;
+  w.rows = rows;
+  w.cols = cols;
+  try {
+    if (!to_f32) {
+      h2d(alloc, h.data, cache_bytes, what);
+      if (h.dtype == DType::F32) {
+        w.f32 = static_cast<float*>(alloc);
+        w.dtype = DType::F32;
+      } else {
+        w.raw = alloc;
+        w.dtype = h.dtype;
+      }
+    } else if (h.dtype == DType::F32) {
+      h2d(alloc, h.data, cache_bytes, what);
+      w.f32 = static_cast<float*>(alloc);
+      w.dtype = DType::F32;
+    } else {
+      float* dst = static_cast<float*>(alloc);
+      void* tmp = ppool_.alloc(h.n_bytes, what);
+      h2d(tmp, h.data, h.n_bytes, what);
+      if (h.dtype == DType::F16 || h.dtype == DType::BF16) {
+        if (h.dtype == DType::BF16) {
+          glue::cast_bf16_to_f32(static_cast<const std::uint16_t*>(tmp), dst,
+                                 static_cast<std::int64_t>(nelem), nullptr);
+        } else {
+          glue::cast_f16_to_f32(static_cast<const std::uint16_t*>(tmp), dst,
+                                static_cast<std::int64_t>(nelem), nullptr);
+        }
+      } else {
+        kernels::dequant_row(tmp, h.dtype, static_cast<std::int64_t>(nelem), dst, nullptr);
+      }
+      w.f32 = dst;
+      w.dtype = DType::F32;
+    }
+  } catch (...) {
+    cudaFree(alloc);
+    throw;
+  }
+  weight_cache_add(wc, key, alloc, w, cache_bytes, h.n_bytes, epoch_);
+  return w;
+}
+
+const float* FastForward::cached_f32_vec(const std::string& name, std::uint64_t n,
+                                         const char* what, bool required) {
+  HostWeight h = src_.get(name);
+  if (!h.valid()) {
+    if (required) {
+      throw Error(Error::Code::Contract, std::string("gpu_model: missing weight ") + what, name);
+    }
+    return nullptr;
+  }
+  if (h.rows * h.cols != n) {
+    throw Error(Error::Code::Contract, std::string("gpu_model: vector length mismatch ") + what,
+                name + " got=" + std::to_string(h.rows * h.cols) + " expected=" +
+                    std::to_string(n));
+  }
+  DevWeight w = cached_weight(name, h.rows, h.cols, what, true);
+  return w.f32;
+}
+
 RawExps FastForward::make_exps(const std::string& name, std::uint64_t n_experts,
                                std::uint64_t rows_per_exp, std::uint64_t cols,
                                const char* what) {
@@ -570,7 +1062,29 @@ const void* FastForward::expert_slice(const RawExps& r, std::uint64_t e,
   return d;
 }
 
-// ---- embedding：只把 token 行的 raw 字节上传，再在 device 上转 F32 并广播到各 HC 流 ----
+// ---- embedding：默认只上传 token 行（行缓存跨调用命中）；PT10_GPU_CACHE_EMBD=1 时整表缓存 ----
+
+void FastForward::init_embedding_fullcache(const std::string& name, std::uint64_t hidden,
+                                           float* row_f32) {
+  DevWeight w = cached_weight(name, g_.vocab, hidden, "token_embd", false);
+  const std::size_t rb =
+      w.raw != nullptr ? row_bytes_or_throw(w.dtype, hidden, "token_embd", name) : 0;
+  for (std::size_t t = 0; t < tokens_.size(); ++t) {
+    const int token = tokens_[t];
+    if (token < 0 || static_cast<std::uint64_t>(token) >= g_.vocab) {
+      throw Error(Error::Code::InvalidArgument, "gpu_model: token id out of vocab");
+    }
+    if (w.f32 != nullptr) {
+      const float* row = w.f32 + static_cast<std::size_t>(token) * hidden;
+      glue::broadcast_row(row, stacks_[t], g_.hc_streams, hidden, nullptr);
+    } else {
+      const void* row = static_cast<const unsigned char*>(w.raw) +
+                        static_cast<std::size_t>(token) * rb;
+      kernels::dequant_row(row, w.dtype, static_cast<std::int64_t>(hidden), row_f32, nullptr);
+      glue::broadcast_row(row_f32, stacks_[t], g_.hc_streams, hidden, nullptr);
+    }
+  }
+}
 
 void FastForward::init_embedding() {
   const std::uint32_t hidden = g_.hidden;
@@ -593,9 +1107,23 @@ void FastForward::init_embedding() {
         is_quant_gemv_dtype(h.dtype))) {
     throw Error(Error::Code::Unsupported, "gpu_model: token_embd dtype", to_string(h.dtype));
   }
-  void* row_raw = ppool_.alloc(rb, "emb_row_raw");
   float* row_f32 = palloc(hidden, "emb_row_f32");
+  embd_full_cache_ = false;
+  if (const char* e = std::getenv("PT10_GPU_CACHE_EMBD")) {
+    if (*e != '\0' && std::strcmp(e, "0") != 0) embd_full_cache_ = true;
+  }
+  if (embd_full_cache_) {
+    init_embedding_fullcache(name, hidden, row_f32);
+    return;
+  }
+
+  void* row_raw = ppool_.alloc(rb, "emb_row_raw");
   const bool direct_f32 = (h.dtype == DType::F32);
+  const int dev = current_cuda_device();
+  EmbdRowCache& rc = embd_row_cache();
+  rc.sync_device(dev);
+  const std::uint64_t digest = host_weight_digest(h.data, h.n_bytes);
+  rc.set_identity(make_weight_key(dev, table_, name, h, "emb_row", digest));
   for (std::size_t t = 0; t < tokens_.size(); ++t) {
     const int token = tokens_[t];
     if (token < 0 || static_cast<std::uint64_t>(token) >= g_.vocab) {
@@ -603,21 +1131,40 @@ void FastForward::init_embedding() {
     }
     const void* src_row =
         static_cast<const std::uint8_t*>(h.data) + static_cast<std::size_t>(token) * rb;
-    h2d(row_raw, src_row, rb, "emb row H2D");
+    const void* row_src = nullptr;
+    const void* cached = dev >= 0 ? rc.find(static_cast<std::uint64_t>(token)) : nullptr;
+    if (cached != nullptr) {
+      row_src = cached;
+      ++rc.hits;
+      rc.bytes_saved += rb;
+      ++embd_row_hits_;
+      embd_row_saved_bytes_ += rb;
+    } else {
+      void* slot = dev >= 0 ? rc.alloc_slot(rb) : nullptr;
+      if (slot != nullptr) {
+        h2d(slot, src_row, rb, "emb row H2D");
+        rc.rows.emplace(static_cast<std::uint64_t>(token), slot);
+        ++rc.misses;
+        row_src = slot;
+      } else {
+        h2d(row_raw, src_row, rb, "emb row H2D");
+        row_src = row_raw;
+      }
+    }
     if (direct_f32) {
-      glue::broadcast_row(static_cast<const float*>(row_raw), stacks_[t], g_.hc_streams, hidden,
+      glue::broadcast_row(static_cast<const float*>(row_src), stacks_[t], g_.hc_streams, hidden,
                           nullptr);
     } else if (h.dtype == DType::F16 || h.dtype == DType::BF16) {
       if (h.dtype == DType::BF16) {
-        glue::cast_bf16_to_f32(static_cast<const std::uint16_t*>(row_raw), row_f32, hidden,
+        glue::cast_bf16_to_f32(static_cast<const std::uint16_t*>(row_src), row_f32, hidden,
                                nullptr);
       } else {
-        glue::cast_f16_to_f32(static_cast<const std::uint16_t*>(row_raw), row_f32, hidden,
+        glue::cast_f16_to_f32(static_cast<const std::uint16_t*>(row_src), row_f32, hidden,
                               nullptr);
       }
       glue::broadcast_row(row_f32, stacks_[t], g_.hc_streams, hidden, nullptr);
     } else {
-      kernels::dequant_row(row_raw, h.dtype, static_cast<std::int64_t>(hidden), row_f32, nullptr);
+      kernels::dequant_row(row_src, h.dtype, static_cast<std::int64_t>(hidden), row_f32, nullptr);
       glue::broadcast_row(row_f32, stacks_[t], g_.hc_streams, hidden, nullptr);
     }
   }
@@ -760,13 +1307,223 @@ void FastForward::load_moe(std::uint32_t l) {
   ck(cudaMemsetAsync(m.d_expert, 0xFF, top_k * sizeof(std::int32_t), 0), "moe memset expert");
 }
 
-// ---- 层状态（GDN conv/ssm；FullAttn KV/indexer KV）----
+// ---- 层状态（GDN conv/ssm；FullAttn KV/indexer KV）M4-2：跨调用设备状态缓存 ----
+
+bool FastForward::state_cache_validate(std::uint32_t pos_base) {
+  StateCache& sc = state_cache();
+  for (std::uint32_t l = 0; l < g_.n_layers; ++l) {
+    if (g_.layer_full[l]) {
+      const std::size_t n = static_cast<std::size_t>(pos_base) * g_.kv_dim;
+      const GpuModelState::FullSlot& fs = st_.full[l];
+      if (fs.keys.size() != n || fs.values.size() != n) return false;
+      if (sc.sh_keys[l].size() != n || sc.sh_values[l].size() != n) return false;
+      if (n > 0) {
+        if (std::memcmp(fs.keys.data(), sc.sh_keys[l].data(), n * sizeof(float)) != 0) return false;
+        if (std::memcmp(fs.values.data(), sc.sh_values[l].data(), n * sizeof(float)) != 0)
+          return false;
+      }
+      if (g_.indexer) {
+        const std::size_t ni = static_cast<std::size_t>(pos_base) * g_.idx_dim;
+        if (fs.indexer_keys.size() != ni) return false;
+        if (sc.sh_idx[l].size() != ni) return false;
+        if (ni > 0 &&
+            std::memcmp(fs.indexer_keys.data(), sc.sh_idx[l].data(), ni * sizeof(float)) != 0)
+          return false;
+      }
+    } else {
+      const std::size_t nh =
+          static_cast<std::size_t>(g_.conv_k > 0 ? g_.conv_k - 1 : 0) * g_.conv_ch;
+      const std::size_t ns =
+          static_cast<std::size_t>(g_.gdn_v_heads) * g_.gdn_hd_v * g_.gdn_hd_k;
+      const GpuModelState::GdnSlot& gs = st_.gdn[l];
+      if (gs.conv_hist.size() != nh || gs.ssm.size() != ns) return false;
+      if (sc.sh_conv[l].size() != nh || sc.sh_ssm[l].size() != ns) return false;
+      if (std::memcmp(gs.conv_hist.data(), sc.sh_conv[l].data(), nh * sizeof(float)) != 0)
+        return false;
+      if (std::memcmp(gs.ssm.data(), sc.sh_ssm[l].data(), ns * sizeof(float)) != 0) return false;
+    }
+  }
+  return true;
+}
+
+void FastForward::state_cache_prepare(std::uint32_t max_pos, int dev) {
+  StateCache& sc = state_cache();
+  state_cache_sync_device(sc, dev);
+  call_state_.assign(g_.n_layers, StateLayerDev{});
+  use_state_cache_ = false;
+  state_cache_hit_ = false;
+  state_cache_used_ = false;
+
+  const std::uint32_t conv_n = static_cast<std::uint32_t>(
+      static_cast<std::size_t>(g_.conv_k > 0 ? g_.conv_k - 1 : 0) * g_.conv_ch);
+  const std::uint32_t ssm_n = static_cast<std::uint32_t>(
+      static_cast<std::size_t>(g_.gdn_v_heads) * g_.gdn_hd_v * g_.gdn_hd_k);
+  const std::uint32_t kv_dim = g_.kv_dim;
+  const std::uint32_t idx_dim = g_.idx_dim;
+  auto bytes_at = [&](std::uint32_t cap) -> std::size_t {
+    std::size_t b = 0;
+    for (std::uint32_t l = 0; l < g_.n_layers; ++l) {
+      if (g_.layer_full[l]) {
+        b += static_cast<std::size_t>(cap) * kv_dim * 2 * sizeof(float);
+        if (g_.indexer) b += static_cast<std::size_t>(cap) * idx_dim * sizeof(float);
+      } else {
+        b += (static_cast<std::size_t>(conv_n) + ssm_n) * sizeof(float);
+      }
+    }
+    return b;
+  };
+  if (dev < 0 || bytes_at(max_pos) > kStateCacheBudgetBytes) {
+    sc.valid = false;  // 当次调用临时缓冲（仍做增量写回）；旧设备状态作废
+    return;
+  }
+  use_state_cache_ = true;
+  state_cache_used_ = true;
+
+  const std::uint64_t gh = state_geom_hash(g_);
+  bool geom_match = sc.n_layers == g_.n_layers && sc.geom_hash == gh && sc.kv_dim == kv_dim &&
+                    sc.idx_dim == idx_dim && sc.conv_n == conv_n && sc.ssm_n == ssm_n &&
+                    sc.indexer == g_.indexer && sc.layers.size() == g_.n_layers &&
+                    sc.layer_full.size() == g_.n_layers &&
+                    sc.sh_conv.size() == g_.n_layers && sc.sh_ssm.size() == g_.n_layers &&
+                    sc.sh_keys.size() == g_.n_layers && sc.sh_values.size() == g_.n_layers &&
+                    sc.sh_idx.size() == g_.n_layers;
+  if (geom_match) {
+    for (std::uint32_t l = 0; l < g_.n_layers; ++l) {
+      if (sc.layer_full[l] != g_.layer_full[l]) geom_match = false;
+    }
+  }
+  if (!geom_match) {
+    state_cache_free_buffers(sc, dev);
+    sc.device = dev;
+    sc.n_layers = g_.n_layers;
+    sc.geom_hash = gh;
+    sc.kv_dim = kv_dim;
+    sc.idx_dim = idx_dim;
+    sc.conv_n = conv_n;
+    sc.ssm_n = ssm_n;
+    sc.indexer = g_.indexer;
+    sc.layer_full = g_.layer_full;
+    sc.layers.assign(g_.n_layers, StateLayerDev{});
+    sc.sh_conv.assign(g_.n_layers, {});
+    sc.sh_ssm.assign(g_.n_layers, {});
+    sc.sh_keys.assign(g_.n_layers, {});
+    sc.sh_values.assign(g_.n_layers, {});
+    sc.sh_idx.assign(g_.n_layers, {});
+    sc.valid = false;
+    sc.cached_position = 0;
+    sc.cap_pos = 0;
+    sc.device_bytes = 0;
+  }
+
+  bool hit = sc.valid && sc.cached_position == pos_base_ && st_.full.size() == g_.n_layers &&
+             st_.gdn.size() == g_.n_layers;
+  if (hit) hit = state_cache_validate(pos_base_);
+  state_cache_hit_ = hit;
+  if (hit) {
+    ++sc.hits;
+    std::size_t saved = 0;
+    for (std::uint32_t l = 0; l < g_.n_layers; ++l) {
+      if (g_.layer_full[l]) {
+        saved += static_cast<std::size_t>(pos_base_) * kv_dim * 2 * sizeof(float);
+        if (g_.indexer) saved += static_cast<std::size_t>(pos_base_) * idx_dim * sizeof(float);
+        saved += static_cast<std::size_t>(max_pos) * kv_dim * 2 * sizeof(float);
+        if (g_.indexer) saved += static_cast<std::size_t>(max_pos) * idx_dim * sizeof(float);
+      } else {
+        saved += (static_cast<std::size_t>(conv_n) + ssm_n) * sizeof(float) * 2;
+      }
+    }
+    state_cache_saved_bytes_ += saved;
+  } else {
+    ++sc.misses;
+    sc.valid = false;
+  }
+  if (hit) sc.cached_position = pos_base_;  // 保持既有位置（growth 复制旧区间用）
+
+  // 容量（按需增长；命中时保留旧 KV 区间 D2D）
+  if (max_pos > sc.cap_pos) {
+    std::uint32_t new_cap = sc.cap_pos > 0 ? sc.cap_pos + sc.cap_pos / 2 + 16 : max_pos;
+    if (new_cap < max_pos) new_cap = max_pos;
+    if (bytes_at(new_cap) > kStateCacheBudgetBytes) new_cap = std::max(max_pos, sc.cap_pos);
+    const std::uint32_t old_cap = sc.cap_pos;
+    const bool preserve = hit && old_cap > 0 && sc.cached_position > 0;
+    std::vector<float*> old_ptrs;
+    if (preserve) old_ptrs.reserve(static_cast<std::size_t>(g_.n_layers) * 3);
+    for (std::uint32_t l = 0; l < g_.n_layers; ++l) {
+      StateLayerDev& sl = sc.layers[l];
+      if (g_.layer_full[l]) {
+        const std::size_t kv_bytes = static_cast<std::size_t>(new_cap) * kv_dim * sizeof(float);
+        const std::size_t idx_bytes =
+            g_.indexer ? static_cast<std::size_t>(new_cap) * idx_dim * sizeof(float) : 0;
+        float* nk = nullptr;
+        float* nv = nullptr;
+        float* ni = nullptr;
+        ck(cudaMalloc(reinterpret_cast<void**>(&nk), kv_bytes), "state cache keys");
+        ck(cudaMalloc(reinterpret_cast<void**>(&nv), kv_bytes), "state cache values");
+        if (g_.indexer) ck(cudaMalloc(reinterpret_cast<void**>(&ni), idx_bytes), "state cache indexer");
+        if (preserve && sc.cached_position > 0) {
+          const std::size_t old_kv =
+              static_cast<std::size_t>(sc.cached_position) * kv_dim * sizeof(float);
+          const std::size_t old_i =
+              g_.indexer ? static_cast<std::size_t>(sc.cached_position) * idx_dim * sizeof(float) : 0;
+          if (sl.keys != nullptr) {
+            ck(cudaMemcpyAsync(nk, sl.keys, old_kv, cudaMemcpyDeviceToDevice, 0),
+               "state cache grow keys");
+          }
+          if (sl.values != nullptr) {
+            ck(cudaMemcpyAsync(nv, sl.values, old_kv, cudaMemcpyDeviceToDevice, 0),
+               "state cache grow values");
+          }
+          if (g_.indexer && sl.indexer != nullptr) {
+            ck(cudaMemcpyAsync(ni, sl.indexer, old_i, cudaMemcpyDeviceToDevice, 0),
+               "state cache grow indexer");
+          }
+        }
+        if (sl.keys != nullptr) old_ptrs.push_back(sl.keys);
+        if (sl.values != nullptr) old_ptrs.push_back(sl.values);
+        if (sl.indexer != nullptr) old_ptrs.push_back(sl.indexer);
+        sl.keys = nk;
+        sl.values = nv;
+        sl.indexer = ni;
+      } else if (sl.conv == nullptr) {
+        ck(cudaMalloc(reinterpret_cast<void**>(&sl.conv),
+                  static_cast<std::size_t>(conv_n) * sizeof(float)),
+           "state cache conv_hist");
+        ck(cudaMalloc(reinterpret_cast<void**>(&sl.ssm),
+                  static_cast<std::size_t>(ssm_n) * sizeof(float)),
+           "state cache ssm");
+      }
+    }
+    if (preserve && !old_ptrs.empty()) {
+      ck(cudaStreamSynchronize(0), "state cache grow sync");
+    }
+    if (!old_ptrs.empty()) {
+      for (float* p : old_ptrs) cudaFree(p);
+    }
+    sc.cap_pos = new_cap;
+    sc.device_bytes = bytes_at(new_cap);
+  }
+}
 
 void FastForward::prepare_state(std::uint32_t l, bool full) {
+  StateLayerDev slot{};
   if (full) {
     const std::uint64_t kv_dim = g_.kv_dim;
-    sd_.keys = lalloc(static_cast<std::size_t>(max_pos_) * kv_dim, "full_keys");
-    sd_.values = lalloc(static_cast<std::size_t>(max_pos_) * kv_dim, "full_values");
+    if (use_state_cache_) {
+      slot = state_cache().layers[l];
+    } else {
+      slot.keys = static_cast<float*>(ppool_.alloc(
+          static_cast<std::size_t>(max_pos_) * kv_dim * sizeof(float), "full_keys"));
+      slot.values = static_cast<float*>(ppool_.alloc(
+          static_cast<std::size_t>(max_pos_) * kv_dim * sizeof(float), "full_values"));
+      if (g_.indexer) {
+        slot.indexer = static_cast<float*>(ppool_.alloc(
+            static_cast<std::size_t>(max_pos_) * g_.idx_dim * sizeof(float), "full_indexer_keys"));
+      }
+    }
+    sd_.keys = slot.keys;
+    sd_.values = slot.values;
+    sd_.indexer_keys = slot.indexer;
+    call_state_[l] = slot;
     const std::size_t n = static_cast<std::size_t>(pos_base_) * kv_dim;
     GpuModelState::FullSlot& fs = st_.full[l];
     if (fs.keys.size() != n || fs.values.size() != n) {
@@ -775,44 +1532,61 @@ void FastForward::prepare_state(std::uint32_t l, bool full) {
                       " values=" + std::to_string(fs.values.size()) +
                       " expected=" + std::to_string(n));
     }
-    if (n > 0) {
-      h2d(sd_.keys, fs.keys.data(), n * sizeof(float), "kv keys H2D");
-      h2d(sd_.values, fs.values.data(), n * sizeof(float), "kv values H2D");
+    if (!state_cache_hit_) {
+      if (n > 0) {
+        h2d(sd_.keys, fs.keys.data(), n * sizeof(float), "kv keys H2D");
+        h2d(sd_.values, fs.values.data(), n * sizeof(float), "kv values H2D");
+        state_upload_bytes_ += 2 * n * sizeof(float);
+      }
     }
     if (g_.indexer) {
       const std::size_t ni = static_cast<std::size_t>(pos_base_) * g_.idx_dim;
-      sd_.indexer_keys =
-          lalloc(static_cast<std::size_t>(max_pos_) * g_.idx_dim, "full_indexer_keys");
       if (fs.indexer_keys.size() != ni) {
         throw Error(Error::Code::Contract, "gpu_model: full-attn indexer KV cache size mismatch",
                     "layer=" + std::to_string(l) + " got=" +
                         std::to_string(fs.indexer_keys.size()) +
                         " expected=" + std::to_string(ni));
       }
-      if (ni > 0) {
+      if (!state_cache_hit_ && ni > 0) {
         h2d(sd_.indexer_keys, fs.indexer_keys.data(), ni * sizeof(float), "indexer keys H2D");
+        state_upload_bytes_ += ni * sizeof(float);
       }
     }
   } else {
-    const std::size_t nh = static_cast<std::size_t>(g_.conv_k - 1) * g_.conv_ch;
+    const std::size_t nh =
+        static_cast<std::size_t>(g_.conv_k > 0 ? g_.conv_k - 1 : 0) * g_.conv_ch;
     const std::size_t ns =
         static_cast<std::size_t>(g_.gdn_v_heads) * g_.gdn_hd_v * g_.gdn_hd_k;
-    sd_.conv_hist = lalloc(nh, "gdn_conv_hist");
-    sd_.ssm = lalloc(ns, "gdn_ssm");
+    if (use_state_cache_) {
+      slot = state_cache().layers[l];
+    } else {
+      slot.conv =
+          static_cast<float*>(ppool_.alloc(nh * sizeof(float), "gdn_conv_hist"));
+      slot.ssm = static_cast<float*>(ppool_.alloc(ns * sizeof(float), "gdn_ssm"));
+    }
+    sd_.conv_hist = slot.conv;
+    sd_.ssm = slot.ssm;
+    call_state_[l] = slot;
     GpuModelState::GdnSlot& gs = st_.gdn[l];
     if (gs.conv_hist.size() == nh) {
-      h2d(sd_.conv_hist, gs.conv_hist.data(), nh * sizeof(float), "gdn conv_hist H2D");
+      if (!state_cache_hit_) {
+        h2d(sd_.conv_hist, gs.conv_hist.data(), nh * sizeof(float), "gdn conv_hist H2D");
+        state_upload_bytes_ += nh * sizeof(float);
+      }
     } else if (pos_base_ == 0) {
-      glue::zero_fill(sd_.conv_hist, static_cast<std::int64_t>(nh));
+      if (!state_cache_hit_) glue::zero_fill(sd_.conv_hist, static_cast<std::int64_t>(nh));
     } else {
       throw Error(Error::Code::Contract, "gpu_model: GDN conv_hist size mismatch",
                   "layer=" + std::to_string(l) + " got=" + std::to_string(gs.conv_hist.size()) +
                       " expected=" + std::to_string(nh));
     }
     if (gs.ssm.size() == ns) {
-      h2d(sd_.ssm, gs.ssm.data(), ns * sizeof(float), "gdn ssm H2D");
+      if (!state_cache_hit_) {
+        h2d(sd_.ssm, gs.ssm.data(), ns * sizeof(float), "gdn ssm H2D");
+        state_upload_bytes_ += ns * sizeof(float);
+      }
     } else if (pos_base_ == 0) {
-      glue::zero_fill(sd_.ssm, static_cast<std::int64_t>(ns));
+      if (!state_cache_hit_) glue::zero_fill(sd_.ssm, static_cast<std::int64_t>(ns));
     } else {
       throw Error(Error::Code::Contract, "gpu_model: GDN ssm size mismatch",
                   "layer=" + std::to_string(l) + " got=" + std::to_string(gs.ssm.size()) +
@@ -821,41 +1595,98 @@ void FastForward::prepare_state(std::uint32_t l, bool full) {
   }
 }
 
-void FastForward::writeback_state(std::uint32_t l, bool full) {
-  if (full) {
-    GpuModelState::FullSlot& fs = st_.full[l];
-    const std::size_t n = static_cast<std::size_t>(max_pos_) * g_.kv_dim;
-    fs.keys.assign(n, 0.0f);
-    fs.values.assign(n, 0.0f);
-    ck(cudaMemcpyAsync(fs.keys.data(), sd_.keys, n * sizeof(float), cudaMemcpyDeviceToHost, 0),
-       "kv keys D2H");
-    ck(cudaMemcpyAsync(fs.values.data(), sd_.values, n * sizeof(float), cudaMemcpyDeviceToHost, 0),
-       "kv values D2H");
-    if (g_.indexer) {
-      const std::size_t ni = static_cast<std::size_t>(max_pos_) * g_.idx_dim;
-      fs.indexer_keys.assign(ni, 0.0f);
-      ck(cudaMemcpyAsync(fs.indexer_keys.data(), sd_.indexer_keys, ni * sizeof(float),
-                         cudaMemcpyDeviceToHost, 0),
-         "indexer keys D2H");
+void FastForward::state_cache_commit() {
+  const std::size_t kv_stride = g_.kv_dim;
+  const std::size_t idx_stride = g_.idx_dim;
+  const std::size_t old_kv_n = static_cast<std::size_t>(pos_base_) * kv_stride;
+  const std::size_t new_kv_n = static_cast<std::size_t>(max_pos_) * kv_stride;
+  const std::size_t old_i_n = static_cast<std::size_t>(pos_base_) * idx_stride;
+  const std::size_t new_i_n = static_cast<std::size_t>(max_pos_) * idx_stride;
+  std::size_t wb = 0;
+  for (std::uint32_t l = 0; l < g_.n_layers; ++l) {
+    if (g_.layer_full[l]) {
+      GpuModelState::FullSlot& fs = st_.full[l];
+      StateLayerDev& slot = call_state_[l];
+      if (fs.keys.size() != new_kv_n) fs.keys.resize(new_kv_n);
+      if (fs.values.size() != new_kv_n) fs.values.resize(new_kv_n);
+      ck(cudaMemcpyAsync(fs.keys.data() + old_kv_n, slot.keys + old_kv_n,
+                         (new_kv_n - old_kv_n) * sizeof(float), cudaMemcpyDeviceToHost, 0),
+         "kv keys D2H");
+      ck(cudaMemcpyAsync(fs.values.data() + old_kv_n, slot.values + old_kv_n,
+                         (new_kv_n - old_kv_n) * sizeof(float), cudaMemcpyDeviceToHost, 0),
+         "kv values D2H");
+      wb += 2 * (new_kv_n - old_kv_n) * sizeof(float);
+      if (g_.indexer) {
+        if (fs.indexer_keys.size() != new_i_n) fs.indexer_keys.resize(new_i_n);
+        ck(cudaMemcpyAsync(fs.indexer_keys.data() + old_i_n, slot.indexer + old_i_n,
+                           (new_i_n - old_i_n) * sizeof(float), cudaMemcpyDeviceToHost, 0),
+           "indexer keys D2H");
+        wb += (new_i_n - old_i_n) * sizeof(float);
+      } else {
+        fs.indexer_keys.clear();
+      }
     } else {
-      fs.indexer_keys.clear();
+      const std::size_t nh =
+          static_cast<std::size_t>(g_.conv_k > 0 ? g_.conv_k - 1 : 0) * g_.conv_ch;
+      const std::size_t ns =
+          static_cast<std::size_t>(g_.gdn_v_heads) * g_.gdn_hd_v * g_.gdn_hd_k;
+      GpuModelState::GdnSlot& gs = st_.gdn[l];
+      StateLayerDev& slot = call_state_[l];
+      if (gs.conv_hist.size() != nh) gs.conv_hist.resize(nh);
+      if (gs.ssm.size() != ns) gs.ssm.resize(ns);
+      ck(cudaMemcpyAsync(gs.conv_hist.data(), slot.conv, nh * sizeof(float),
+                         cudaMemcpyDeviceToHost, 0),
+         "gdn conv_hist D2H");
+      ck(cudaMemcpyAsync(gs.ssm.data(), slot.ssm, ns * sizeof(float), cudaMemcpyDeviceToHost, 0),
+         "gdn ssm D2H");
+      wb += (nh + ns) * sizeof(float);
     }
-  } else {
-    GpuModelState::GdnSlot& gs = st_.gdn[l];
-    const std::size_t nh = static_cast<std::size_t>(g_.conv_k - 1) * g_.conv_ch;
-    const std::size_t ns =
-        static_cast<std::size_t>(g_.gdn_v_heads) * g_.gdn_hd_v * g_.gdn_hd_k;
-    gs.conv_hist.assign(nh, 0.0f);
-    gs.ssm.assign(ns, 0.0f);
-    ck(cudaMemcpyAsync(gs.conv_hist.data(), sd_.conv_hist, nh * sizeof(float),
-                       cudaMemcpyDeviceToHost, 0),
-       "gdn conv_hist D2H");
-    ck(cudaMemcpyAsync(gs.ssm.data(), sd_.ssm, ns * sizeof(float), cudaMemcpyDeviceToHost, 0),
-       "gdn ssm D2H");
   }
+  ck(cudaStreamSynchronize(0), "state commit D2H sync");
+  state_writeback_bytes_ = wb;
+  if (use_state_cache_) {
+    StateCache& sc = state_cache();
+    auto update_shadow = [&](std::vector<float>& sh, const std::vector<float>& host,
+                             std::size_t old_n) {
+      if (state_cache_hit_ && sh.size() == old_n) {
+        sh.resize(host.size());
+        if (host.size() > old_n) {
+          std::memcpy(sh.data() + old_n, host.data() + old_n,
+                      (host.size() - old_n) * sizeof(float));
+        }
+      } else {
+        sh = host;
+      }
+    };
+    for (std::uint32_t l = 0; l < g_.n_layers; ++l) {
+      if (g_.layer_full[l]) {
+        const GpuModelState::FullSlot& fs = st_.full[l];
+        update_shadow(sc.sh_keys[l], fs.keys, old_kv_n);
+        update_shadow(sc.sh_values[l], fs.values, old_kv_n);
+        if (g_.indexer) {
+          update_shadow(sc.sh_idx[l], fs.indexer_keys, old_i_n);
+        } else {
+          sc.sh_idx[l].clear();
+        }
+      } else {
+        const GpuModelState::GdnSlot& gs = st_.gdn[l];
+        update_shadow(sc.sh_conv[l], gs.conv_hist, 0);
+        update_shadow(sc.sh_ssm[l], gs.ssm, 0);
+      }
+    }
+    sc.valid = true;
+    sc.cached_position = max_pos_;
+  }
+  st_.position = max_pos_;
 }
 
-// ---- 单层 mixer / MOE 步骤 ----
+void FastForward::invalidate_state_cache() {
+  StateCache& sc = state_cache();
+  sc.valid = false;
+  sc.cached_position = 0;
+}
+
+// ---- 单层 mixer / dense FFN / MOE 步骤 ----
 
 void FastForward::gdn_step(const float* xn, float* out) {
   GdnW& w = gdn_;
@@ -1011,6 +1842,38 @@ void FastForward::moe_step(const float* xn, float* out) {
   }
 }
 
+void FastForward::load_dense(std::uint32_t l) {
+  DenseW& d = dense_;
+  d = DenseW{};
+  const std::uint32_t hidden = g_.hidden;
+  const std::string gate_name = adapter_->tensor_name(p_, l, arch::TensorRole::MlpGate);
+  HostWeight gh = src_.get(gate_name);
+  if (!gh.valid()) {
+    throw Error(Error::Code::Contract, "gpu_model: missing weight", "ffn_gate.weight");
+  }
+  if (gh.cols != hidden || gh.rows == 0) {
+    throw Error(Error::Code::Contract, "gpu_model: dense FFN shape mismatch", gate_name);
+  }
+  const std::uint32_t width = static_cast<std::uint32_t>(gh.rows);
+  d.width = width;
+  d.gate = load_weight(gate_name, width, hidden, lpool_, "ffn_gate.weight");
+  d.up = load_weight(adapter_->tensor_name(p_, l, arch::TensorRole::MlpUp), width, hidden,
+                     lpool_, "ffn_up.weight");
+  d.down = load_weight(adapter_->tensor_name(p_, l, arch::TensorRole::MlpDown), hidden, width,
+                       lpool_, "ffn_down.weight");
+  d.g = lalloc(width, "dense_g");
+  d.u = lalloc(width, "dense_u");
+  d.prod = lalloc(width, "dense_prod");
+}
+
+void FastForward::dense_step(const float* xn, float* out) {
+  DenseW& d = dense_;
+  gemv_dev(d.gate, xn, d.g);
+  gemv_dev(d.up, xn, d.u);
+  glue::silu_mul(d.g, d.u, d.prod, d.width, nullptr);
+  gemv_dev(d.down, d.prod, out);
+}
+
 // ---- 单层执行 ----
 
 void FastForward::run_layer(std::uint32_t l) {
@@ -1022,6 +1885,7 @@ void FastForward::run_layer(std::uint32_t l) {
   gdn_ = GdnW{};
   full_ = FullW{};
   moe_ = MoeW{};
+  dense_ = DenseW{};
   cur_ntok_ = 0;
 
   const std::uint32_t hidden = g_.hidden;
@@ -1062,11 +1926,11 @@ void FastForward::run_layer(std::uint32_t l) {
   const float* inj_f = di_f + static_cast<std::size_t>(lowrank) * width;
 
   load_mixer(l, cur_full_, prefix);
-  if (!g_.layer_moe[l]) {
-    throw Error(Error::Code::Contract, "gpu_model: dense FFN not wired on GPU path",
-                "layer=" + std::to_string(l));
+  if (g_.layer_moe[l]) {
+    load_moe(l);
+  } else {
+    load_dense(l);
   }
-  load_moe(l);
   prepare_state(l, cur_full_);
   lpool_peak_ = std::max(lpool_peak_, lpool_.total_bytes());
   bd_split(bd_load);
@@ -1087,13 +1951,18 @@ void FastForward::run_layer(std::uint32_t l) {
     kernels::gpu_hc_read_with_scratch(stack, nm_f, up_f, di_f, inj_f, streams, hidden, lowrank,
                                       1.0f, g_.eps, mixed_, xn_, lo_, gate_, inject_, nullptr);
     bd_split(bd_hc);
-    moe_step(mixed_, ffn_out_);
+    if (g_.layer_moe[l]) {
+      moe_step(mixed_, ffn_out_);
+    } else {
+      dense_step(mixed_, ffn_out_);
+    }
     bd_split(bd_moe);
     kernels::gpu_hc_write(stack, ffn_out_, inject_, streams, hidden, nullptr);
     bd_split(bd_hc);
     ++cur_ntok_;
   }
-  writeback_state(l, cur_full_);
+  // M4-2：状态写回推迟到整次前向（finish）成功后统一提交（见 state_cache_commit），
+  // 异常时 host 状态与 position 保持不变。
   bd_split(bd_state);
 
   if (progress_ || breakdown_) {
@@ -1125,13 +1994,17 @@ void FastForward::finish() {
   const std::uint32_t lowrank = g_.hc_lowrank;
   const std::uint32_t width = g_.hc_width;
   const std::string final_norm_name = adapter_->tensor_name(p_, 0, arch::TensorRole::FinalNorm);
-  const float* nm = load_f32_vec(final_norm_name, width, ppool_, "output_hc_norm.weight", true);
-  DevWeight up_w =
-      load_weight(final_hc_name(final_norm_name, "up"), width, lowrank, ppool_, "output_hc_up.weight");
-  DevWeight down_w = load_weight(final_hc_name(final_norm_name, "down"), lowrank, width, ppool_,
-                                 "output_hc_down.weight");
-  const float* up = ensure_f32(up_w, ppool_, "output_hc_up.weight");
-  const float* down = ensure_f32(down_w, ppool_, "output_hc_down.weight");
+  const std::size_t hc_hits_before = weight_hits_;
+  const float* nm = cached_f32_vec(final_norm_name, width, "output_hc_norm.weight", true);
+  const std::string final_up_name = final_hc_name(final_norm_name, "up");
+  const std::string final_down_name = final_hc_name(final_norm_name, "down");
+  const float* up = cached_f32_vec(final_up_name,
+                                   static_cast<std::uint64_t>(width) * lowrank,
+                                   "output_hc_up.weight", true);
+  const float* down = cached_f32_vec(final_down_name,
+                                     static_cast<std::uint64_t>(lowrank) * width,
+                                     "output_hc_down.weight", true);
+  output_hc_hits_ += weight_hits_ - hc_hits_before;
   for (std::size_t t = 0; t < ntok_; ++t) {
     kernels::gpu_hc_read_with_scratch(stacks_[t], nm, up, down, nullptr, streams, hidden, lowrank,
                                       1.0f, g_.eps, finals_[t], xn_, lo_, gate_, nullptr,
@@ -1145,7 +2018,9 @@ void FastForward::finish() {
   }
   if (logits_ != nullptr) {
     const std::string lm_name = adapter_->tensor_name(p_, 0, arch::TensorRole::LmHead);
-    DevWeight lm = load_weight(lm_name, g_.vocab, hidden, ppool_, "lm_head");
+    const std::size_t lm_hits_before = weight_hits_;
+    DevWeight lm = cached_weight(lm_name, g_.vocab, hidden, "lm_head", false);
+    if (weight_hits_ > lm_hits_before) lm_head_hit_ = true;
     float* d_logits =
         static_cast<float*>(ppool_.alloc(static_cast<std::size_t>(g_.vocab) * sizeof(float), "logits"));
     gemv_dev(lm, finals_[ntok_ - 1], d_logits);
@@ -1170,6 +2045,7 @@ void FastForward::run() {
   progress_ = std::getenv("PT10_GPU_PROGRESS") != nullptr;
   breakdown_ = std::getenv("PT10_GPU_BREAKDOWN") != nullptr;
   stats_ = std::getenv("PT10_GPU_STATS") != nullptr;
+  epoch_ = ++g_call_epoch;
 
   const std::uint32_t hidden = g_.hidden;
   const std::uint32_t hcw = g_.hc_width;
@@ -1187,22 +2063,46 @@ void FastForward::run() {
     finals_[t] = palloc(hidden, "final");
   }
   ppool_bytes_ = ppool_.total_bytes();
-  init_embedding();
-  run_t0_ = Clock::now();
-  for (std::uint32_t l = 0; l < g_.n_layers; ++l) run_layer(l);
-  st_.position += static_cast<std::uint32_t>(ntok_);
-  const Clock::time_point t_final = Clock::now();
-  finish();
-  if (stats_) {
-    std::fprintf(stderr,
-                 "[gpu-model-fast] layers=%u tokens=%zu bytes_uploaded=%.1f MB expert_slices=%zu "
-                 "route_syncs=%zu lpool_peak=%.1f MB ppool=%.1f MB layers_wall=%.1f ms final_wall=%.1f ms\n",
-                 g_.n_layers, ntok_, static_cast<double>(bytes_uploaded_) / 1048576.0,
-                 expert_slices_, route_syncs_, static_cast<double>(lpool_peak_) / 1048576.0,
-                 static_cast<double>(ppool_bytes_) / 1048576.0,
-                 std::chrono::duration<double, std::milli>(t_final - run_t0_).count(),
-                 std::chrono::duration<double, std::milli>(Clock::now() - t_final).count());
-    std::fflush(stderr);
+  try {
+    state_cache_prepare(max_pos_, current_cuda_device());
+    init_embedding();
+    run_t0_ = Clock::now();
+    for (std::uint32_t l = 0; l < g_.n_layers; ++l) run_layer(l);
+    const Clock::time_point t_final = Clock::now();
+    finish();
+    state_cache_commit();
+    if (stats_) {
+      const StateCache& sc = state_cache();
+      const WeightCache& wc = weight_cache();
+      const EmbdRowCache& ec = embd_row_cache();
+      const double layers_ms =
+          std::chrono::duration<double, std::milli>(t_final - run_t0_).count();
+      const double final_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_final).count();
+      std::fprintf(stderr,
+                   "[gpu-model-fast] layers=%u tokens=%zu bytes_uploaded=%.1f MB expert_slices=%zu "
+                   "route_syncs=%zu lpool_peak=%.1f MB ppool=%.1f MB layers_wall=%.1f ms final_wall=%.1f ms\n",
+                   g_.n_layers, ntok_, static_cast<double>(bytes_uploaded_) / 1048576.0,
+                   expert_slices_, route_syncs_, static_cast<double>(lpool_peak_) / 1048576.0,
+                   static_cast<double>(ppool_bytes_) / 1048576.0, layers_ms, final_ms);
+      std::fprintf(stderr,
+                   "[gpu-model-cache] weight_hits=%zu bytes_saved=%.1f MB lm_head_hit=%d "
+                   "output_hc_hits=%zu token_embd_mode=%s embd_row_hits=%zu "
+                   "weight_cache=%.1f MB state_cache_hit=%d state_upload=%.1f MB "
+                   "state_writeback=%.1f MB state_saved=%.1f MB state_cache=%.1f MB "
+                   "weight_cache_total_hits=%zu embd_row_total_hits=%zu\n",
+                   weight_hits_, static_cast<double>(weight_saved_bytes_) / 1048576.0,
+                   lm_head_hit_ ? 1 : 0, output_hc_hits_,
+                   embd_full_cache_ ? "full" : "row", embd_row_hits_,
+                   static_cast<double>(wc.total_bytes) / 1048576.0, state_cache_hit_ ? 1 : 0,
+                   static_cast<double>(state_upload_bytes_) / 1048576.0,
+                   static_cast<double>(state_writeback_bytes_) / 1048576.0,
+                   static_cast<double>(state_cache_saved_bytes_) / 1048576.0,
+                   static_cast<double>(sc.device_bytes) / 1048576.0, weight_hits_, ec.hits);
+      std::fflush(stderr);
+    }
+  } catch (...) {
+    invalidate_state_cache();
+    throw;
   }
 }
 
@@ -1217,7 +2117,7 @@ void gpu_forward_hc_fast(const GpuModelGeom& g, const arch::Profile& p, const We
   } else {
     src = std::make_unique<TableWeightSource>(w);
   }
-  FastForward ff(g, p, *src, tokens, st, last_hidden, logits);
+  FastForward ff(g, p, *src, &w, tokens, st, last_hidden, logits);
   try {
     ff.run();
   } catch (...) {

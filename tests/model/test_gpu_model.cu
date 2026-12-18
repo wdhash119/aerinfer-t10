@@ -19,6 +19,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "pt10/arch.hpp"
@@ -174,6 +176,202 @@ void test_synthetic_multistep() {
   CHECK(hmax <= 1e-3, "multistep hidden diverge: %.3e", hmax);
   CHECK(smax <= 1e-4, "multistep ssm state diverge: %.3e", smax);
   CHECK(cmax <= 1e-5, "multistep conv_hist diverge: %.3e", cmax);
+}
+
+double max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
+  double m = 0.0;
+  const std::size_t n = std::min(a.size(), b.size());
+  for (std::size_t i = 0; i < n; ++i) {
+    m = std::max(m, static_cast<double>(std::fabs(a[i] - b[i])));
+  }
+  return m;
+}
+
+// 隐藏 lm_head 的权重视图：用于强制 finish() 失败，验证 position/host 状态回滚。
+class HideTensorWeights final : public WeightTable {
+ public:
+  HideTensorWeights(const WeightTable& base, std::string hide_name)
+      : base_(base), hide_name_(std::move(hide_name)) {}
+  const Matrix* find(std::string_view tensor_name) const override {
+    if (std::string_view(hide_name_) == tensor_name) return nullptr;
+    return base_.find(tensor_name);
+  }
+
+ private:
+  const WeightTable& base_;
+  std::string hide_name_;
+};
+
+// ---------------------------------------------------------------------------
+// M4-2：QSA 稀疏分支（n_pos > qsa_index_topk）合成触发测试，对照 CPU 参考 +
+// 稠密对照确认分支确实生效。
+// ---------------------------------------------------------------------------
+void test_synthetic_qsa_sparse() {
+  arch::Profile p = default_synthetic_profile(arch::ModelKind::Qwen4ExpMoE);
+  p.hc_count = 4;
+  p.hc_lowrank = p.hidden / 8;
+  p.attn.qsa_enabled = true;
+  p.attn.qsa_index_topk = 2;  // n_pos > 2 即进稀疏分支（idx_budget_blocks=2/4=0 → 有效 1 block）
+  if (!p.has_hc()) return;
+  const GpuModelGeom g = gpu_model_geom(p);
+  auto adapter = arch::create_adapter(p.kind);
+  SyntheticWeights weights(17, p, *adapter);
+  const std::vector<int> toks = {1, 2, 3, 4, 5, 6};
+
+  CpuReferenceModel cpu(p, *adapter, weights);
+  Session cs;
+  cpu.reset(cs);
+  std::vector<float> cpu_h, cpu_l;
+  cpu.forward(toks, 0, cs, &cpu_h, &cpu_l);
+
+  GpuModelState st;
+  init_synth_state(p, g, st);
+  std::vector<float> gpu_h, gpu_l;
+  gpu_forward_hc(g, p, weights, toks, st, &gpu_h, &gpu_l);
+  CHECK(st.position == toks.size(), "qsa position %u != %zu", st.position, toks.size());
+  CHECK(gpu_l.size() == cpu_l.size(), "qsa logits size mismatch");
+  const double diff = max_abs_diff(cpu_l, gpu_l);
+
+  arch::Profile pd = p;
+  pd.attn.qsa_index_topk = 0;  // 关闭稀疏（g.indexer=false → dense fallback）
+  const GpuModelGeom gd = gpu_model_geom(pd);
+  GpuModelState st_d;
+  init_synth_state(pd, gd, st_d);
+  std::vector<float> dense_l;
+  gpu_forward_hc(gd, pd, weights, toks, st_d, nullptr, &dense_l);
+  const double sparse_vs_dense = max_abs_diff(gpu_l, dense_l);
+  std::printf("[synthetic] qsa sparse: max|cpu-gpu|=%.3e sparse_vs_dense=%.3e (toks=%zu topk=2)\n",
+              diff, sparse_vs_dense, toks.size());
+  CHECK(diff <= 5e-3, "qsa sparse GPU vs CPU diverge: %.3e", diff);
+  CHECK(sparse_vs_dense > 1e-5, "qsa sparse branch had no effect (diff=%.3e)", sparse_vs_dense);
+}
+
+// ---------------------------------------------------------------------------
+// M4-2：dense FFN（layer_moe=false）GPU 路径合成测试，对照 CPU 参考。
+// ---------------------------------------------------------------------------
+void test_synthetic_dense_ffn() {
+  arch::Profile p = default_synthetic_profile(arch::ModelKind::Qwen4Dense);
+  p.hc_count = 4;
+  p.hc_lowrank = p.hidden / 8;
+  if (!p.has_hc()) return;
+  const GpuModelGeom g = gpu_model_geom(p);
+  bool all_dense = true;
+  for (std::uint32_t l = 0; l < p.n_layers; ++l) {
+    if (g.layer_moe[l]) all_dense = false;
+  }
+  CHECK(all_dense, "Qwen4Dense profile has non-dense layer");
+  auto adapter = arch::create_adapter(p.kind);
+  SyntheticWeights weights(19, p, *adapter);
+  const std::vector<int> toks = {1, 2, 3};
+
+  CpuReferenceModel cpu(p, *adapter, weights);
+  Session cs;
+  cpu.reset(cs);
+  std::vector<float> cpu_h, cpu_l;
+  cpu.forward(toks, 0, cs, &cpu_h, &cpu_l);
+
+  GpuModelState st;
+  init_synth_state(p, g, st);
+  std::vector<float> gpu_h, gpu_l;
+  gpu_forward_hc(g, p, weights, toks, st, &gpu_h, &gpu_l);
+  CHECK(st.position == toks.size(), "dense position %u != %zu", st.position, toks.size());
+  CHECK(gpu_l.size() == cpu_l.size(), "dense logits size mismatch");
+  const double diff = max_abs_diff(cpu_l, gpu_l);
+  bool finite = true;
+  for (float v : gpu_l) {
+    if (!std::isfinite(v)) finite = false;
+  }
+  std::printf("[synthetic] dense ffn: max|cpu-gpu|=%.3e logits[%zu] finite=%d\n", diff,
+              gpu_l.size(), finite ? 1 : 0);
+  CHECK(finite, "dense logits 含非有限值");
+  CHECK(diff <= 5e-3, "dense FFN GPU vs CPU diverge: %.3e", diff);
+}
+
+// ---------------------------------------------------------------------------
+// M4-2：跨调用状态缓存边界：finish 失败回滚 position/host 状态、外部改写 host 状态
+// 被识别、reset 后语义与全新状态一致。
+// ---------------------------------------------------------------------------
+void test_synthetic_state_cache_edges() {
+  arch::Profile p = default_synthetic_profile(arch::ModelKind::Qwen4ExpMoE);
+  p.hc_count = 4;
+  p.hc_lowrank = p.hidden / 8;
+  if (!p.has_hc()) return;
+  const GpuModelGeom g = gpu_model_geom(p);
+  auto adapter = arch::create_adapter(p.kind);
+  SyntheticWeights weights(23, p, *adapter);
+
+  // 参考：一次 {1,2,3}
+  GpuModelState ref;
+  init_synth_state(p, g, ref);
+  std::vector<float> ref_l, ref_h;
+  gpu_forward_hc(g, p, weights, {1, 2, 3}, ref, &ref_h, &ref_l);
+
+  // 1) finish 失败回滚：{1,2} 成功后，隐藏 lm_head 跑 {3} 必须抛错且不改 position/状态尺寸；
+  //    之后用真权重重跑 {3} 应与参考一致。
+  GpuModelState r;
+  init_synth_state(p, g, r);
+  std::vector<float> rh, rl;
+  gpu_forward_hc(g, p, weights, {1, 2}, r, &rh, &rl);
+  CHECK(r.position == 2, "rollback setup position %u != 2", r.position);
+  const std::string lm_name = adapter->tensor_name(p, 0, arch::TensorRole::LmHead);
+  HideTensorWeights hide_lm(weights, lm_name);
+  bool threw = false;
+  try {
+    std::vector<float> bad_h, bad_l;
+    gpu_forward_hc(g, p, hide_lm, {3}, r, &bad_h, &bad_l);
+  } catch (const Error&) {
+    threw = true;
+  }
+  CHECK(threw, "finish failure did not throw");
+  CHECK(r.position == 2, "rollback position advanced to %u after finish failure", r.position);
+  for (std::uint32_t l = 0; l < p.n_layers; ++l) {
+    if (g.layer_full[l]) {
+      const std::size_t n = static_cast<std::size_t>(2) * g.kv_dim;
+      CHECK(r.full[l].keys.size() == n && r.full[l].values.size() == n,
+            "rollback changed full state size layer %u", l);
+    } else {
+      const std::size_t nh = static_cast<std::size_t>(g.conv_k - 1) * g.conv_ch;
+      CHECK(r.gdn[l].conv_hist.size() == nh, "rollback changed conv_hist size layer %u", l);
+    }
+  }
+  std::vector<float> r3h, r3l;
+  gpu_forward_hc(g, p, weights, {3}, r, &r3h, &r3l);
+  CHECK(r.position == 3, "post-rollback position %u != 3", r.position);
+  const double rb = max_abs_diff(ref_l, r3l);
+  std::printf("[synthetic] cache edge: rollback max|logits-ref|=%.3e\n", rb);
+  CHECK(rb <= 1e-4, "post-rollback logits diverge: %.3e", rb);
+
+  // 2) 外部改写 host 状态：必须被缓存识别并生效（不得静默沿用旧设备状态）。
+  GpuModelState m;
+  init_synth_state(p, g, m);
+  std::vector<float> mh, ml;
+  gpu_forward_hc(g, p, weights, {1, 2}, m, &mh, &ml);
+  if (!m.gdn[0].conv_hist.empty()) m.gdn[0].conv_hist[0] += 0.25f;
+  for (std::uint32_t l = 0; l < p.n_layers; ++l) {
+    if (g.layer_full[l] && !m.full[l].keys.empty()) {
+      m.full[l].keys[0] += 0.25f;
+      break;
+    }
+  }
+  std::vector<float> mmh, mml;
+  gpu_forward_hc(g, p, weights, {3}, m, &mmh, &mml);
+  const double md = max_abs_diff(ref_l, mml);
+  std::printf("[synthetic] cache edge: external host edit diff=%.3e\n", md);
+  CHECK(md > 1e-4, "external host state modification ignored (diff=%.3e)", md);
+
+  // 3) reset 后语义：reset + 零初始化后重跑 {1} 应与全新状态 {1} 一致。
+  GpuModelState fresh;
+  init_synth_state(p, g, fresh);
+  std::vector<float> fl;
+  gpu_forward_hc(g, p, weights, {1}, fresh, nullptr, &fl);
+  m.reset(p.n_layers);
+  init_synth_state(p, g, m);
+  std::vector<float> rl2;
+  gpu_forward_hc(g, p, weights, {1}, m, nullptr, &rl2);
+  const double rd = max_abs_diff(fl, rl2);
+  std::printf("[synthetic] cache edge: reset diff=%.3e pos=%u\n", rd, m.position);
+  CHECK(m.position == 1, "reset position %u != 1", m.position);
+  CHECK(rd <= 1e-5, "post-reset logits diverge: %.3e", rd);
 }
 
 // ---------------------------------------------------------------------------
@@ -418,6 +616,14 @@ bool test_real_golden() {
               lmin, lmax, lmean);
   CHECK(nan_cnt == 0, "logits 含 %d 个 nan", nan_cnt);
   CHECK(inf_cnt == 0, "logits 含 %d 个 inf", inf_cnt);
+  // M4-2：golden 统计量入容差门（M2-1 golden: min=-14.3417 max=22.7628 mean=-1.51982）。
+  // 实测 M3 GPU: min=-14.3413 max=22.7589 mean=-1.51971（差 <=3.9e-3 / 1.1e-4）。
+  CHECK(std::fabs(lmin - golden_min) <= 0.05, "logits min %.4f vs golden %.4f", lmin,
+        golden_min);
+  CHECK(std::fabs(lmax - golden_max) <= 0.05, "logits max %.4f vs golden %.4f", lmax,
+        golden_max);
+  CHECK(std::fabs(lmean - golden_mean) <= 5e-3, "logits mean %.5f vs golden %.5f", lmean,
+        golden_mean);
 
   // hidden 统计（对照 golden hidden mean=-0.0757 max=21.24）。
   double hsum = 0, hmax = 0;
@@ -461,6 +667,25 @@ bool test_real_golden() {
 
   // 注：多步 greedy 生成循环已移除（看板 M-40 测试纪律：重型/多步门停掉；
   // 本测试只保留一次整模前向 vs golden，以及默认的合成结构验证）。
+  // M4-2：可选的第二步 decode（PT10_REAL_DECODE_STEP=1）合并在唯一一次真实运行里，
+  // 验证跨调用状态缓存 + lm_head 缓存命中；默认关闭以免影响单次 3-token 墙钟口径。
+  if (std::getenv("PT10_REAL_DECODE_STEP")) {
+    std::vector<float> h2, l2;
+    auto t2 = std::chrono::steady_clock::now();
+    gpu_forward_hc(g, p, wt, {4960}, st, &h2, &l2);
+    auto t3 = std::chrono::steady_clock::now();
+    const double ms2 = std::chrono::duration<double, std::milli>(t3 - t2).count();
+    int nan2 = 0, inf2 = 0;
+    for (float v : l2) {
+      if (std::isnan(v)) ++nan2;
+      if (std::isinf(v)) ++inf2;
+    }
+    std::printf("[real] decode step token=4960: %.1f ms pos=%u logits[%zu] nan=%d inf=%d\n", ms2,
+                st.position, l2.size(), nan2, inf2);
+    CHECK(st.position == 4, "decode step position %u != 4", st.position);
+    CHECK(l2.size() == p.vocab, "decode step logits size %zu != vocab %u", l2.size(), p.vocab);
+    CHECK(nan2 == 0 && inf2 == 0, "decode step logits nan=%d inf=%d", nan2, inf2);
+  }
   return false;
 }
 
@@ -470,6 +695,9 @@ int main() {
   setvbuf(stdout, nullptr, _IOLBF, 0);
   test_synthetic_structure();
   test_synthetic_multistep();
+  test_synthetic_qsa_sparse();
+  test_synthetic_dense_ffn();
+  test_synthetic_state_cache_edges();
   const bool skipped = test_real_golden();
   std::printf("test_gpu_model: %d failed\n", g_fail);
   if (skipped && g_fail == 0) return 77;  // bundle 缺失/env 未设 → SKIP
