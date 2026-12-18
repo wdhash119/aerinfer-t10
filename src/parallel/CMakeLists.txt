@@ -6,6 +6,7 @@ find_package(CUDAToolkit REQUIRED)
 add_library(pt10_parallel STATIC
   topology.cpp
   shard_plan.cpp
+  tp_forward.cpp
   rank_runtime.cpp
   cuda_exchange.cu
 )

@@ -1,15 +1,30 @@
 // SPDX-License-Identifier: Apache-2.0
 // ShardPlan：由 Profile × Topology × rank 唯一决定的张量切分计划（纯离线，不依赖权重/CUDA）。
 //
-// 切分维度（Slice 语义，见下）：
+// 切分维度（Slice 语义，见下；全部按真实 GGUF 行数 ne1 / 列数 ne0，不按 hidden 猜）：
 //   1) 行切分 output-dim（column-parallel，begin/end 沿输出维 ne1，无 allreduce）：
-//      AttnQ/K/V、GdnQkv/Gate/Alog、MlpGate/Up、MoeSharedGate/Up、LmHead
-//   2) 换位切分 input-dim（row-parallel，begin/end 沿输入维/收缩维，transposed_shard=true，
-//      各 rank 得到 partial 输出，需要 allreduce）：AttnO、GdnOut、MlpDown、MoeSharedDown、
-//      TokenEmbedding（沿 vocab 维，lookup 后 partial hidden 需 allreduce）
-//   3) 整份复制（replicated=true，begin=0,end=total）：各类 norm、router (ffn_gate_inp)、
-//      GDN conv1d 等小张量
+//      AttnQ（total = 2*q_dim，q+gate 按 head 交错，head 对齐后均匀切）、AttnK/AttnV（仅当
+//      tp 整除 n_kv_heads 时按头切，否则自动整份复制，见下）、QsaIndexQ、
+//      MlpGate/Up、MoeSharedGate/Up、LmHead
+//   2) 换位切分 input-dim（row-parallel，begin/end 沿输入维/收缩维 ne0，transposed_shard=true，
+//      各 rank 得到 partial 输出，需要 allreduce）：AttnO、MlpDown、MoeSharedDown、
+//      TokenEmbedding（沿 vocab 维 ne1，lookup 后 partial hidden 需 allreduce）
+//   3) 整份复制（replicated=true，begin=0,end=rows）：各类 norm、router (ffn_gate_inp)、
+//      QsaIndexK（真实只有单 KV 头 128 行，不可切）、GDN 线性注意力全部混音张量
+//      （attn_qkv_gate / ssm_beta_alpha / ssm_out / ssm_conv1d / ssm_norm），以及 AttnK/AttnV
+//      在 tp 不整除 n_kv_heads 时的自动回落（真实 n_kv_heads=2，TP4 下回落；原因：按头切只能
+//      得出整头，均匀切 128 行/rank 会把一个 head_dim=256 的头劈开，语义错）。
+//      GDN 全复制的原因：真实 attn_qkv_gate.weight 是 [Q(kd)|K(kd)|V(vd)|Z(vd)] 分段存储
+//      （ne1 = 2*kd + 2*vd = 12288），按 key-head 组切需要重排 GGUF 布局，留 M3 优化；
+//      代价约 0.5 GB/卡，框架期可接受。
 //   4) 专家分片（expert_ids + 每个专家整份持有，名字后缀 #e<id>）：ffn_{gate,up,down}_exps
+//
+// 真实几何对照（docs/BUNDLE-QWEN4.md:100-140、tests/integration/golden）：
+//   attn_q.weight [2048, 8192] = 2*16*256；attn_k/v [2048, 512] = 2*256；attn_output [4096, 2048]；
+//   indexer.q_proj [2048, 512]（4 头×128）；indexer.k_proj [2048, 128]（单 KV 头）；
+//   attn_qkv_gate [2048, 12288]；ssm_beta_alpha [2048, 64]；ssm_out [4096, 2048]；
+//   ffn_*_shexp [2048, 512] / [512, 2048]；ffn_*_exps 3-D [.., 256 专家]；
+//   token_embd/output [2048, 248320]。
 //
 // 张量命名沿用 ninfer-t10 生产已验证的 qwen4exp GGUF 命名
 // （src/models/qwen4_exp/load/gguf_plan.cpp），层内加 "blk.<layer>." 前缀，全局张量无前缀。
@@ -70,7 +85,7 @@ using arch::TensorRole;
 std::vector<const char*> role_base_names(TensorRole role) {
   switch (role) {
     case TensorRole::TokenEmbedding: return {"token_embd.weight"};
-    case TensorRole::FinalNorm: return {"output_norm.weight"};
+    case TensorRole::FinalNorm: return {"output_norm.weight"};  // 无 HC 时才签发；HC 走 output_hc_norm
     case TensorRole::LmHead: return {"output.weight"};
     case TensorRole::AttnQ: return {"attn_q.weight"};
     case TensorRole::AttnK: return {"attn_k.weight"};
@@ -78,10 +93,11 @@ std::vector<const char*> role_base_names(TensorRole role) {
     case TensorRole::AttnO: return {"attn_output.weight"};
     case TensorRole::AttnQNorm: return {"attn_q_norm.weight"};
     case TensorRole::AttnKNorm: return {"attn_k_norm.weight"};
-    case TensorRole::GdnQkv: return {"attn_qkv.weight"};
+    // 真实 GGUF / ArchAdapter 是融合命名 attn_qkv_gate.weight（qwen4exp_tensor_name）。
+    case TensorRole::GdnQkv: return {"attn_qkv_gate.weight"};
     case TensorRole::GdnConvW: return {"ssm_conv1d.weight"};
     case TensorRole::GdnConvB: return {};  // qwen4exp 无 conv bias
-    case TensorRole::GdnGate: return {"attn_gate.weight"};
+    case TensorRole::GdnGate: return {};   // 已融合进 attn_qkv_gate.weight（无独立张量）
     case TensorRole::GdnAlog: return {"ssm_beta_alpha.weight"};
     case TensorRole::GdnDown: return {};  // 无独立张量（不是 qwen4exp 的角色）
     case TensorRole::GdnNorm: return {"ssm_norm.weight"};
@@ -136,8 +152,9 @@ std::uint64_t req(std::uint64_t v, const char* what) {
   return v;
 }
 
-// 每层的 (role, kind, total) 规则表。
-void add_layer_roles(const Profile& p, std::uint32_t layer, std::vector<RoleSpec>& out) {
+// 每层的 (role, kind, total) 规则表。tp 用于按头对齐判定（见文件头）。
+void add_layer_roles(const Profile& p, std::uint32_t tp, std::uint32_t layer,
+                     std::vector<RoleSpec>& out) {
   const auto& attn = p.attn;
   const bool has_kinds = layer < p.layer_kinds.size();
   LayerKind lk = has_kinds ? p.layer_kinds[layer] : LayerKind::FullAttn;
@@ -147,23 +164,37 @@ void add_layer_roles(const Profile& p, std::uint32_t layer, std::vector<RoleSpec
     gdn = (attn.gdn_num_v_heads > 0 && attn.gdn_num_k_heads > 0 && attn.n_heads == 0);
   }
   if (gdn) {
+    // GDN 融合张量全部 Replicated（attn_qkv_gate [Q|K|V|Z] 分段存储，按 key-head 组切需重排
+    // GGUF 布局，留 M3；见文件头）。
     const std::uint64_t qk = req(attn.gdn_num_k_heads, "attn.gdn_num_k_heads") *
                              req(attn.gdn_head_qk, "attn.gdn_head_qk");
     const std::uint64_t v = req(attn.gdn_num_v_heads, "attn.gdn_num_v_heads") *
                             req(attn.gdn_head_v, "attn.gdn_head_v");
-    out.push_back({TensorRole::GdnQkv, ShardKind::RowSplit, 2 * qk + v});
-    out.push_back({TensorRole::GdnGate, ShardKind::RowSplit, v});
-    out.push_back({TensorRole::GdnAlog, ShardKind::RowSplit, 2 * attn.gdn_num_v_heads});
+    out.push_back({TensorRole::GdnQkv, ShardKind::Replicated, 2 * qk + 2 * v});
+    out.push_back({TensorRole::GdnAlog, ShardKind::Replicated, 2 * attn.gdn_num_v_heads});
     out.push_back({TensorRole::GdnConvW, ShardKind::Replicated, 1});
     out.push_back({TensorRole::GdnNorm, ShardKind::Replicated, 1});
-    out.push_back({TensorRole::GdnOut, ShardKind::TransposedShard, v});
+    out.push_back({TensorRole::GdnOut, ShardKind::Replicated, v});
   } else {
     const std::uint64_t heads = req(attn.n_heads, "attn.n_heads");
     const std::uint64_t hd = req(attn.head_dim, "attn.head_dim");
     const std::uint64_t kvh = req(attn.n_kv_heads, "attn.n_kv_heads");
-    out.push_back({TensorRole::AttnQ, ShardKind::RowSplit, heads * hd});
-    out.push_back({TensorRole::AttnK, ShardKind::RowSplit, kvh * hd});
-    out.push_back({TensorRole::AttnV, ShardKind::RowSplit, kvh * hd});
+    // AttnQ 真实行数 = 2*q_dim（q + gate 按 head 交错存储）。只有 tp 整除 n_heads 时
+    // 均匀切才落在 head 边界上；否则回落整份复制（同样记录在 replicated 上）。
+    if (heads % tp == 0) {
+      out.push_back({TensorRole::AttnQ, ShardKind::RowSplit, 2 * heads * hd});
+    } else {
+      out.push_back({TensorRole::AttnQ, ShardKind::Replicated, 2 * heads * hd});
+    }
+    // AttnK/V 按头切：tp 整除 n_kv_heads 才切，否则自动 Replicated（真实 n_kv_heads=2，
+    // TP4 回落；避免把 head_dim=256 的头劈开）。
+    if (kvh % tp == 0) {
+      out.push_back({TensorRole::AttnK, ShardKind::RowSplit, kvh * hd});
+      out.push_back({TensorRole::AttnV, ShardKind::RowSplit, kvh * hd});
+    } else {
+      out.push_back({TensorRole::AttnK, ShardKind::Replicated, kvh * hd});
+      out.push_back({TensorRole::AttnV, ShardKind::Replicated, kvh * hd});
+    }
     out.push_back({TensorRole::AttnO, ShardKind::TransposedShard, heads * hd});
     out.push_back({TensorRole::AttnQNorm, ShardKind::Replicated, 1});
     out.push_back({TensorRole::AttnKNorm, ShardKind::Replicated, 1});
@@ -171,7 +202,9 @@ void add_layer_roles(const Profile& p, std::uint32_t layer, std::vector<RoleSpec
       const std::uint64_t idx_rows =
           static_cast<std::uint64_t>(attn.qsa_index_heads) * attn.qsa_index_rope_dim;
       out.push_back({TensorRole::QsaIndexQ, ShardKind::RowSplit, idx_rows});
-      out.push_back({TensorRole::QsaIndexK, ShardKind::RowSplit, idx_rows});
+      // 真实 indexer.k_proj 只有单 KV 头（rows = qsa_index_rope_dim = 128），不可 TP 切。
+      out.push_back(
+          {TensorRole::QsaIndexK, ShardKind::Replicated, attn.qsa_index_rope_dim});
       out.push_back({TensorRole::QsaIndexNorm, ShardKind::Replicated, 1});
     }
   }
@@ -310,13 +343,15 @@ ShardPlan build_shard_plan(const arch::Profile& p, const Topology& t, std::uint3
     // lm_head: 沿 vocab 维切（各 rank 产出 logits 切片，采样/gather 侧合并）
     emit("", {TensorRole::LmHead, ShardKind::RowSplit, p.vocab});
   }
-  emit("", {TensorRole::FinalNorm, ShardKind::Replicated, 1});
+  // 全局 final norm：HC 模型的归一化在 output_hc_norm.weight（由下方 HC 分支签发），
+  // 无独立 output_norm.weight；非 HC 模型才签发 output_norm.weight。
+  if (!p.has_hc()) emit("", {TensorRole::FinalNorm, ShardKind::Replicated, 1});
 
   // ---- 逐层 ----
   for (std::uint32_t l : plan.layers) {
     const std::string prefix = prefix_for(l, true);
     std::vector<RoleSpec> specs;
-    add_layer_roles(p, l, specs);
+    add_layer_roles(p, t.tp, l, specs);
     for (const RoleSpec& spec : specs) emit(prefix, spec);
 
     // MoE 专家张量：本 rank 常驻的每个专家整份持有，名字加 #e<id>。

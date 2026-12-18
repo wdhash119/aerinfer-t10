@@ -248,32 +248,38 @@ static void test_shard_plan_moe() {
 
   // ---- 维度 1：行切分（column-parallel，输出维 ne1）----
   {
-    // GDN 层（layer 0）：qkv total = 2*(4*64) + 4*64 = 768 -> 每 rank 384
-    const ShardPlan::Slice* a = find_slice(r0, "blk.0.attn_qkv.weight");
-    const ShardPlan::Slice* b = find_slice(r1, "blk.0.attn_qkv.weight");
+    // GDN 层（layer 0）：融合张量全部 Replicated（Phase A 裁决 M-37）。
+    // attn_qkv_gate.weight 真实行数 = 2*qk + 2*v；合成 profile qk=4*64=256, v=256 -> 1024。
+    const ShardPlan::Slice* a = find_slice(r0, "blk.0.attn_qkv_gate.weight");
+    const ShardPlan::Slice* b = find_slice(r1, "blk.0.attn_qkv_gate.weight");
     CHECK(a && b);
     if (a && b) {
-      CHECK_EQ(a->begin, 0u);
-      CHECK_EQ(a->end, 384u);
-      CHECK_EQ(b->begin, 384u);
-      CHECK_EQ(b->end, 768u);
-      CHECK(!a->replicated && !a->transposed_shard);
-      CHECK(!b->replicated && !b->transposed_shard);
+      CHECK(a->replicated && b->replicated);
+      CHECK(a->begin == 0 && a->end == 1024);
+      CHECK(b->begin == 0 && b->end == 1024);
+      CHECK(!a->transposed_shard && !b->transposed_shard);
     }
-    CHECK_EQ(r0.shard_rows("blk.0.attn_qkv.weight"), 384u);
-    // GDN gate：v = 4*64 = 256 -> 128/rank
-    const ShardPlan::Slice* g0 = find_slice(r0, "blk.0.attn_gate.weight");
-    CHECK(g0 && g0->begin == 0 && g0->end == 128);
-    // 全注意力层（layer 1）：attn_q = 8*64 = 512 -> 256/rank
+    CHECK_EQ(r0.shard_rows("blk.0.attn_qkv_gate.weight"), 1024u);
+    // 老名字 attn_qkv.weight / 幻影 attn_gate.weight 不再签发。
+    CHECK(find_slice(r0, "blk.0.attn_qkv.weight") == nullptr);
+    CHECK(find_slice(r0, "blk.0.attn_gate.weight") == nullptr);
+    // ssm_beta_alpha（2*v_heads=8）与 ssm_out（v=256）也 Replicated。
+    const ShardPlan::Slice* ba0 = find_slice(r0, "blk.0.ssm_beta_alpha.weight");
+    CHECK(ba0 && ba0->replicated && ba0->begin == 0 && ba0->end == 8);
+    const ShardPlan::Slice* so0 = find_slice(r0, "blk.0.ssm_out.weight");
+    CHECK(so0 && so0->replicated && so0->begin == 0 && so0->end == 256);
+    // 全注意力层（layer 1）：attn_q 行数 = 2*q_dim = 2*8*64 = 1024 -> 512/rank
     const ShardPlan::Slice* q0 = find_slice(r0, "blk.1.attn_q.weight");
     const ShardPlan::Slice* q1 = find_slice(r1, "blk.1.attn_q.weight");
-    CHECK(q0 && q1 && q0->begin == 0 && q0->end == 256 && q1->begin == 256 && q1->end == 512);
-    // attn_k / attn_v = n_kv_heads*head_dim = 2*64 = 128 -> 64/rank
+    CHECK(q0 && q1 && q0->begin == 0 && q0->end == 512 && q1->begin == 512 && q1->end == 1024);
+    // attn_k / attn_v = n_kv_heads*head_dim = 2*64 = 128；tp=2 整除 n_kv_heads=2 -> 按头切 64/rank
     const ShardPlan::Slice* k0 = find_slice(r0, "blk.1.attn_k.weight");
-    CHECK(k0 && k0->begin == 0 && k0->end == 64 && !k0->transposed_shard);
-    // indexer q_proj = 2*32 = 64 -> 32/rank
+    CHECK(k0 && k0->begin == 0 && k0->end == 64 && !k0->transposed_shard && !k0->replicated);
+    // indexer q_proj = 2*32 = 64 -> 32/rank；indexer k_proj 单 KV 头 -> Replicated
     const ShardPlan::Slice* iq0 = find_slice(r0, "blk.1.indexer.q_proj.weight");
     CHECK(iq0 && iq0->begin == 0 && iq0->end == 32);
+    const ShardPlan::Slice* ik0 = find_slice(r0, "blk.1.indexer.k_proj.weight");
+    CHECK(ik0 && ik0->replicated && ik0->begin == 0 && ik0->end == 32);
     // 稠密 MLP 层（layer 1, < first_layer=2）：ffn_gate total 512 -> 256/rank
     const ShardPlan::Slice* mg0 = find_slice(r0, "blk.1.ffn_gate.weight");
     CHECK(mg0 && mg0->begin == 0 && mg0->end == 256);
@@ -294,15 +300,14 @@ static void test_shard_plan_moe() {
 
   // ---- 维度 2：换位切分（row-parallel 输入/收缩维，transposed_shard=true）----
   {
-    // layer 0 ssm_out：输入维 = 4*64 = 256 -> [0,128) / [128,256)
+    // layer 0 ssm_out：Phase A 起 Replicated（GDN 全复制）
     const ShardPlan::Slice* o0 = find_slice(r0, "blk.0.ssm_out.weight");
     const ShardPlan::Slice* o1 = find_slice(r1, "blk.0.ssm_out.weight");
     CHECK(o0 && o1);
     if (o0 && o1) {
-      CHECK(o0->transposed_shard && o1->transposed_shard);
-      CHECK(!o0->replicated);
-      CHECK(o0->begin == 0 && o0->end == 128);
-      CHECK(o1->begin == 128 && o1->end == 256);
+      CHECK(o0->replicated && o1->replicated);
+      CHECK(!o0->transposed_shard && !o1->transposed_shard);
+      CHECK(o0->begin == 0 && o0->end == 256);
     }
     // layer 1 attn_output：输入维 = heads*head_dim = 512 -> 256/rank
     const ShardPlan::Slice* ao0 = find_slice(r0, "blk.1.attn_output.weight");
@@ -424,11 +429,19 @@ static void test_shard_plan_moe() {
     int total = 0;
     for (char s : seen) total += s;
     CHECK_EQ(total, 256);
-    // attn_q = 8*64 = 512 -> 128/rank
+    // attn_q 行数 = 2*q_dim = 2*8*64 = 1024 -> tp4 下 256/rank
     const ShardPlan::Slice* q0 = find_slice(a, "blk.1.attn_q.weight");
     const ShardPlan::Slice* q3 = find_slice(d, "blk.1.attn_q.weight");
-    CHECK(q0 && q0->begin == 0 && q0->end == 128);
-    CHECK(q3 && q3->begin == 384 && q3->end == 512);
+    CHECK(q0 && q0->begin == 0 && q0->end == 256);
+    CHECK(q3 && q3->begin == 768 && q3->end == 1024);
+    // tp4 不整除 n_kv_heads=2 -> attn_k / attn_v 自动回落 Replicated（整份 128 行）
+    const ShardPlan::Slice* k4 = find_slice(a, "blk.1.attn_k.weight");
+    const ShardPlan::Slice* v4 = find_slice(d, "blk.1.attn_v.weight");
+    CHECK(k4 && k4->replicated && k4->begin == 0 && k4->end == 128);
+    CHECK(v4 && v4->replicated && v4->begin == 0 && v4->end == 128);
+    // indexer.k_proj 任何时候都 Replicated"
+    const ShardPlan::Slice* ik4 = find_slice(a, "blk.1.indexer.k_proj.weight");
+    CHECK(ik4 && ik4->replicated && ik4->end == 32);
     // vocab 1002 / 4 -> 251, 251, 250, 250（余数给前 rem 个 rank）
     const ShardPlan::Slice* e0 = find_slice(a, "output.weight");
     const ShardPlan::Slice* e1 = find_slice(b, "output.weight");
@@ -514,9 +527,9 @@ static void test_shard_plan_dense() {
   const ShardPlan::Slice* d1 = find_slice(r1, "blk.0.ffn_down.weight");
   CHECK(d0 && d1 && d0->transposed_shard && d1->transposed_shard);
   CHECK(d0->begin == 0 && d0->end == 256 && d1->begin == 256 && d1->end == 512);
-  // 注意力行切分
+  // 注意力行切分（attn_q 行数 = 2*q_dim = 1024）
   const ShardPlan::Slice* q = find_slice(r0, "blk.1.attn_q.weight");
-  CHECK(q && q->begin == 0 && q->end == 256);
+  CHECK(q && q->begin == 0 && q->end == 512);
   const ShardPlan::Slice* k = find_slice(r0, "blk.1.attn_k.weight");
   CHECK(k && k->begin == 0 && k->end == 64);
   // 复制项
@@ -544,7 +557,12 @@ static void test_shard_plan_dense() {
   const ShardPlan::Slice* gd = find_slice(d, "blk.0.ffn_gate.weight");
   CHECK(ga && gd && ga->begin == 0 && ga->end == 128 && gd->begin == 384 && gd->end == 512);
   const ShardPlan::Slice* qa = find_slice(a, "blk.1.attn_q.weight");
-  CHECK(qa && qa->begin == 0 && qa->end == 128);
+  CHECK(qa && qa->begin == 0 && qa->end == 256);
+  // tp4 不整除 n_kv_heads=2 -> attn_k 回落 Replicated
+  const ShardPlan::Slice* ka = find_slice(a, "blk.1.attn_k.weight");
+  CHECK(ka && ka->replicated && ka->begin == 0 && ka->end == 128);
+  const ShardPlan::Slice* kd = find_slice(d, "blk.1.attn_k.weight");
+  CHECK(kd && kd->replicated && kd->end == 128);
   // 各 rank 的区间并集恰好覆盖全集（行切分无重叠无遗漏）
   {
     const std::uint64_t total = 512;
@@ -608,6 +626,8 @@ static void test_shard_plan_hc() {
         CHECK_EQ(a->end, static_cast<std::uint64_t>(std::strtoull(e[1], nullptr, 10)));
       }
     }
+    // HC：output_hc_norm.weight 由 HC 分支签发，不再签发幻影 output_norm.weight。
+    CHECK(find_slice(r0, "output_norm.weight") == nullptr);
     // stage 切分：r0 有层 0/1 的 HC，r2 有层 2/3 的，不互相越界
     CHECK(find_slice(r0, "blk.2.hc_attn_up.weight") == nullptr);
     CHECK(find_slice(r2, "blk.2.hc_attn_up.weight") != nullptr);
