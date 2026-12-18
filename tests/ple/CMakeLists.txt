@@ -11,3 +11,16 @@ target_compile_options(pt10_test_ple PRIVATE -Wall -Wextra)
 add_test(NAME ple COMMAND pt10_test_ple)
 set_tests_properties(ple PROPERTIES
   ENVIRONMENT "CUDA_VISIBLE_DEVICES=3;PT10_QWEN4_PLE_GGUF=/public/llm/models/qwen/qwen4-35b-a3b-gguf/openuncensored/Qwen4-35B-A3B-OpenUncensored-ple-Q8_0.gguf;PT10_QWEN4_MANIFEST=/public/llm/models/qwen/qwen4-35b-a3b-gguf/Qwen4-35B-A3B-OpenUncensored.gguf-bundle")
+
+# pt10_test_ple_forward — M2-4 PLE 前向数值门（w-kvple2）：n-gram 哈希/查表/注入 CPU 参考 +
+# 可选 GPU 朴素 Q8_0 查表 + 真实表 48 行抽样 + 真实 GGUF PLE metadata 核对。
+# 真实表/manifest 缺失时对应子测试内部 SKIP（不返回 77）；其余合成门始终运行。
+add_executable(pt10_test_ple_forward test_ple_forward.cpp)
+target_include_directories(pt10_test_ple_forward PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../src/ple
+)
+target_link_libraries(pt10_test_ple_forward PRIVATE pt10_ple pt10_gguf)
+target_compile_options(pt10_test_ple_forward PRIVATE -Wall -Wextra)
+add_test(NAME ple_forward COMMAND pt10_test_ple_forward)
+set_tests_properties(ple_forward PROPERTIES
+  ENVIRONMENT "CUDA_VISIBLE_DEVICES=3;PT10_QWEN4_PLE_GGUF=/public/llm/models/qwen/qwen4-35b-a3b-gguf/openuncensored/Qwen4-35B-A3B-OpenUncensored-ple-Q8_0.gguf;PT10_QWEN4_MANIFEST=/public/llm/models/qwen/qwen4-35b-a3b-gguf/Qwen4-35B-A3B-OpenUncensored.gguf-bundle")
