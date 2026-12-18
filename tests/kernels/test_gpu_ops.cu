@@ -916,6 +916,433 @@ void test_qsa_select() {
 }
 
 // ---------------------------------------------------------------------------
+// 5b) QSA indexer block 选择 M10-3（T-61）：新实现 vs 旧实现逐位对拍
+// ---------------------------------------------------------------------------
+// 旧实现副本：与 HEAD 4f35953 的 gpu_ops.cu 中 qsa_block_scores_kernel / qsa_pick_kernel
+// 逐字相同（仅改函数名），作为 scores 逐位、picked 逐元素与 count 的基准。
+__global__ void qsa_ref_block_scores_kernel(const float* __restrict__ q_heads,
+                                            const float* __restrict__ k_cache, long long n_pos,
+                                            long long center_pos, long long index_heads,
+                                            long long index_dim, long long block,
+                                            float* __restrict__ scores) {
+  const long long b = (long long)blockIdx.x;
+  const long long begin = b * block;
+  const long long end = min(min((b + 1) * block, n_pos), center_pos + 1);
+  float best = -INFINITY;
+  for (long long pos = begin; pos < end; ++pos) {
+    const float* k = k_cache + pos * index_dim;
+    float s = 0.0f;
+    for (long long h = 0; h < index_heads; ++h) {
+      const float* q = q_heads + h * index_dim;
+      for (long long d = 0; d < index_dim; ++d) s += q[d] * k[d];
+    }
+    if (s > best) best = s;
+  }
+  scores[b] = best;
+}
+
+__global__ void qsa_ref_pick_kernel(const float* __restrict__ scores, long long n_blocks,
+                                    long long center_block, long long budget,
+                                    int* __restrict__ picked, long long* __restrict__ out_count) {
+  extern __shared__ int ref_pick_sh[];
+  int* order = ref_pick_sh;
+  const long long tid = threadIdx.x;
+  for (long long b = tid; b < n_blocks; b += blockDim.x) order[b] = (int)b;
+  __syncthreads();
+  if (tid == 0) {
+    for (long long a = 0; a < n_blocks; ++a) {
+      long long best_i = a;
+      for (long long b2 = a + 1; b2 < n_blocks; ++b2) {
+        const int ba = order[best_i], bb = order[b2];
+        if (scores[bb] > scores[ba] || (scores[bb] == scores[ba] && bb < ba)) best_i = b2;
+      }
+      const int tmp = order[a];
+      order[a] = order[best_i];
+      order[best_i] = tmp;
+    }
+  }
+  __syncthreads();
+  for (long long b = tid; b < n_blocks; b += blockDim.x) picked[b] = 0;
+  __syncthreads();
+  if (tid == 0) {
+    picked[center_block] = 1;
+    long long count = 1;
+    for (long long i = 0; i < n_blocks && count < budget; ++i) {
+      const int b = order[i];
+      if (picked[b]) continue;
+      picked[b] = 1;
+      ++count;
+    }
+  }
+  __syncthreads();
+  if (tid == 0) {
+    long long c = 0;
+    for (long long b = 0; b < n_blocks; ++b) {
+      if (picked[b]) ++c;
+    }
+    *out_count = c;
+  }
+}
+
+struct QsaGpuResult {
+  std::vector<float> scores;
+  std::vector<int> picked;
+  std::int64_t count = 0;
+};
+
+QsaGpuResult qsa_run_old(const std::vector<float>& q_heads, const std::vector<float>& k_cache,
+                         std::int64_t n_pos, std::int64_t position, std::int64_t index_heads,
+                         std::int64_t index_dim, std::int64_t compress, std::int64_t block_budget,
+                         cudaStream_t stream) {
+  long long center_pos = position;
+  if (center_pos >= n_pos) center_pos = n_pos - 1;
+  const long long center_block = center_pos / compress;
+  const long long n_blocks = center_block + 1;
+  const long long budget = block_budget > 0 ? block_budget : 1;
+  float* dq = dalloc_and_copy(q_heads);
+  float* dk = dalloc_and_copy(k_cache);
+  float* dscores = nullptr;
+  int* dpicked = nullptr;
+  std::int64_t* dcount = nullptr;
+  cuda_check(cudaMalloc(&dscores, (std::size_t)n_blocks * sizeof(float)), "old alloc scores");
+  cuda_check(cudaMalloc(&dpicked, (std::size_t)n_blocks * sizeof(int)), "old alloc picked");
+  cuda_check(cudaMalloc(&dcount, sizeof(std::int64_t)), "old alloc count");
+  qsa_ref_block_scores_kernel<<<(int)n_blocks, 256, 0, stream>>>(
+      dq, dk, (long long)n_pos, center_pos, (long long)index_heads, (long long)index_dim,
+      (long long)compress, dscores);
+  cuda_check(cudaGetLastError(), "old scores launch");
+  qsa_ref_pick_kernel<<<1, 256, (std::size_t)n_blocks * sizeof(int), stream>>>(
+      dscores, n_blocks, center_block, budget, dpicked, (long long*)dcount);
+  cuda_check(cudaGetLastError(), "old pick launch");
+  if (stream == nullptr) {
+    cuda_check(cudaDeviceSynchronize(), "old qsa sync");
+  } else {
+    cuda_check(cudaStreamSynchronize(stream), "old qsa stream sync");
+  }
+  QsaGpuResult r;
+  r.scores.resize((std::size_t)n_blocks);
+  r.picked.resize((std::size_t)n_blocks);
+  cuda_check(cudaMemcpy(r.scores.data(), dscores, (std::size_t)n_blocks * sizeof(float),
+                        cudaMemcpyDeviceToHost),
+             "old D2H scores");
+  cuda_check(cudaMemcpy(r.picked.data(), dpicked, (std::size_t)n_blocks * sizeof(int),
+                        cudaMemcpyDeviceToHost),
+             "old D2H picked");
+  cuda_check(cudaMemcpy(&r.count, dcount, sizeof(std::int64_t), cudaMemcpyDeviceToHost),
+             "old D2H count");
+  cudaFree(dq);
+  cudaFree(dk);
+  cudaFree(dscores);
+  cudaFree(dpicked);
+  cudaFree(dcount);
+  return r;
+}
+
+QsaGpuResult qsa_run_new(const std::vector<float>& q_heads, const std::vector<float>& k_cache,
+                         std::int64_t n_pos, std::int64_t position, std::int64_t index_heads,
+                         std::int64_t index_dim, std::int64_t compress, std::int64_t block_budget,
+                         cudaStream_t stream) {
+  long long center_pos = position;
+  if (center_pos >= n_pos) center_pos = n_pos - 1;
+  const long long center_block = center_pos / compress;
+  const long long n_blocks = center_block + 1;
+  float* dq = dalloc_and_copy(q_heads);
+  float* dk = dalloc_and_copy(k_cache);
+  float* dscores = nullptr;
+  int* dpicked = nullptr;
+  std::int64_t* dcount = nullptr;
+  cuda_check(cudaMalloc(&dscores, (std::size_t)n_blocks * sizeof(float)), "new alloc scores");
+  cuda_check(cudaMalloc(&dpicked, (std::size_t)n_blocks * sizeof(int)), "new alloc picked");
+  cuda_check(cudaMalloc(&dcount, sizeof(std::int64_t)), "new alloc count");
+  gpu_qsa_select_blocks(dq, dk, n_pos, position, index_heads, index_dim, compress, block_budget,
+                        dscores, dpicked, dcount, (void*)stream);
+  if (stream == nullptr) {
+    cuda_check(cudaDeviceSynchronize(), "new qsa sync");
+  } else {
+    cuda_check(cudaStreamSynchronize(stream), "new qsa stream sync");
+  }
+  QsaGpuResult r;
+  r.scores.resize((std::size_t)n_blocks);
+  r.picked.resize((std::size_t)n_blocks);
+  cuda_check(cudaMemcpy(r.scores.data(), dscores, (std::size_t)n_blocks * sizeof(float),
+                        cudaMemcpyDeviceToHost),
+             "new D2H scores");
+  cuda_check(cudaMemcpy(r.picked.data(), dpicked, (std::size_t)n_blocks * sizeof(int),
+                        cudaMemcpyDeviceToHost),
+             "new D2H picked");
+  cuda_check(cudaMemcpy(&r.count, dcount, sizeof(std::int64_t), cudaMemcpyDeviceToHost),
+             "new D2H count");
+  cudaFree(dq);
+  cudaFree(dk);
+  cudaFree(dscores);
+  cudaFree(dpicked);
+  cudaFree(dcount);
+  return r;
+}
+
+// CPU 稳定排序语义参考（基于 GPU 产生的 scores，独立校验 pick 逻辑本身）：
+// 分数降序、同分块号升序；center 恒选；再按序取 budget-1 个非 center 块。
+std::vector<int> qsa_cpu_pick(const std::vector<float>& scores, long long center_block,
+                              long long budget) {
+  const long long n_blocks = (long long)scores.size();
+  std::vector<std::pair<float, int>> ranked;
+  ranked.reserve((std::size_t)n_blocks);
+  for (long long b = 0; b < n_blocks; ++b) ranked.emplace_back(scores[(std::size_t)b], (int)b);
+  std::stable_sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+    if (a.first != b.first) return a.first > b.first;
+    return a.second < b.second;
+  });
+  std::vector<int> picked((std::size_t)n_blocks, 0);
+  picked[(std::size_t)center_block] = 1;
+  long long count = 1;
+  for (const auto& cand : ranked) {
+    if (count >= budget) break;
+    const int b = cand.second;
+    if (picked[(std::size_t)b]) continue;
+    picked[(std::size_t)b] = 1;
+    ++count;
+  }
+  return picked;
+}
+
+void qsa_check_case(const char* tag, const std::vector<float>& q_heads,
+                    const std::vector<float>& k_cache, std::int64_t n_pos,
+                    std::int64_t position, std::int64_t index_heads, std::int64_t index_dim,
+                    std::int64_t compress, std::int64_t block_budget,
+                    cudaStream_t stream = nullptr) {
+  const QsaGpuResult old_r =
+      qsa_run_old(q_heads, k_cache, n_pos, position, index_heads, index_dim, compress,
+                  block_budget, stream);
+  const QsaGpuResult new_r =
+      qsa_run_new(q_heads, k_cache, n_pos, position, index_heads, index_dim, compress,
+                  block_budget, stream);
+  const std::size_t nb = old_r.scores.size();
+  CHECK(new_r.scores.size() == nb && new_r.picked.size() == nb, "%s: size mismatch", tag);
+  int score_diff = 0;
+  for (std::size_t i = 0; i < nb; ++i) {
+    if (std::memcmp(&old_r.scores[i], &new_r.scores[i], sizeof(float)) != 0) ++score_diff;
+  }
+  CHECK(score_diff == 0, "%s: scores bitwise mismatch in %d/%zu blocks", tag, score_diff, nb);
+  int picked_diff = 0;
+  long long new_sum = 0;
+  for (std::size_t i = 0; i < nb; ++i) {
+    if (old_r.picked[i] != new_r.picked[i]) ++picked_diff;
+    new_sum += (long long)new_r.picked[i];
+  }
+  CHECK(picked_diff == 0, "%s: picked mismatch in %d/%zu blocks", tag, picked_diff, nb);
+  CHECK(old_r.count == new_r.count, "%s: count old=%lld new=%lld", tag,
+        (long long)old_r.count, (long long)new_r.count);
+  CHECK(new_sum == new_r.count, "%s: picked sum %lld != out_count %lld", tag, new_sum,
+        (long long)new_r.count);
+  long long center_pos = position;
+  if (center_pos >= n_pos) center_pos = n_pos - 1;
+  const long long center_block = center_pos / compress;
+  const long long budget = block_budget > 0 ? block_budget : 1;
+  CHECK(new_r.picked[(std::size_t)center_block] == 1, "%s: center block %lld not picked", tag,
+        center_block);
+  const long long expect_count = budget < (long long)nb ? budget : (long long)nb;
+  CHECK(new_r.count == expect_count, "%s: count %lld != expected %lld", tag,
+        (long long)new_r.count, expect_count);
+  const std::vector<int> cpu_picked = qsa_cpu_pick(old_r.scores, center_block, budget);
+  int cpu_diff = 0;
+  for (std::size_t i = 0; i < nb; ++i) {
+    if (cpu_picked[i] != new_r.picked[i]) ++cpu_diff;
+  }
+  CHECK(cpu_diff == 0, "%s: picked vs CPU stable-sort reference mismatch in %d blocks", tag,
+        cpu_diff);
+}
+
+void test_qsa_select_parity() {
+  std::printf("[test] gpu_qsa_select_blocks parity (old vs new, bitwise)\n");
+  // --- 真实几何：index_heads=4, index_dim=128, compress=4, n_pos=2056, budget=512 ---
+  const std::int64_t rh = 4, rd = 128, rn = 2056, rc = 4;
+  const std::vector<float> rq = uniform_f32(rh * rd, 501);
+  const std::vector<float> rk = uniform_f32(rn * rd, 502);
+  // 全相等分数：k 每行复制 row0
+  std::vector<float> rk_equal(rk.size());
+  for (std::int64_t p = 0; p < rn; ++p) {
+    std::memcpy(&rk_equal[(std::size_t)(p * rd)], &rk[0], (std::size_t)rd * sizeof(float));
+  }
+  // 部分并列：k 行从 8 种模式循环
+  std::vector<float> rk_tie(rk.size());
+  for (std::int64_t p = 0; p < rn; ++p) {
+    std::memcpy(&rk_tie[(std::size_t)(p * rd)], &rk[(std::size_t)((p % 8) * rd)],
+                (std::size_t)rd * sizeof(float));
+  }
+  // 全负值分数
+  std::vector<float> rk_neg(rk.size());
+  for (std::size_t i = 0; i < rk.size(); ++i) rk_neg[i] = -(std::fabs(rk[i]) + 0.25f);
+  // 大值（×1e10）与极大值（×1e30）
+  std::vector<float> rk_big(rk.size()), rk_huge(rk.size());
+  for (std::size_t i = 0; i < rk.size(); ++i) {
+    rk_big[i] = rk[i] * 1e10f;
+    rk_huge[i] = rk[i] * 1e30f;
+  }
+  std::vector<float> rq_zero(rq.size(), 0.0f);
+
+  qsa_check_case("real uniform pos2055 b512", rq, rk, rn, 2055, rh, rd, rc, 512);
+  qsa_check_case("real uniform pos2055 b1", rq, rk, rn, 2055, rh, rd, rc, 1);
+  qsa_check_case("real uniform pos2055 b3", rq, rk, rn, 2055, rh, rd, rc, 3);
+  qsa_check_case("real uniform pos2055 b7", rq, rk, rn, 2055, rh, rd, rc, 7);
+  qsa_check_case("real uniform pos2055 b514", rq, rk, rn, 2055, rh, rd, rc, 514);
+  qsa_check_case("real uniform pos2055 b1000", rq, rk, rn, 2055, rh, rd, rc, 1000);
+  qsa_check_case("real uniform pos2049 b512", rq, rk, rn, 2049, rh, rd, rc, 512);
+  qsa_check_case("real uniform pos1024 b512", rq, rk, rn, 1024, rh, rd, rc, 512);
+  qsa_check_case("real uniform pos0 b512", rq, rk, rn, 0, rh, rd, rc, 512);
+  qsa_check_case("real uniform pos3 b7", rq, rk, rn, 3, rh, rd, rc, 7);
+  qsa_check_case("real equal pos2055 b512", rq, rk_equal, rn, 2055, rh, rd, rc, 512);
+  qsa_check_case("real equal pos2055 b7", rq, rk_equal, rn, 2055, rh, rd, rc, 7);
+  qsa_check_case("real tie pos2055 b512", rq, rk_tie, rn, 2055, rh, rd, rc, 512);
+  qsa_check_case("real tie pos2055 b100", rq, rk_tie, rn, 2055, rh, rd, rc, 100);
+  qsa_check_case("real neg pos2055 b512", rq, rk_neg, rn, 2055, rh, rd, rc, 512);
+  qsa_check_case("real neg pos2055 b3", rq, rk_neg, rn, 2055, rh, rd, rc, 3);
+  qsa_check_case("real big pos2055 b512", rq, rk_big, rn, 2055, rh, rd, rc, 512);
+  qsa_check_case("real huge pos2055 b512", rq, rk_huge, rn, 2055, rh, rd, rc, 512);
+  qsa_check_case("real zeroq pos2055 b512", rq_zero, rk, rn, 2055, rh, rd, rc, 512);
+
+  // --- 小几何：不同 heads/dim/compress/position/budget/n_blocks ---
+  const std::int64_t sh = 2, sd = 8;
+  const std::vector<float> sq = uniform_f32(sh * sd, 511);
+  const std::vector<float> sk = uniform_f32(64 * sd, 512);
+  qsa_check_case("c4 p0 b1 nb1", sq, sk, 40, 0, sh, sd, 4, 1);
+  qsa_check_case("c4 p4 b1 nb2", sq, sk, 40, 4, sh, sd, 4, 1);
+  qsa_check_case("c4 p10 b3", sq, sk, 40, 10, sh, sd, 4, 3);
+  qsa_check_case("c4 p20 b7", sq, sk, 40, 20, sh, sd, 4, 7);
+  qsa_check_case("c4 p39 b512", sq, sk, 40, 39, sh, sd, 4, 512);
+  qsa_check_case("c4 p39 b3", sq, sk, 40, 39, sh, sd, 4, 3);
+  qsa_check_case("c4 p39 b100", sq, sk, 40, 39, sh, sd, 4, 100);
+  // compress=2（center_block 0/1/19）
+  qsa_check_case("c2 p1 b1", sq, sk, 40, 1, sh, sd, 2, 1);
+  qsa_check_case("c2 p3 b7", sq, sk, 40, 3, sh, sd, 2, 7);
+  qsa_check_case("c2 p39 b512", sq, sk, 40, 39, sh, sd, 2, 512);
+  qsa_check_case("c2 p39 b5", sq, sk, 40, 39, sh, sd, 2, 5);
+  qsa_check_case("c2 p39 b16", sq, sk, 40, 39, sh, sd, 2, 16);
+  // compress=1 + 不同 n_blocks（1/2/8/64）
+  const std::int64_t sd16 = 16;
+  const std::vector<float> sq16 = uniform_f32(sh * sd16, 513);
+  const std::vector<float> sk16 = uniform_f32(64 * sd16, 514);
+  qsa_check_case("c1 n1 b1", sq16, sk16, 1, 0, sh, sd16, 1, 1);
+  qsa_check_case("c1 n1 b512", sq16, sk16, 1, 0, sh, sd16, 1, 512);
+  qsa_check_case("c1 n2 p1 b1", sq16, sk16, 2, 1, sh, sd16, 1, 1);
+  qsa_check_case("c1 n2 p1 b2", sq16, sk16, 2, 1, sh, sd16, 1, 2);
+  qsa_check_case("c1 n2 p1 b3", sq16, sk16, 2, 1, sh, sd16, 1, 3);
+  qsa_check_case("c1 n8 p7 b3", sq16, sk16, 8, 7, sh, sd16, 1, 3);
+  qsa_check_case("c1 n8 p7 b8", sq16, sk16, 8, 7, sh, sd16, 1, 8);
+  qsa_check_case("c1 n8 p7 b100", sq16, sk16, 8, 7, sh, sd16, 1, 100);
+  qsa_check_case("c1 n64 p63 b7", sq16, sk16, 64, 63, sh, sd16, 1, 7);
+  qsa_check_case("c1 n64 p63 b512", sq16, sk16, 64, 63, sh, sd16, 1, 512);
+  qsa_check_case("c1 n64 p63 b64", sq16, sk16, 64, 63, sh, sd16, 1, 64);
+  // center_block=255（n_blocks=256，compress=2, position=511）
+  const std::vector<float> sk2 = uniform_f32(512 * sd, 515);
+  qsa_check_case("c2 p511 b512", sq, sk2, 512, 511, sh, sd, 2, 512);
+  qsa_check_case("c2 p511 b7", sq, sk2, 512, 511, sh, sd, 2, 7);
+  // 小几何并列 / 全相等 / 负值 / 大值
+  {
+    std::vector<float> sk_eq(sk.size());
+    for (std::int64_t p = 0; p < 64; ++p) {
+      std::memcpy(&sk_eq[(std::size_t)(p * sd)], &sk[0], (std::size_t)sd * sizeof(float));
+    }
+    std::vector<float> sk_neg(sk.size());
+    for (std::size_t i = 0; i < sk.size(); ++i) sk_neg[i] = -(std::fabs(sk[i]) + 0.5f);
+    qsa_check_case("small equal p39 b512", sq, sk_eq, 40, 39, sh, sd, 2, 512);
+    qsa_check_case("small equal p39 b5", sq, sk_eq, 40, 39, sh, sd, 2, 5);
+    qsa_check_case("small neg p39 b7", sq, sk_neg, 40, 39, sh, sd, 4, 7);
+  }
+  // n_blocks > kQsaPickSharedScores（2048）：走 global 读取路径
+  {
+    const std::int64_t h2 = 2, d4 = 4, np = 2100;
+    const std::vector<float> q2 = uniform_f32(h2 * d4, 521);
+    const std::vector<float> k2 = uniform_f32(np * d4, 522);
+    qsa_check_case("global-path nb2100 b512", q2, k2, np, 2099, h2, d4, 1, 512);
+    qsa_check_case("global-path nb2100 b7", q2, k2, np, 2099, h2, d4, 1, 7);
+  }
+  // 非默认 stream 与 picked 尾部哨兵
+  {
+    cudaStream_t stream = nullptr;
+    cuda_check(cudaStreamCreate(&stream), "create qsa parity stream");
+    qsa_check_case("custom stream p39 b7", sq, sk, 40, 39, sh, sd, 4, 7, stream);
+    cuda_check(cudaStreamDestroy(stream), "destroy qsa parity stream");
+
+    const std::int64_t n_blocks = 16, pad = 8;
+    std::vector<float> kk = uniform_f32(64 * sd, 531);
+    float* dq = dalloc_and_copy(sq);
+    float* dk = dalloc_and_copy(kk);
+    float* dscores = nullptr;
+    int* dpicked = nullptr;
+    std::int64_t* dcount = nullptr;
+    cuda_check(cudaMalloc(&dscores, (std::size_t)n_blocks * sizeof(float)), "sentinel alloc s");
+    cuda_check(cudaMalloc(&dpicked, (std::size_t)(n_blocks + pad) * sizeof(int)),
+               "sentinel alloc p");
+    cuda_check(cudaMalloc(&dcount, sizeof(std::int64_t)), "sentinel alloc c");
+    std::vector<int> sent((std::size_t)(n_blocks + pad), 0x5a5a5a5a);
+    cuda_check(cudaMemcpy(dpicked, sent.data(), sent.size() * sizeof(int), cudaMemcpyHostToDevice),
+               "sentinel H2D");
+    gpu_qsa_select_blocks(dq, dk, 64, 63, sh, sd, 4, 7, dscores, dpicked, dcount, nullptr);
+    cuda_check(cudaDeviceSynchronize(), "sentinel sync");
+    std::vector<int> got((std::size_t)(n_blocks + pad));
+    cuda_check(cudaMemcpy(got.data(), dpicked, got.size() * sizeof(int),
+                          cudaMemcpyDeviceToHost),
+               "sentinel D2H");
+    bool tail_ok = true;
+    for (std::int64_t i = n_blocks; i < n_blocks + pad; ++i) {
+      if (got[(std::size_t)i] != 0x5a5a5a5a) tail_ok = false;
+    }
+    CHECK(tail_ok, "qsa picked write beyond n_blocks (sentinel clobbered)");
+    cudaFree(dq);
+    cudaFree(dk);
+    cudaFree(dscores);
+    cudaFree(dpicked);
+    cudaFree(dcount);
+  }
+  // 非法几何仍抛 InvalidArgument（公共 API 行为不变）
+  {
+    float* dv = nullptr;
+    int* dp = nullptr;
+    std::int64_t* dc = nullptr;
+    cuda_check(cudaMalloc(&dv, 16 * sizeof(float)), "err alloc v");
+    cuda_check(cudaMalloc(&dp, 4 * sizeof(int)), "err alloc p");
+    cuda_check(cudaMalloc(&dc, sizeof(std::int64_t)), "err alloc c");
+    auto throws_invalid = [](auto&& fn) {
+      try {
+        fn();
+      } catch (const Error& e) {
+        return e.code() == Error::Code::InvalidArgument;
+      } catch (...) {
+        return false;
+      }
+      return false;
+    };
+    CHECK(throws_invalid([&] { gpu_qsa_select_blocks(dv, dv, 0, 0, 2, 8, 4, 1, dv, dp, dc, nullptr); }),
+          "qsa n_pos=0 should throw InvalidArgument");
+    CHECK(throws_invalid([&] { gpu_qsa_select_blocks(dv, dv, 4, 0, 0, 8, 4, 1, dv, dp, dc, nullptr); }),
+          "qsa heads=0 should throw InvalidArgument");
+    CHECK(throws_invalid([&] { gpu_qsa_select_blocks(dv, dv, 4, 0, 2, 0, 4, 1, dv, dp, dc, nullptr); }),
+          "qsa dim=0 should throw InvalidArgument");
+    CHECK(throws_invalid([&] { gpu_qsa_select_blocks(dv, dv, 4, 0, 2, 8, 0, 1, dv, dp, dc, nullptr); }),
+          "qsa compress=0 should throw InvalidArgument");
+    cudaFree(dv);
+    cudaFree(dp);
+    cudaFree(dc);
+  }
+  // 既有 CPU 参考 select_indexer_blocks 交叉核对（真实几何 uniform 4096 块预算 512）
+  {
+    const std::vector<std::uint32_t> sel = select_indexer_blocks(
+        std::vector<float>(rq.begin(), rq.end()), rk.data(), (std::uint32_t)rn, 2055u,
+        (std::uint32_t)rh, (std::uint32_t)rd, (std::uint32_t)rc, 512u);
+    const QsaGpuResult new_r = qsa_run_new(rq, rk, rn, 2055, rh, rd, rc, 512, nullptr);
+    CHECK(new_r.count == (std::int64_t)sel.size(), "real qsa count %lld != cpu %zu",
+          (long long)new_r.count, sel.size());
+    bool ok = true;
+    for (std::size_t i = 0; i < sel.size(); ++i) {
+      if (new_r.picked[sel[i]] != 1) ok = false;
+    }
+    long long nonzero = 0;
+    for (int v : new_r.picked) nonzero += (v != 0);
+    CHECK(ok && nonzero == (long long)sel.size(), "real qsa picked set mismatch vs cpu");
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 6) HC read / write
 // ---------------------------------------------------------------------------
 
@@ -3679,6 +4106,7 @@ int main() {
   test_full_attn_variants();
   test_moe_route();
   test_qsa_select();
+  test_qsa_select_parity();
   test_hc();
   test_embedding_finalnorm_lmhead();
   test_real_geometry_ops();

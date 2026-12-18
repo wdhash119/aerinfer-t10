@@ -673,12 +673,18 @@ __global__ void moe_route_kernel(const float* __restrict__ score_in, long long n
 // q_heads: [index_heads, index_dim]；k_cache: [n_pos, index_dim]；
 // 输出 selected_blocks（升序）与 count。center_block 恒选；budget=max(1, block_budget)。
 // 每 block 一个候选块；块内位置顺序循环；分数=块内最大 q·k。
+//
+// M10-3（T-61）：旧实现 grid=n_blocks × block=256，但 kernel 不使用 threadIdx，256 线程
+// 全部重复执行同一串行循环并竞争写 scores[b]（约 256× 冗余）。现在每 block 只保留
+// lane 0 执行与旧实现完全相同的串行累加（循环次序/`s += q[d]*k[d]` 融合与舍入/`s > best`
+// 比较逐字未改，故 scores 逐位不变），其余线程立即返回；launcher 改用 1 warp/block。
 // ---------------------------------------------------------------------------
 
 __global__ void qsa_block_scores_kernel(const float* __restrict__ q_heads,
                                         const float* __restrict__ k_cache, long long n_pos,
                                         long long center_pos, long long index_heads,
                                         long long index_dim, long long block, float* __restrict__ scores) {
+  if (threadIdx.x != 0) return;
   const long long b = (long long)blockIdx.x;
   const long long begin = b * block;
   const long long end = min(min((b + 1) * block, n_pos), center_pos + 1);
@@ -696,40 +702,53 @@ __global__ void qsa_block_scores_kernel(const float* __restrict__ q_heads,
 }
 
 // 单 block 路由：稳定排序（分数降序、同分块号升序）→ 选 budget 个（center 恒选）→ 升序输出。
+//
+// M10-3（T-61）：旧实现 tid==0 做 O(n_blocks²) 选择排序（514 块时 8.9ms/call 量级），
+// 现在用并行 rank 直接判定每个块是否被选中：
+//   旧排序的等价序关系是「score 降序、同分按块号升序」，块 b 的名次
+//   rank(b) = #{bb : score[bb] > score[b] || (score[bb] == score[b] && bb < b)}（非 NaN 输入下
+//   与旧选择排序结果一一对应）；旧选择逻辑 = 先选 center，再按序取 budget-1 个非 center 块，
+//   因此非 center 块 b 被选中 ⇔ 排在 b 之前的非 center 块数 < budget-1；budget >= n_blocks 时
+//   全选。每个线程独立计算若干块的 rank，O(n_blocks² / blockDim.x) 并行，无共享 order 数组，
+//   无需动态 shared（n_blocks 上限不再受 48KB shared 限制）。scores 放入静态 shared 缓存
+//   （n_blocks <= kQsaPickSharedScores 时），其余情形直接读 global。输出 picked[]/out_count
+//   与旧实现逐元素一致。
+// ---------------------------------------------------------------------------
+
+constexpr int kQsaPickThreads = 256;
+constexpr int kQsaPickSharedScores = 2048;  // 8 KB 静态 shared；覆盖真实 514 块与常见测试规模
+
 __global__ void qsa_pick_kernel(const float* __restrict__ scores, long long n_blocks,
                                 long long center_block, long long budget, int* __restrict__ picked,
                                 long long* __restrict__ out_count) {
-  extern __shared__ int pick_sh[];  // n_blocks 个 int（order）
-  int* order = pick_sh;
+  __shared__ float sh_scores[kQsaPickSharedScores];
   const long long tid = threadIdx.x;
-
-  for (long long b = tid; b < n_blocks; b += blockDim.x) order[b] = (int)b;
-  __syncthreads();
-  if (tid == 0) {
-    // 选择排序（O(n^2)，n_blocks ≤ 512 时可接受；正确性优先）
-    for (long long a = 0; a < n_blocks; ++a) {
-      long long best_i = a;
-      for (long long b2 = a + 1; b2 < n_blocks; ++b2) {
-        const int ba = order[best_i], bb = order[b2];
-        if (scores[bb] > scores[ba] || (scores[bb] == scores[ba] && bb < ba)) best_i = b2;
-      }
-      const int tmp = order[a];
-      order[a] = order[best_i];
-      order[best_i] = tmp;
-    }
+  const bool use_shared = n_blocks <= (long long)kQsaPickSharedScores;
+  if (use_shared) {
+    for (long long b = tid; b < n_blocks; b += blockDim.x) sh_scores[b] = scores[b];
+    __syncthreads();
   }
-  __syncthreads();
-  for (long long b = tid; b < n_blocks; b += blockDim.x) picked[b] = 0;
-  __syncthreads();
-  if (tid == 0) {
-    picked[center_block] = 1;
-    long long count = 1;
-    for (long long i = 0; i < n_blocks && count < budget; ++i) {
-      const int b = order[i];
-      if (picked[b]) continue;
-      picked[b] = 1;
-      ++count;
+  const float* sc = use_shared ? sh_scores : scores;
+  const bool all_selected = budget >= n_blocks;
+  for (long long b = tid; b < n_blocks; b += blockDim.x) {
+    int sel = 0;
+    if (all_selected || b == center_block) {
+      sel = 1;
+    } else {
+      const float sb = sc[b];
+      long long rank = 0;
+      for (long long bb = 0; bb < n_blocks; ++bb) {
+        const float sbb = sc[bb];
+        if (sbb > sb || (sbb == sb && bb < b)) ++rank;
+      }
+      // center 块恒选且占用 budget 的 1 个名额；扣除排序上位于 b 之前的 center。
+      const float sc_center = sc[center_block];
+      const long long center_before =
+          (sc_center > sb || (sc_center == sb && center_block < b)) ? 1 : 0;
+      const long long non_center_before = rank - center_before;
+      sel = (non_center_before < budget - 1) ? 1 : 0;
     }
+    picked[b] = sel;
   }
   __syncthreads();
   if (tid == 0) {
@@ -1072,13 +1091,14 @@ void gpu_qsa_select_blocks(const float* q_heads, const float* k_cache, std::int6
   const long long center_block = center_pos / compress_ratio;
   const long long n_blocks = center_block + 1;
   const long long budget = block_budget > 0 ? block_budget : 1;
-  // 分数 kernel：grid = n_blocks（每 block 一个候选块）。
-  qsa_block_scores_kernel<<<(int)n_blocks, kThreads, 0, s>>>(
+  // 分数 kernel：grid = n_blocks（每 block 一个候选块；1 warp/block，仅 lane 0 串行计算
+  // 以保持与旧实现逐位相同的累加顺序）。
+  qsa_block_scores_kernel<<<(int)n_blocks, 32, 0, s>>>(
       q_heads, k_cache, (long long)n_pos, center_pos, (long long)index_heads,
       (long long)index_dim, compress_ratio, scores);
   ck(cudaGetLastError(), "gpu_qsa_select_blocks scores launch");
-  // 路由 kernel：单 block；shared = n_blocks 个 int（order）。
-  qsa_pick_kernel<<<1, kThreads, (std::size_t)n_blocks * sizeof(int), s>>>(
+  // 路由 kernel：单 block 并行 rank 选择；无需动态 shared。
+  qsa_pick_kernel<<<1, kQsaPickThreads, 0, s>>>(
       scores, n_blocks, center_block, budget, picked, (long long*)out_count);
   ck(cudaGetLastError(), "gpu_qsa_select_blocks pick launch");
 }
