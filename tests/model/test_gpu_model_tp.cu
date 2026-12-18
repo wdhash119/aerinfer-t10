@@ -18,10 +18,13 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -34,6 +37,7 @@
 
 #include "gpu_model.hpp"
 #include "model.hpp"
+#include "real_weights.hpp"
 
 using namespace pt10;
 using namespace pt10::model;
@@ -77,6 +81,122 @@ int count_visible(const char* cvd) {
     while (*p && *p != ',' && *p != ' ') ++p;
   }
   return n;
+}
+
+
+std::string real_manifest_path() {
+  if (const char* e = std::getenv("PT10_QWEN4_MANIFEST")) return e;
+  return "/public/llm/models/qwen/qwen4-35b-a3b-gguf/Qwen4-35B-A3B-OpenUncensored.gguf-bundle";
+}
+
+std::vector<std::size_t> top_k_idx(const std::vector<float>& v, int k) {
+  std::vector<std::size_t> idx(v.size());
+  for (std::size_t i = 0; i < idx.size(); ++i) idx[i] = i;
+  std::partial_sort(idx.begin(), idx.begin() + k, idx.end(),
+                    [&](std::size_t a, std::size_t b) { return v[a] > v[b]; });
+  idx.resize(static_cast<std::size_t>(k));
+  return idx;
+}
+
+/// 真实 bundle 4-rank TP 前向（T-6 收窄版）：prompt {1,2,3} 跑一次，对照 M2-1 golden，
+/// 打印 top-10 / top-1 token / 墙钟 / exchange rounds+bytes。opt-in：PT10_REAL_WEIGHTS=1。
+int run_worker_real(int rank, int nranks, const std::string& key) {
+  g_rank = rank;
+  const int dev = rank;
+  const std::string path = real_manifest_path();
+  if (!std::filesystem::exists(path)) {
+    if (rank == 0) std::printf("[real-tp] SKIP: manifest not found: %s\n", path.c_str());
+    return 0;
+  }
+  const auto t_open0 = std::chrono::steady_clock::now();
+  GgufWeightTable wt(path);
+  const arch::Profile& p = wt.profile();
+  const GpuModelGeom g = gpu_model_geom(p);
+  const auto t_open1 = std::chrono::steady_clock::now();
+  if (rank == 0) {
+    std::printf("[real-tp] manifest=%s n_layers=%u hidden=%u vocab=%u hc=%u/%u open=%.0f ms\n",
+                path.c_str(), p.n_layers, p.hidden, p.vocab, p.hc_count, p.hc_lowrank,
+                std::chrono::duration<double, std::milli>(t_open1 - t_open0).count());
+    std::fflush(stdout);
+  }
+
+  parallel::Topology topo = parallel::parse_topology(nranks == 2 ? "tp2" : "tp4",
+                                                     static_cast<std::uint32_t>(nranks));
+  topo.rendezvous = "ipc";
+  setenv("PT10_RDZV_KEY", key.c_str(), 1);
+  setenv("PT10_TP_TIMING", "0", 1);
+  ::unsetenv("PT10_FORCE_HOST_STAGING");
+  DeviceArena* arena = new DeviceArena(dev, 96u << 20);
+  parallel::RankRuntime::Options o;
+  o.topology = topo;
+  o.rank = static_cast<std::uint32_t>(rank);
+  o.collectives = parallel::Collectives::Auto;
+  o.exchange_pool_bytes = 32u << 20;
+  auto rt = parallel::RankRuntime::bootstrap(o, *arena);
+  rt->attach_profile(p);
+  parallel::TpWeightProvider pv(*rt);
+
+  const std::vector<int> toks = {1, 2, 3};
+  GpuModelState st = make_state(p, g);
+  std::vector<float> hidden, logits;
+  const std::uint64_t rounds0 = rt->exchange_rounds();
+  const std::uint64_t bytes0 = rt->exchange_bytes();
+  const auto t0 = std::chrono::steady_clock::now();
+  gpu_forward_hc_tp(g, p, wt, toks, st, &hidden, &logits, pv, *rt);
+  const auto t1 = std::chrono::steady_clock::now();
+  const double wall_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+  const std::uint64_t rounds_delta = rt->exchange_rounds() - rounds0;
+  const std::uint64_t bytes_delta = rt->exchange_bytes() - bytes0;
+
+  CHECK(logits.size() == p.vocab);
+  CHECK(hidden.size() == p.hidden);
+  int nan_cnt = 0, inf_cnt = 0;
+  double lmin = 1e30, lmax = -1e30, lsum = 0;
+  for (float v : logits) {
+    if (std::isnan(v)) ++nan_cnt;
+    if (std::isinf(v)) ++inf_cnt;
+    lmin = std::min(lmin, (double)v);
+    lmax = std::max(lmax, (double)v);
+    lsum += v;
+  }
+  double hsum = 0, hmax = 0;
+  for (float v : hidden) {
+    hsum += v;
+    hmax = std::max(hmax, (double)std::fabs(v));
+  }
+  const std::vector<std::size_t> golden_top10 = {4960, 25,   4406, 535,
+                                                 77340, 6964, 2879, 39381,
+                                                 35760, 14964};
+  const auto top10 = top_k_idx(logits, 10);
+  int overlap = 0;
+  for (std::size_t i : top10)
+    for (std::size_t j : golden_top10)
+      if (i == j) ++overlap;
+  CHECK(nan_cnt == 0);
+  CHECK(inf_cnt == 0);
+  CHECK(top10[0] == golden_top10[0]);
+  CHECK(overlap >= 9);
+  // 期望集合通信轮次（TP4，40 层）：embedding 3 + FullAttn 10 层×3 token=30 +
+  // MoE 40 层×3 token=120 + lm_head allgather 1 = 154。
+  const std::uint64_t exp_rounds = (nranks > 1) ? 154u : 0u;
+  CHECK(rounds_delta == exp_rounds);
+
+  std::printf("[real-tp rank %d] nranks=%d wall=%.0f ms rounds=%llu bytes=%llu | "
+              "logits nan=%d inf=%d min=%.4f max=%.4f mean=%.5f | hidden mean=%.5f max=%.4f | top-1=%zu\n",
+              rank, nranks, wall_ms, (unsigned long long)rounds_delta,
+              (unsigned long long)bytes_delta, nan_cnt, inf_cnt, lmin, lmax,
+              lsum / (double)logits.size(), hsum / (double)hidden.size(), hmax, top10[0]);
+  if (rank == 0) {
+    std::printf("[real-tp]  GPU top-10: ");
+    for (std::size_t i : top10) std::printf("%zu ", i);
+    std::printf("\n[real-tp]  golden top-10: 4960 25 4406 535 77340 6964 2879 39381 35760 14964\n");
+    std::printf("[real-tp]  top-10 overlap=%d/10  greedy top-1 token=%zu (golden 4960)\n", overlap,
+                top10[0]);
+  }
+  std::fflush(stdout);
+  rt->barrier();
+  cudaDeviceSynchronize();
+  return g_fail == 0 ? 0 : 1;
 }
 
 int run_worker(int rank, int nranks, const std::string& key) {
@@ -181,10 +301,14 @@ int main() {
       return 2;
     }
     if (pid == 0) {
-      ::alarm(240);
+      ::alarm(std::getenv("PT10_REAL_WEIGHTS") ? 1800 : 240);
       int rc = 1;
       try {
-        rc = run_worker(r, nranks, key);
+        if (std::getenv("PT10_REAL_WEIGHTS")) {
+          rc = run_worker_real(r, nranks, key);
+        } else {
+          rc = run_worker(r, nranks, key);
+        }
       } catch (const std::exception& e) {
         std::printf("[rank %d] FATAL: %s\n", r, e.what());
         std::fflush(stdout);
