@@ -216,7 +216,9 @@ int main(int argc, char** argv) {
   //       （m 次重复读整份权重 + m 行激活的物理字节）；multi_m = 单次 gpu_gemv_quant_multi，
   //       bytes = wbytes + m*cols*4（有效字节：权重只读一次，激活 m 行）。
   //       gbps 为各自口径的字节/ms；加速比 = base_ms / multi_ms（由两行 ms 直接相除）。
-  for (int m : {64, 256}) {
+  // M9-2：保留 m=64/256，另加真实 MoE 分布相关的 m=8/16/32/96/128（每 token 平均专家
+  // 路由数 ~8；shared 专家 m≈2056 另由长上下文/整模测量覆盖）。
+  for (int m : {8, 16, 32, 64, 96, 128, 256}) {
     for (DType dt : dts) {
       const long long be = gemv_block_elements(dt);
       const std::size_t bb = gemv_block_bytes(dt);

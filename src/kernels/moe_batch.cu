@@ -13,15 +13,19 @@
 //     加权累加（scatter_add 要求同一调用内 idx 唯一；gather/scatter 在 host 侧对 device idx 做
 //     同步镜像校验，越界/重复抛 Error{InvalidArgument}，校验语义见 gpu_ops.hpp）。
 //
-// 性能结构（gemv multi）：
-//   - 每个 block 512 线程 = 16 warp，每 warp 负责一行权重；同一 block 内 16 个 warp 共享同一
-//     token tile，先把 [T, chunk] 激活块协作载入 shared（float4 对齐 + 32-float 块内旋转 swizzle，
-//     消除 warp 内 8-way bank conflict），再各自从 shared 读激活；权重块只读一次复用于 T 个
-//     token。相比「每 token 调一次 gemv」：权重读字节降为 1/T 且只发射 1 个 kernel。
-//   - block 线性序 = rb * tok_tiles + tb（row-block 外层、token-tile 内层）：同一 row-block 的
-//     16 行权重（KB 级）在一整轮 token tile 扫描中留在 L1/L2，不必每个 token tile 都回 DRAM。
-//   - 逐位一致性不受 tiling 影响：shared 只存放原始 fp32 激活（不做量化/重排数值），每
-//     (t, r) 的 fmaf 序列与 warp shuffle 归约树与单 token 核完全相同。
+// 性能结构（gemv multi，M9-2/T-49 重写；详细标定见 PORTING.md §10）：
+//   - 量化 block = 12 warp（384 线程，T=6、Rw=2、覆盖 24 行；每线程 ≤168 寄存器）；
+//     f32 block = 16 warp（512 线程，T=4、Rw=2、覆盖 32 行；每线程 ≤128 寄存器）。
+//     每个 warp 负责 Rw=2 行权重，同一 block 的 warp 共享同一 token tile：先把 [T, chunk]
+//     原始 fp32 激活协作载入 shared（float4 对齐 + 32-float 块内 XOR swizzle，消除 8-way
+//     bank conflict），再从 shared 读激活。每个 x 在同一 warp 内复用于 Rw=2 行 → 每 FMA 的
+//     激活读取字节从 4B 降到 2B；权重块解码后复用于 T 个 token。
+//   - L2 分组序（核内实现）：外层按 token-tile 分组（组内 X 子集 ≤ 2.5 MiB，实测本卡 L2 =
+//     4 MiB），组内 row-block 外层、tile 内层：同一 row-block 的 24/32 行权重连续被组内
+//     各 tile 复用，同时整个 X 子集跨全部 row-block 留在 L2。
+//   - 逐位一致性不受 tiling 影响：shared 只存放原始 fp32 激活（不做量化/重排数值）；每
+//     (t, r) 的 fmaf 序列、per-lane 8 累加器与 warp shuffle 归约树与单 token 核完全相同；
+//     权重解码表达式与 dot_gemv.cu 同式（等价整数位重排在测试中逐位验证）。
 //
 // 数值口径：默认不开 fast math；逐元素乘加在 gemv 路径与 dot_gemv.cu 同式（fmaf），
 // scatter/add_scaled 用显式 __fmul_rn/__fadd_rn（与 gpu_ops.cu 的 add_scaled_dev 同序）。
@@ -34,6 +38,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -49,14 +54,27 @@ using pt10::Error;
 
 constexpr int kWarpsPerBlock = 8;  // 路由/行搬运等小核与既有代码同口径
 constexpr int kThreads = kWarpsPerBlock * 32;
-// 批量 GEMV 的 block 形状：16 warp（512 线程），每 warp 一行权重，block 内共享激活 tile。
-constexpr int kMultiWarps = 16;
-constexpr int kMultiThreads = kMultiWarps * 32;
-// 量化批量 GEMV：token tile T=4，激活 chunk 1024 列（16 KiB shared）。
-constexpr int kQuantTile = 8;
+// M9-2（T-49）批量 GEMV（M8-1 的吞吐重构；实测本卡 L1/shared 吞吐上限 64B/cycle/SM，
+// M8-1 的 dot 已 100% 顶到该上限，详见 PORTING.md §10）：
+//   - 每 warp Rw=2 行：把每 FMA 的激活读取字节从 4B 降到 2B；权重解码后复用于 T 个 token。
+//   - 每 warp 权重块 2 行并行载入（Raw 预取下轮次，解码当前轮次），隐藏访存延迟；K-quant
+//     块头 16B 一次 uint4 通读，scale/min 与 nibble/bit 重排用字节并行整数运算（逐位等价）。
+//   - 量化：block=12 warp（384 线程，≤168 寄存器），T=6、Rw=2、覆盖 24 行，chunk 1024
+//     （24 KiB shared）。f32：block=16 warp（512 线程，≤128 寄存器），T=4、Rw=2、覆盖 32 行，
+//     chunk 512（8 KiB shared）。
+constexpr int kQuantWarps = 12;
+constexpr int kQuantThreads = kQuantWarps * 32;
+constexpr int kQuantRowsPerWarp = 2;
+constexpr int kQuantRowsPerBlock = kQuantWarps * kQuantRowsPerWarp;
+constexpr int kQuantTile = 6;
 constexpr int kQuantChunk = 1024;
-// fp32 批量 GEMV：token tile T=8，激活 chunk 512 列（16 KiB shared，cols%4!=0 走标量）。
-constexpr int kF32Tile = 8;
+// fp32 批量 GEMV：block=16 warp（512 线程），每 warp Rw=2 行、覆盖 32 行；
+// token tile T=4，chunk 512 列（8 KiB shared）。
+constexpr int kF32Warps = 16;
+constexpr int kF32Threads = kF32Warps * 32;
+constexpr int kF32RowsPerWarp = 2;
+constexpr int kF32RowsPerBlock = kF32Warps * kF32RowsPerWarp;
+constexpr int kF32Tile = 4;
 constexpr int kF32Chunk = 512;
 
 inline void ck(cudaError_t err, const char* what) {
@@ -87,509 +105,724 @@ __device__ __forceinline__ uint32_t ld_u32_even(const void* p) {
   return lo | (hi << 16);
 }
 
-__device__ __forceinline__ float half_at(const void* p) { return pt10_half_to_float(ld_u16(p)); }
-
 // shared 激活的 32-float 块内 XOR swizzle（保持 float4 连续/对齐）：奇数 32-float 块把
 // float4 组下标异或 5（即块内 float 下标异或 20，bit2|bit4），偶数块不换。对各 dtype 的
-// lane 映射都使每个 8-lane wavefront 的 8 个 float4 落在 8 个不同 bank 组（LDS.128 最优
-// 4 cycle/warp）：Q8_0 q&7={sub*2}、Q4_0/IQ4_NL q&7={sub}、K-quant q&7={sub 0..7}。
-// 逻辑位置 c（chunk 内列号）→ 物理下标；对 c 为 4 的倍数时 swz_phys(c) == swz_q(c)*4。
-__device__ __forceinline__ long long swz_phys(long long c) {
-  const long long blk = c >> 5;
-  const long long within = c & 31;
+// lane 映射都使每个 8-lane wavefront 的 8 个 float4 落在 8 个不同 bank 组（LDS.128 最优）。
+// 逻辑位置 c（chunk 内列号）→ 物理下标；对 c 为 4 的倍数时 swz_phys_i(c) == swz_q_i(c)*4。
+__device__ __forceinline__ int swz_phys_i(int c) {
+  const int blk = c >> 5;
+  const int within = c & 31;
   return (blk << 5) + (within ^ ((blk & 1) ? 20 : 0));
 }
 
-// 同一映射的 float4 单元版本：c 必须 4-对齐；返回 float4 下标（编译器可判定 16B 对齐，
-// 保证 128-bit shared load）。blk 每 +8（一个 chunk 的下一块迭代）parity 不变 → 偏移 +64。
-__device__ __forceinline__ long long swz_q(long long c) {
-  const long long q = c >> 2;
-  const long long blk = q >> 3;  // 32-float 块号
+// 同一映射的 float4 单元版本：c 必须 4-对齐（chunk 内 float 列号），返回 float4 下标
+// （编译器可判定 16B 对齐，保证 128-bit shared load）。blk 每 +8（一个 chunk 的下一块迭代）
+// parity 不变 → 偏移 +64 float4。
+__device__ __forceinline__ int swz_q_i(int c) {
+  const int q = c >> 2;
+  const int blk = q >> 3;  // 32-float 块号
   return (blk << 3) + ((q & 7) ^ ((blk & 1) ? 5 : 0));
 }
 
-// 把一块解码出的 8 个权重值（wv0..wv7）一次读入寄存器，再分别乘到 T 个 token 的两段
-// float4 激活上（x 为 shared 激活 float4 基址、xstride = chunk float4 行距；o0_/o1_ 为该
-// lane 当前权重块对应的 shared float4 偏移，已含 swizzle；每迭代 +64 float4 由调用方维护）。
-#define QT_ACCUM_TILE(w0_, w1_, w2_, w3_, w4_, w5_, w6_, w7_, o0_, o1_) \
-  do {                                                                  \
-    const float4* p0 = x + (o0_);                                       \
-    const float4* p1 = x + (o1_);                                       \
-    _Pragma("unroll") for (int t = 0; t < T; ++t) {                     \
-      if (Full || t < nt) {                                             \
-        const float4 xa = p0[(long long)t * xstride];                   \
-        const float4 xb = p1[(long long)t * xstride];                   \
-        a[t][0] = fmaf(w0_, xa.x, a[t][0]);                             \
-        a[t][1] = fmaf(w1_, xa.y, a[t][1]);                             \
-        a[t][2] = fmaf(w2_, xa.z, a[t][2]);                             \
-        a[t][3] = fmaf(w3_, xa.w, a[t][3]);                             \
-        a[t][4] = fmaf(w4_, xb.x, a[t][4]);                             \
-        a[t][5] = fmaf(w5_, xb.y, a[t][5]);                             \
-        a[t][6] = fmaf(w6_, xb.z, a[t][6]);                             \
-        a[t][7] = fmaf(w7_, xb.w, a[t][7]);                             \
-      }                                                                 \
-    }                                                                   \
-  } while (0)
+// K-quant 块头 12 字节 scales 的 3 个 u32（s0/s1/s2 = 偏移 0/4/8）：对 lane 的 j=lane>>3
+// 一次取出 idx=2j 与 2j+1 两组 (scale, min)。等价 block_decode.hpp q4k_scale_min 的分支公式
+// （同字节/位拼接），用 __byte_perm 按 j 选 16-bit 半字 + 无分支 SEL，避免 warp 内分歧与
+// 逐字节动态移位：
+//   j<2 (idx<4): sc0=s0[k0]&63, mm0=s1[k0]&63, sc1=s0[k1]&63, mm1=s1[k1]&63
+//   j>=2:        sc = (s2&15)|((s0>>6)<<4), mm = (s2>>4)|((s1>>6)<<4)（k0/k1 对应 idx-4）
+__device__ __forceinline__ void scale_min_pairs(uint32_t s0, uint32_t s1, uint32_t s2, int j,
+                                                uint8_t& sc0, uint8_t& mm0, uint8_t& sc1,
+                                                uint8_t& mm1) {
+  const uint32_t t = (uint32_t)(j & 1) * 0x2222u;
+  const uint32_t sel_a = 0x5140u | t;  // [s0k0, s1k0, s0k1, s1k1]（k0=2*(j&1)）
+  const uint32_t sel_b = 0x1100u | t;  // [s2k0, s2k0, s2k1, s2k1]
+  const uint32_t pack_lo = __byte_perm(s0, s1, sel_a);
+  const uint32_t pack_s2 = __byte_perm(s2, s2, sel_b);
+  const uint32_t lo_val = pack_lo & 0x3F3F3F3Fu;
+  const uint32_t lowv = pack_s2 & 0x0F0F0F0Fu;            // [a&F, a&F, b&F, b&F]
+  const uint32_t highv = (pack_s2 >> 4) & 0x0F0F0F0Fu;    // [a>>4, a>>4, b>>4, b>>4]
+  const uint32_t nib = (lowv & 0x00FF00FFu) | (highv & 0xFF00FF00u);  // [a&F, a>>4, b&F, b>>4]
+  const uint32_t hi_val = nib | ((pack_lo >> 2) & 0x30303030u);
+  const uint32_t v = (j >= 2) ? hi_val : lo_val;
+  sc0 = (uint8_t)(v & 0xFFu);
+  mm0 = (uint8_t)((v >> 8) & 0xFFu);
+  sc1 = (uint8_t)((v >> 16) & 0xFFu);
+  mm1 = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+__device__ __forceinline__ uint4 ld_u4_aligned(const void* p) {
+  return __ldg(reinterpret_cast<const uint4*>(p));
+}
 
 __device__ __forceinline__ float tile_finalize(const float (&a)[8]) {
   return ((a[0] + a[1]) + (a[2] + a[3])) + ((a[4] + a[5]) + (a[6] + a[7]));
 }
 
+// 每 warp Rw 行的 fp32 激活累加：每个 token 的 xa/xb 只读一次，供 Rw 行共用（不改变各
+// 行自身的 fmaf 序列与 8 累加器树）。
+template <int T, int Rw, bool Full>
+__device__ __forceinline__ void batch_accum_rows(const float (&wv)[Rw][8],
+                                                 const float4* __restrict__ xs4, int o0, int o1,
+                                                 int nt, float (&a)[T][Rw][8]) {
+  constexpr int xstride = kQuantChunk / 4;
+  const float4* p0 = xs4 + o0;
+  const float4* p1 = xs4 + o1;
+#pragma unroll
+  for (int t = 0; t < T; ++t) {
+    if (Full || t < nt) {
+      const float4 xa = p0[t * xstride];
+      const float4 xb = p1[t * xstride];
+#pragma unroll
+      for (int r = 0; r < Rw; ++r) {
+        a[t][r][0] = fmaf(wv[r][0], xa.x, a[t][r][0]);
+        a[t][r][1] = fmaf(wv[r][1], xa.y, a[t][r][1]);
+        a[t][r][2] = fmaf(wv[r][2], xa.z, a[t][r][2]);
+        a[t][r][3] = fmaf(wv[r][3], xa.w, a[t][r][3]);
+        a[t][r][4] = fmaf(wv[r][4], xb.x, a[t][r][4]);
+        a[t][r][5] = fmaf(wv[r][5], xb.y, a[t][r][5]);
+        a[t][r][6] = fmaf(wv[r][6], xb.z, a[t][r][6]);
+        a[t][r][7] = fmaf(wv[r][7], xb.w, a[t][r][7]);
+      }
+    }
+  }
+}
+
+// L2 分组大小：组内 X 子集（G 个 token tile 的 fp32 激活）限制在 2.5 MiB 预算内
+// （实测 T10 卡 L2 = 4 MiB，需给流式权重与并行 block 的权重工作集留空间）。
+int choose_group_tiles(int T, long long cols, long long tiles) {
+  if (tiles <= 1) return 1;
+  const unsigned long long tile_bytes = (unsigned long long)T * (unsigned long long)cols * 4ull;
+  const unsigned long long budget = 2560ull << 10;
+  long long g = (long long)(budget / (tile_bytes ? tile_bytes : 1ull));
+  if (g < 1) g = 1;
+  if (g > tiles) g = tiles;
+  return (int)g;
+}
+
 // ---------------------------------------------------------------------------
-// fp32 批量 GEMV：block = 16 warp（16 行），shared 激活 chunk 512 列，token tile T=8。
-// 每 (t,r) 的 fmaf 序列与 gemv_f32 相同（chunk 512 是 128 step 的整数倍，列遍历顺序不变）。
+// fp32 批量 GEMV
 // ---------------------------------------------------------------------------
 template <int T, bool Full>
-__global__ __launch_bounds__(kMultiThreads) void gemv_f32_multi_kernel(
+__global__ __launch_bounds__(kF32Threads) void gemv_f32_multi_kernel(
     const float* __restrict__ w, const float* __restrict__ x, long long rows, long long cols,
-    long long m, float* __restrict__ y, long long tile_base, long long tok_tiles) {
+    long long m, float* __restrict__ y, long long tile_base, long long tok_tiles,
+    int group_tiles) {
+  constexpr int Rw = kF32RowsPerWarp;
+  constexpr int xstride = kF32Chunk / 4;  // 128 float4
   __shared__ __align__(16) float xs[T * kF32Chunk];
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
-  const long long row_blocks = (rows + kMultiWarps - 1) / kMultiWarps;
-  const long long rb = (long long)blockIdx.x % row_blocks;
-  const long long tb = tile_base + (long long)blockIdx.x / row_blocks;
-  const long long row = rb * kMultiWarps + warp;
-  const long long t0 = tb * T;
-  if (!Full && t0 >= m) return;
-  const int nt = Full ? T : (int)((m - t0) < T ? (m - t0) : T);
-  const bool active = row < rows;
-  const float* wr = active ? (w + row * cols) : nullptr;
-  const long long qlane = swz_q((long long)lane * 4);
-  float acc[T];
+  const long long row_blocks = (rows + kF32RowsPerBlock - 1) / kF32RowsPerBlock;
+  // L2 分组序：外层按 token-tile 分组（组内 X 子集 ≤ 2.5 MiB、跨组内全部 row-block 复用
+  // 留在 L2），组内 rb 外层、tile 内层（同一 row-block 的权重连续被组内各 tile 复用）。
+  const long long gt = (long long)group_tiles;
+  const long long group_blocks = row_blocks * gt;
+  const long long gidx = (long long)blockIdx.x / group_blocks;
+  const long long grem = (long long)blockIdx.x - gidx * group_blocks;
+  const long long start_tile = gidx * gt;
+  const int size_g = (int)((tok_tiles - start_tile) < gt ? (tok_tiles - start_tile) : gt);
+  const long long rb = grem / size_g;
+  const long long tb = tile_base + start_tile + (grem - rb * size_g);
+  const long long row0 = rb * kF32RowsPerBlock + warp * Rw;
+  const long long t0l = tb * T;
+  if (!Full && t0l >= m) return;
+  const int t0 = (int)t0l;
+  const int nt = Full ? T : (int)((m - t0l) < T ? (m - t0l) : T);
+  const int qlane = swz_q_i(lane * 4);
+  // 每 warp Rw 行；越界行复用 row 0 的指针（结果不写回），避免热循环分支。
+  const float* wrr[Rw];
 #pragma unroll
-  for (int t = 0; t < T; ++t) acc[t] = 0.0f;
+  for (int r = 0; r < Rw; ++r) {
+    const long long rr = (row0 + r < rows) ? (row0 + r) : 0;
+    wrr[r] = w + rr * cols;
+  }
+  float acc[T][Rw];
+#pragma unroll
+  for (int t = 0; t < T; ++t)
+#pragma unroll
+    for (int r = 0; r < Rw; ++r) acc[t][r] = 0.0f;
+  const bool warp_active = row0 < rows;
   for (long long c0 = 0; c0 < cols; c0 += kF32Chunk) {
-    const long long chunk = (cols - c0) < kF32Chunk ? (cols - c0) : kF32Chunk;
+    const int chunk = (int)((cols - c0) < kF32Chunk ? (cols - c0) : kF32Chunk);
     if ((chunk & 3) == 0) {
-      const long long cq = chunk >> 2;
-      if (chunk == kF32Chunk) {
-        constexpr long long kCq = kF32Chunk >> 2;  // 128
-        for (long long i = tid; i < (long long)nt * kCq; i += kMultiThreads) {
-          const int t = (int)(i >> 7);
-          const long long q = i & (kCq - 1);
+      const int nq = chunk >> 2;
+      if (Full && chunk == kF32Chunk) {
+        constexpr int kLoads = (T * (kF32Chunk / 4)) / kF32Threads;  // 2
+#pragma unroll
+        for (int k = 0; k < kLoads; ++k) {
+          const int i = tid + k * kF32Threads;
+          const int t = i >> 7;
+          const int q = i & (xstride - 1);
           const float4 v =
-              *reinterpret_cast<const float4*>(x + (t0 + t) * cols + c0 + (q << 2));
-          float* d = xs + t * kF32Chunk + (swz_q(q << 2) << 2);
-          d[0] = v.x;
-          d[1] = v.y;
-          d[2] = v.z;
-          d[3] = v.w;
+              *reinterpret_cast<const float4*>(x + (long long)(t0 + t) * cols + c0 + (q << 2));
+          *reinterpret_cast<float4*>(xs + t * kF32Chunk + (swz_q_i(q << 2) << 2)) = v;
         }
       } else {
-        for (long long i = tid; i < (long long)nt * cq; i += kMultiThreads) {
-          const int t = (int)(i / cq);
-          const long long q = i - (long long)t * cq;
+        for (int i = tid; i < nt * nq; i += kF32Threads) {
+          const int t = i / nq;
+          const int q = i - t * nq;
           const float4 v =
-              *reinterpret_cast<const float4*>(x + (t0 + t) * cols + c0 + (q << 2));
-          float* d = xs + t * kF32Chunk + (swz_q(q << 2) << 2);
-          d[0] = v.x;
-          d[1] = v.y;
-          d[2] = v.z;
-          d[3] = v.w;
+              *reinterpret_cast<const float4*>(x + (long long)(t0 + t) * cols + c0 + (q << 2));
+          *reinterpret_cast<float4*>(xs + t * kF32Chunk + (swz_q_i(q << 2) << 2)) = v;
         }
       }
     } else {
       for (int t = 0; t < nt; ++t) {
-        const float* src = x + (t0 + t) * cols + c0;
+        const float* src = x + (long long)(t0 + t) * cols + c0;
         float* dst = xs + t * kF32Chunk;
-        for (long long c = tid; c < chunk; c += kMultiThreads) dst[swz_phys(c)] = src[c];
+        for (int c = tid; c < chunk; c += kF32Threads) dst[swz_phys_i(c)] = src[c];
       }
     }
     __syncthreads();
-    if (active) {
+    if (warp_active) {
+      const float4* xs4 = reinterpret_cast<const float4*>(xs);
       if ((cols & 3) == 0) {
-        const float4* xs4 = reinterpret_cast<const float4*>(xs);
-        for (long long i = lane * 4, o = qlane; i < chunk; i += 128, o += 32) {
-          const float4 wv = *reinterpret_cast<const float4*>(wr + c0 + i);
-          const float4* p0 = xs4 + o;
+        const int nq = chunk >> 2;
+        const float4* w4[Rw];
 #pragma unroll
-          for (int t = 0; t < T; ++t) {
-            if (Full || t < nt) {
-              const float4 xv = p0[(long long)t * (kF32Chunk / 4)];
-              acc[t] = fmaf(wv.x, xv.x, acc[t]);
-              acc[t] = fmaf(wv.y, xv.y, acc[t]);
-              acc[t] = fmaf(wv.z, xv.z, acc[t]);
-              acc[t] = fmaf(wv.w, xv.w, acc[t]);
+        for (int r = 0; r < Rw; ++r) w4[r] = reinterpret_cast<const float4*>(wrr[r] + c0);
+        if (chunk == kF32Chunk) {
+          float4 wv[Rw];
+#pragma unroll
+          for (int r = 0; r < Rw; ++r) wv[r] = w4[r][lane];
+          int o = qlane;
+#pragma unroll
+          for (int k = 0; k < xstride / 32; ++k) {
+            float4 nxt[Rw];
+#pragma unroll
+            for (int r = 0; r < Rw; ++r) nxt[r] = (k + 1 < xstride / 32) ? w4[r][lane + 32 * (k + 1)] : wv[r];
+            const float4* p0 = xs4 + o;
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+              if (Full || t < nt) {
+                const float4 xv = p0[t * xstride];
+#pragma unroll
+                for (int r = 0; r < Rw; ++r) {
+                  acc[t][r] = fmaf(wv[r].x, xv.x, acc[t][r]);
+                  acc[t][r] = fmaf(wv[r].y, xv.y, acc[t][r]);
+                  acc[t][r] = fmaf(wv[r].z, xv.z, acc[t][r]);
+                  acc[t][r] = fmaf(wv[r].w, xv.w, acc[t][r]);
+                }
+              }
+            }
+#pragma unroll
+            for (int r = 0; r < Rw; ++r) wv[r] = nxt[r];
+            o += 32;
+          }
+        } else {
+          for (int k4 = lane, o = qlane; k4 < nq; k4 += 32, o += 32) {
+            const float4* p0 = xs4 + o;
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+              if (Full || t < nt) {
+                const float4 xv = p0[t * xstride];
+#pragma unroll
+                for (int r = 0; r < Rw; ++r) {
+                  const float4 wv = w4[r][k4];
+                  acc[t][r] = fmaf(wv.x, xv.x, acc[t][r]);
+                  acc[t][r] = fmaf(wv.y, xv.y, acc[t][r]);
+                  acc[t][r] = fmaf(wv.z, xv.z, acc[t][r]);
+                  acc[t][r] = fmaf(wv.w, xv.w, acc[t][r]);
+                }
+              }
             }
           }
         }
       } else {
-        for (long long i = lane; i < chunk; i += 32) {
-          const float wv = wr[c0 + i];
-          const long long sz = swz_phys(i);
+        for (int i = lane; i < chunk; i += 32) {
+          const int sz = swz_phys_i(i);
 #pragma unroll
           for (int t = 0; t < T; ++t) {
-            if (Full || t < nt) acc[t] = fmaf(wv, xs[t * kF32Chunk + sz], acc[t]);
+            if (Full || t < nt) {
+              const float xv = xs[t * kF32Chunk + sz];
+#pragma unroll
+              for (int r = 0; r < Rw; ++r) acc[t][r] = fmaf(wrr[r][c0 + i], xv, acc[t][r]);
+            }
           }
         }
       }
     }
     __syncthreads();
   }
-  if (active) {
+  if (warp_active) {
 #pragma unroll
     for (int t = 0; t < T; ++t) {
       if (Full || t < nt) {
-        const float v = warp_reduce_sum(acc[t]);
-        if (lane == 0) y[(t0 + t) * rows + row] = v;
+#pragma unroll
+        for (int r = 0; r < Rw; ++r) {
+          if (row0 + r < rows) {
+            const float v = warp_reduce_sum(acc[t][r]);
+            if (lane == 0) y[(long long)(t0 + t) * rows + (row0 + r)] = v;
+          }
+        }
       }
     }
   }
 }
 
 // ---------------------------------------------------------------------------
-// 量化批量 GEMV：按 dtype 特化，block = 16 warp（16 行），token tile T=4，shared chunk 1024。
-// 每个 chunk 内：协作载入 [nt, chunk] 激活到 shared（swizzle）→ 每 warp 从 shared 读激活、
-// 从 global 读自己那一行的权重块（每块只解码一次，复用 T 个 token）→ 累加到 a[T][8]。
-// chunk 遍历按块索引递增，故每个 lane 的累加顺序与 quant_row_dot<DT> 完全相同（逐位一致）。
+// 量化批量 GEMV：按 dtype 特化。每 dtype 提供 Raw（权重预取集合：load）与 decode
+// （权重解码成 8 个 fp32，表达式与 dot_gemv.cu quant_row_dot 同式，逐位一致）。
 // ---------------------------------------------------------------------------
 template <DType DT, int T>
 struct QuantTile;
 
 template <int T>
 struct QuantTile<DType::Q8_0, T> {
-  template <bool Full>
-  static __device__ __forceinline__ void dot_chunk(const void* __restrict__ wrow, long long c0,
-                                                   long long c1,
-                                                   const float4* __restrict__ x, int nt, int lane,
-                                                   float (&a)[T][8]) {
-    constexpr long long xstride = kQuantChunk / 4;
-    const uint8_t* base = reinterpret_cast<const uint8_t*>(wrow);
-    const int grp = lane >> 2;
+  static constexpr bool kGuard = true;
+  static constexpr int kStep = 8;
+  struct Raw {
+    uint32_t d, w0, w1;
+  };
+  static __device__ __forceinline__ int o0_init(int lane) {
+    const int grp = lane >> 2, sub = lane & 3;
+    return swz_q_i(grp * 32 + sub * 8);
+  }
+  static __device__ __forceinline__ int o1_init(int lane) {
+    const int grp = lane >> 2, sub = lane & 3;
+    return swz_q_i(grp * 32 + sub * 8 + 4);
+  }
+  static __device__ __forceinline__ int base_index(long long c) { return (int)(c >> 5); }
+  static __device__ __forceinline__ int lane_index(int ib, int it, int lane) {
+    return ib + it * 8 + (lane >> 2);
+  }
+  static __device__ __forceinline__ Raw load(const uint8_t* base, int b, int lane) {
     const int sub = lane & 3;
-    const long long b0_start = c0 / 32;
-    const long long b1 = c1 / 32;
-    const long long o0_init = swz_q((long long)grp * 32 + sub * 8);
-    const long long o1_init = swz_q((long long)grp * 32 + sub * 8 + 4);
-    long long o0 = o0_init, o1 = o1_init;
-    for (long long b0 = b0_start; b0 < b1; b0 += 8) {
-      const long long b = b0 + grp;
-      if (b >= b1) continue;
-      const uint8_t* blk = base + (std::size_t)b * sizeof(BlockQ8_0);
-      const float d = half_at(blk);
-      const uint32_t w0 = ld_u32_even(blk + 2 + sub * 8);
-      const uint32_t w1 = ld_u32_even(blk + 2 + sub * 8 + 4);
-      const float wv0 = d * (float)(int8_t)(w0 & 0xFFu);
-      const float wv1 = d * (float)(int8_t)((w0 >> 8) & 0xFFu);
-      const float wv2 = d * (float)(int8_t)((w0 >> 16) & 0xFFu);
-      const float wv3 = d * (float)(int8_t)((w0 >> 24) & 0xFFu);
-      const float wv4 = d * (float)(int8_t)(w1 & 0xFFu);
-      const float wv5 = d * (float)(int8_t)((w1 >> 8) & 0xFFu);
-      const float wv6 = d * (float)(int8_t)((w1 >> 16) & 0xFFu);
-      const float wv7 = d * (float)(int8_t)((w1 >> 24) & 0xFFu);
-      QT_ACCUM_TILE(wv0, wv1, wv2, wv3, wv4, wv5, wv6, wv7, o0, o1);
-      o0 += 64;
-      o1 += 64;
-    }
+    const uint8_t* blk = base + (std::size_t)b * sizeof(BlockQ8_0);
+    Raw r;
+    r.d = ld_u16(blk);
+    r.w0 = ld_u32_even(blk + 2 + sub * 8);
+    r.w1 = ld_u32_even(blk + 2 + sub * 8 + 4);
+    return r;
+  }
+  static __device__ __forceinline__ void decode(const Raw& r, int lane, float (&wv)[8]) {
+    (void)lane;
+    const float d = pt10_half_to_float((uint16_t)r.d);
+    wv[0] = d * (float)(int8_t)(r.w0 & 0xFFu);
+    wv[1] = d * (float)(int8_t)((r.w0 >> 8) & 0xFFu);
+    wv[2] = d * (float)(int8_t)((r.w0 >> 16) & 0xFFu);
+    wv[3] = d * (float)(int8_t)((r.w0 >> 24) & 0xFFu);
+    wv[4] = d * (float)(int8_t)(r.w1 & 0xFFu);
+    wv[5] = d * (float)(int8_t)((r.w1 >> 8) & 0xFFu);
+    wv[6] = d * (float)(int8_t)((r.w1 >> 16) & 0xFFu);
+    wv[7] = d * (float)(int8_t)((r.w1 >> 24) & 0xFFu);
   }
 };
 
 template <int T>
 struct QuantTile<DType::Q4_0, T> {
-  template <bool Full>
-  static __device__ __forceinline__ void dot_chunk(const void* __restrict__ wrow, long long c0,
-                                                   long long c1,
-                                                   const float4* __restrict__ x, int nt, int lane,
-                                                   float (&a)[T][8]) {
-    constexpr long long xstride = kQuantChunk / 4;
-    const uint8_t* base = reinterpret_cast<const uint8_t*>(wrow);
-    const int grp = lane >> 2;
+  static constexpr bool kGuard = true;
+  static constexpr int kStep = 8;
+  struct Raw {
+    uint32_t d, w;
+  };
+  static __device__ __forceinline__ int o0_init(int lane) {
+    const int grp = lane >> 2, sub = lane & 3;
+    return swz_q_i(grp * 32 + sub * 4);
+  }
+  static __device__ __forceinline__ int o1_init(int lane) {
+    const int grp = lane >> 2, sub = lane & 3;
+    return swz_q_i(grp * 32 + sub * 4 + 16);
+  }
+  static __device__ __forceinline__ int base_index(long long c) { return (int)(c >> 5); }
+  static __device__ __forceinline__ int lane_index(int ib, int it, int lane) {
+    return ib + it * 8 + (lane >> 2);
+  }
+  static __device__ __forceinline__ Raw load(const uint8_t* base, int b, int lane) {
     const int sub = lane & 3;
-    const long long b0_start = c0 / 32;
-    const long long b1 = c1 / 32;
-    const long long o0_init = swz_q((long long)grp * 32 + sub * 4);
-    const long long o1_init = swz_q((long long)grp * 32 + sub * 4 + 16);
-    long long o0 = o0_init, o1 = o1_init;
-    for (long long b0 = b0_start; b0 < b1; b0 += 8) {
-      const long long b = b0 + grp;
-      if (b >= b1) continue;
-      const uint8_t* blk = base + (std::size_t)b * sizeof(BlockQ4_0);
-      const float d = half_at(blk);
-      const uint32_t w = ld_u32_even(blk + 2 + sub * 4);
-      const float wv0 = d * (float)((int)(w & 0x0Fu) - 8);
-      const float wv1 = d * (float)((int)((w >> 8) & 0x0Fu) - 8);
-      const float wv2 = d * (float)((int)((w >> 16) & 0x0Fu) - 8);
-      const float wv3 = d * (float)((int)((w >> 24) & 0x0Fu) - 8);
-      const float wv4 = d * (float)((int)((w >> 4) & 0x0Fu) - 8);
-      const float wv5 = d * (float)((int)((w >> 12) & 0x0Fu) - 8);
-      const float wv6 = d * (float)((int)((w >> 20) & 0x0Fu) - 8);
-      const float wv7 = d * (float)((int)((w >> 28) & 0x0Fu) - 8);
-      QT_ACCUM_TILE(wv0, wv1, wv2, wv3, wv4, wv5, wv6, wv7, o0, o1);
-      o0 += 64;
-      o1 += 64;
-    }
+    const uint8_t* blk = base + (std::size_t)b * sizeof(BlockQ4_0);
+    Raw r;
+    r.d = ld_u16(blk);
+    r.w = ld_u32_even(blk + 2 + sub * 4);
+    return r;
+  }
+  static __device__ __forceinline__ void decode(const Raw& r, int lane, float (&wv)[8]) {
+    (void)lane;
+    const float d = pt10_half_to_float((uint16_t)r.d);
+    wv[0] = d * (float)((int)(r.w & 0x0Fu) - 8);
+    wv[1] = d * (float)((int)((r.w >> 8) & 0x0Fu) - 8);
+    wv[2] = d * (float)((int)((r.w >> 16) & 0x0Fu) - 8);
+    wv[3] = d * (float)((int)((r.w >> 24) & 0x0Fu) - 8);
+    wv[4] = d * (float)((int)((r.w >> 4) & 0x0Fu) - 8);
+    wv[5] = d * (float)((int)((r.w >> 12) & 0x0Fu) - 8);
+    wv[6] = d * (float)((int)((r.w >> 20) & 0x0Fu) - 8);
+    wv[7] = d * (float)((int)((r.w >> 28) & 0x0Fu) - 8);
   }
 };
 
 template <int T>
 struct QuantTile<DType::IQ4_NL, T> {
-  template <bool Full>
-  static __device__ __forceinline__ void dot_chunk(const void* __restrict__ wrow, long long c0,
-                                                   long long c1,
-                                                   const float4* __restrict__ x, int nt, int lane,
-                                                   float (&a)[T][8]) {
-    constexpr long long xstride = kQuantChunk / 4;
-    const uint8_t* base = reinterpret_cast<const uint8_t*>(wrow);
-    const int grp = lane >> 2;
+  static constexpr bool kGuard = true;
+  static constexpr int kStep = 8;
+  struct Raw {
+    uint32_t d, w;
+  };
+  static __device__ __forceinline__ int o0_init(int lane) {
+    const int grp = lane >> 2, sub = lane & 3;
+    return swz_q_i(grp * 32 + sub * 4);
+  }
+  static __device__ __forceinline__ int o1_init(int lane) {
+    const int grp = lane >> 2, sub = lane & 3;
+    return swz_q_i(grp * 32 + sub * 4 + 16);
+  }
+  static __device__ __forceinline__ int base_index(long long c) { return (int)(c >> 5); }
+  static __device__ __forceinline__ int lane_index(int ib, int it, int lane) {
+    return ib + it * 8 + (lane >> 2);
+  }
+  static __device__ __forceinline__ Raw load(const uint8_t* base, int b, int lane) {
     const int sub = lane & 3;
-    const long long b0_start = c0 / 32;
-    const long long b1 = c1 / 32;
-    const long long o0_init = swz_q((long long)grp * 32 + sub * 4);
-    const long long o1_init = swz_q((long long)grp * 32 + sub * 4 + 16);
-    long long o0 = o0_init, o1 = o1_init;
-    for (long long b0 = b0_start; b0 < b1; b0 += 8) {
-      const long long b = b0 + grp;
-      if (b >= b1) continue;
-      const uint8_t* blk = base + (std::size_t)b * sizeof(BlockIQ4_NL);
-      const float d = half_at(blk);
-      const uint32_t w = ld_u32_even(blk + 2 + sub * 4);
-      const float wv0 = d * (float)iq4nl_value((int)(w & 0x0Fu));
-      const float wv1 = d * (float)iq4nl_value((int)((w >> 8) & 0x0Fu));
-      const float wv2 = d * (float)iq4nl_value((int)((w >> 16) & 0x0Fu));
-      const float wv3 = d * (float)iq4nl_value((int)((w >> 24) & 0x0Fu));
-      const float wv4 = d * (float)iq4nl_value((int)((w >> 4) & 0x0Fu));
-      const float wv5 = d * (float)iq4nl_value((int)((w >> 12) & 0x0Fu));
-      const float wv6 = d * (float)iq4nl_value((int)((w >> 20) & 0x0Fu));
-      const float wv7 = d * (float)iq4nl_value((int)((w >> 28) & 0x0Fu));
-      QT_ACCUM_TILE(wv0, wv1, wv2, wv3, wv4, wv5, wv6, wv7, o0, o1);
-      o0 += 64;
-      o1 += 64;
-    }
+    const uint8_t* blk = base + (std::size_t)b * sizeof(BlockIQ4_NL);
+    Raw r;
+    r.d = ld_u16(blk);
+    r.w = ld_u32_even(blk + 2 + sub * 4);
+    return r;
+  }
+  // iq4nl_value(int) 的等价寄存器码表（block_decode.hpp kvalues_iq4nl）：4 个立即数字节表，
+  // 由 __byte_perm 按 nibble 选字节（值逐项相同），避免每权重 ISETP/SEL 链。
+  static __device__ __forceinline__ int iq_value(uint32_t nib) {
+    constexpr uint32_t t0 = 0xBFAD9881u, t1 = 0xF6EADDCFu, t2 = 0x26190D01u, t3 = 0x71594535u;
+    const uint32_t idx = nib & 7u;
+    const uint32_t lo = __byte_perm(t0, t1, idx);
+    const uint32_t hi = __byte_perm(t2, t3, idx);
+    const uint32_t b = ((nib & 8u) ? hi : lo) & 0xFFu;
+    return (int)(int8_t)(uint8_t)b;
+  }
+  static __device__ __forceinline__ void decode(const Raw& r, int lane, float (&wv)[8]) {
+    (void)lane;
+    const float d = pt10_half_to_float((uint16_t)r.d);
+    wv[0] = d * (float)iq_value(r.w & 0x0Fu);
+    wv[1] = d * (float)iq_value((r.w >> 8) & 0x0Fu);
+    wv[2] = d * (float)iq_value((r.w >> 16) & 0x0Fu);
+    wv[3] = d * (float)iq_value((r.w >> 24) & 0x0Fu);
+    wv[4] = d * (float)iq_value((r.w >> 4) & 0x0Fu);
+    wv[5] = d * (float)iq_value((r.w >> 12) & 0x0Fu);
+    wv[6] = d * (float)iq_value((r.w >> 20) & 0x0Fu);
+    wv[7] = d * (float)iq_value((r.w >> 28) & 0x0Fu);
   }
 };
 
 template <int T>
 struct QuantTile<DType::Q4_K, T> {
-  template <bool Full>
-  static __device__ __forceinline__ void dot_chunk(const void* __restrict__ wrow, long long c0,
-                                                   long long c1,
-                                                   const float4* __restrict__ x, int nt, int lane,
-                                                   float (&a)[T][8]) {
-    constexpr long long xstride = kQuantChunk / 4;
-    const BlockQ4_K* blk = reinterpret_cast<const BlockQ4_K*>(wrow);
+  static constexpr bool kGuard = false;
+  static constexpr int kStep = 1;
+  struct Raw {
+    uint4 ds;  // [d|dmin, s0, s1, s2]（块头 16B 一次载入）
+    uint32_t qw;
+  };
+  static __device__ __forceinline__ int o0_init(int lane) {
+    const int j = lane >> 3, sub = lane & 7;
+    return swz_q_i(j * 64 + sub * 4);
+  }
+  static __device__ __forceinline__ int o1_init(int lane) {
+    const int j = lane >> 3, sub = lane & 7;
+    return swz_q_i(j * 64 + sub * 4 + 32);
+  }
+  static __device__ __forceinline__ int base_index(long long c) { return (int)(c >> 8); }
+  static __device__ __forceinline__ int lane_index(int ib, int it, int lane) {
+    (void)lane;
+    return ib + it;
+  }
+  static __device__ __forceinline__ Raw load(const uint8_t* base, int k, int lane) {
+    const BlockQ4_K* bk = reinterpret_cast<const BlockQ4_K*>(base) + k;
+    Raw r;
+    r.ds = ld_u4_aligned(bk);
+    r.qw = ld_u32_aligned(reinterpret_cast<const uint32_t*>(bk->qs) + lane);
+    return r;
+  }
+  static __device__ __forceinline__ void decode(const Raw& r, int lane, float (&wv)[8]) {
     const int j = lane >> 3;
-    const int sub = lane & 7;
-    const long long k0 = c0 / 256;
-    const long long k1 = c1 / 256;
-    const long long o0_init = swz_q((long long)j * 64 + sub * 4);
-    const long long o1_init = swz_q((long long)j * 64 + sub * 4 + 32);
-    long long o0 = o0_init, o1 = o1_init;
-    for (long long k = k0; k < k1; ++k) {
-      const BlockQ4_K* bk = blk + k;
-      const uint32_t qw = ld_u32_aligned(reinterpret_cast<const uint32_t*>(bk->qs) + lane);
-      uint8_t sc0, mm0, sc1, mm1;
-      q4k_scale_min(bk->scales, 2 * j + 0, sc0, mm0);
-      q4k_scale_min(bk->scales, 2 * j + 1, sc1, mm1);
-      const float d = half_at(&bk->d);
-      const float mn = half_at(&bk->dmin);
-      const float d1 = d * (float)sc0;
-      const float m1 = mn * (float)mm0;
-      const float d2 = d * (float)sc1;
-      const float m2 = mn * (float)mm1;
-      const float wv0 = d1 * (float)(int)(qw & 0x0Fu) - m1;
-      const float wv1 = d1 * (float)(int)((qw >> 8) & 0x0Fu) - m1;
-      const float wv2 = d1 * (float)(int)((qw >> 16) & 0x0Fu) - m1;
-      const float wv3 = d1 * (float)(int)((qw >> 24) & 0x0Fu) - m1;
-      const float wv4 = d2 * (float)(int)((qw >> 4) & 0x0Fu) - m2;
-      const float wv5 = d2 * (float)(int)((qw >> 12) & 0x0Fu) - m2;
-      const float wv6 = d2 * (float)(int)((qw >> 20) & 0x0Fu) - m2;
-      const float wv7 = d2 * (float)(int)((qw >> 28) & 0x0Fu) - m2;
-      QT_ACCUM_TILE(wv0, wv1, wv2, wv3, wv4, wv5, wv6, wv7, o0, o1);
-      o0 += 64;
-      o1 += 64;
-    }
+    uint8_t sc0, mm0, sc1, mm1;
+    scale_min_pairs(r.ds.y, r.ds.z, r.ds.w, j, sc0, mm0, sc1, mm1);
+    const float d = pt10_half_to_float((uint16_t)(r.ds.x & 0xFFFFu));
+    const float mn = pt10_half_to_float((uint16_t)(r.ds.x >> 16));
+    const float d1 = d * (float)sc0;
+    const float m1 = mn * (float)mm0;
+    const float d2 = d * (float)sc1;
+    const float m2 = mn * (float)mm1;
+    const uint32_t lo = r.qw & 0x0F0F0F0Fu;          // 4 个低 nibble（每字节 1 个）
+    const uint32_t hi = (r.qw >> 4) & 0x0F0F0F0Fu;   // 4 个高 nibble
+    wv[0] = d1 * (float)(int)(lo & 0x0Fu) - m1;
+    wv[1] = d1 * (float)(int)((lo >> 8) & 0x0Fu) - m1;
+    wv[2] = d1 * (float)(int)((lo >> 16) & 0x0Fu) - m1;
+    wv[3] = d1 * (float)(int)((lo >> 24) & 0x0Fu) - m1;
+    wv[4] = d2 * (float)(int)(hi & 0x0Fu) - m2;
+    wv[5] = d2 * (float)(int)((hi >> 8) & 0x0Fu) - m2;
+    wv[6] = d2 * (float)(int)((hi >> 16) & 0x0Fu) - m2;
+    wv[7] = d2 * (float)(int)((hi >> 24) & 0x0Fu) - m2;
   }
 };
 
 template <int T>
 struct QuantTile<DType::Q5_K, T> {
-  template <bool Full>
-  static __device__ __forceinline__ void dot_chunk(const void* __restrict__ wrow, long long c0,
-                                                   long long c1,
-                                                   const float4* __restrict__ x, int nt, int lane,
-                                                   float (&a)[T][8]) {
-    constexpr long long xstride = kQuantChunk / 4;
-    const BlockQ5_K* blk = reinterpret_cast<const BlockQ5_K*>(wrow);
-    const int j = lane >> 3;
+  static constexpr bool kGuard = false;
+  static constexpr int kStep = 1;
+  struct Raw {
+    uint4 ds;  // [d|dmin, s0, s1, s2]
+    uint32_t qw, qhw;
+  };
+  static __device__ __forceinline__ int o0_init(int lane) {
+    const int j = lane >> 3, sub = lane & 7;
+    return swz_q_i(j * 64 + sub * 4);
+  }
+  static __device__ __forceinline__ int o1_init(int lane) {
+    const int j = lane >> 3, sub = lane & 7;
+    return swz_q_i(j * 64 + sub * 4 + 32);
+  }
+  static __device__ __forceinline__ int base_index(long long c) { return (int)(c >> 8); }
+  static __device__ __forceinline__ int lane_index(int ib, int it, int lane) {
+    (void)lane;
+    return ib + it;
+  }
+  static __device__ __forceinline__ Raw load(const uint8_t* base, int k, int lane) {
+    const BlockQ5_K* bk = reinterpret_cast<const BlockQ5_K*>(base) + k;
     const int sub = lane & 7;
-    const long long k0 = c0 / 256;
-    const long long k1 = c1 / 256;
-    const long long o0_init = swz_q((long long)j * 64 + sub * 4);
-    const long long o1_init = swz_q((long long)j * 64 + sub * 4 + 32);
-    long long o0 = o0_init, o1 = o1_init;
-    for (long long k = k0; k < k1; ++k) {
-      const BlockQ5_K* bk = blk + k;
-      const uint32_t qw = ld_u32_aligned(reinterpret_cast<const uint32_t*>(bk->qs) + lane);
-      const uint32_t qhw = ld_u32_aligned(reinterpret_cast<const uint32_t*>(bk->qh) + sub);
-      const uint32_t lo_bits = (qhw >> (2 * j)) & 0x01010101u;
-      const uint32_t hi_bits = (qhw >> (2 * j + 1)) & 0x01010101u;
-      uint8_t sc0, mm0, sc1, mm1;
-      q4k_scale_min(bk->scales, 2 * j + 0, sc0, mm0);
-      q4k_scale_min(bk->scales, 2 * j + 1, sc1, mm1);
-      const float d = half_at(&bk->d);
-      const float mn = half_at(&bk->dmin);
-      const float d1 = d * (float)sc0;
-      const float m1 = mn * (float)mm0;
-      const float d2 = d * (float)sc1;
-      const float m2 = mn * (float)mm1;
-      const float wv0 = d1 * (float)((int)(qw & 0x0Fu) + (((lo_bits) & 1u) ? 16 : 0)) - m1;
-      const float wv1 = d1 * (float)((int)((qw >> 8) & 0x0Fu) + (((lo_bits >> 8) & 1u) ? 16 : 0)) - m1;
-      const float wv2 = d1 * (float)((int)((qw >> 16) & 0x0Fu) + (((lo_bits >> 16) & 1u) ? 16 : 0)) - m1;
-      const float wv3 = d1 * (float)((int)((qw >> 24) & 0x0Fu) + (((lo_bits >> 24) & 1u) ? 16 : 0)) - m1;
-      const float wv4 = d2 * (float)((int)((qw >> 4) & 0x0Fu) + (((hi_bits) & 1u) ? 16 : 0)) - m2;
-      const float wv5 = d2 * (float)((int)((qw >> 12) & 0x0Fu) + (((hi_bits >> 8) & 1u) ? 16 : 0)) - m2;
-      const float wv6 = d2 * (float)((int)((qw >> 20) & 0x0Fu) + (((hi_bits >> 16) & 1u) ? 16 : 0)) - m2;
-      const float wv7 = d2 * (float)((int)((qw >> 28) & 0x0Fu) + (((hi_bits >> 24) & 1u) ? 16 : 0)) - m2;
-      QT_ACCUM_TILE(wv0, wv1, wv2, wv3, wv4, wv5, wv6, wv7, o0, o1);
-      o0 += 64;
-      o1 += 64;
-    }
+    Raw r;
+    r.ds = ld_u4_aligned(bk);
+    r.qw = ld_u32_aligned(reinterpret_cast<const uint32_t*>(bk->qs) + lane);
+    r.qhw = ld_u32_aligned(reinterpret_cast<const uint32_t*>(bk->qh) + sub);
+    return r;
+  }
+  static __device__ __forceinline__ void decode(const Raw& r, int lane, float (&wv)[8]) {
+    const int j = lane >> 3;
+    const uint32_t lo_bits = (r.qhw >> (2 * j)) & 0x01010101u;
+    const uint32_t hi_bits = (r.qhw >> (2 * j + 1)) & 0x01010101u;
+    uint8_t sc0, mm0, sc1, mm1;
+    scale_min_pairs(r.ds.y, r.ds.z, r.ds.w, j, sc0, mm0, sc1, mm1);
+    const float d = pt10_half_to_float((uint16_t)(r.ds.x & 0xFFFFu));
+    const float mn = pt10_half_to_float((uint16_t)(r.ds.x >> 16));
+    const float d1 = d * (float)sc0;
+    const float m1 = mn * (float)mm0;
+    const float d2 = d * (float)sc1;
+    const float m2 = mn * (float)mm1;
+    // 每字节打包 [4-bit qs nibble | 1-bit qh<<4]，再按字节取出 0..31（与原 nibble|bit<<4 恒等）
+    const uint32_t lo_u = (r.qw & 0x0F0F0F0Fu) | (lo_bits << 4);
+    const uint32_t hi_u = ((r.qw >> 4) & 0x0F0F0F0Fu) | (hi_bits << 4);
+    wv[0] = d1 * (float)(int)(lo_u & 0x1Fu) - m1;
+    wv[1] = d1 * (float)(int)((lo_u >> 8) & 0x1Fu) - m1;
+    wv[2] = d1 * (float)(int)((lo_u >> 16) & 0x1Fu) - m1;
+    wv[3] = d1 * (float)(int)((lo_u >> 24) & 0x1Fu) - m1;
+    wv[4] = d2 * (float)(int)(hi_u & 0x1Fu) - m2;
+    wv[5] = d2 * (float)(int)((hi_u >> 8) & 0x1Fu) - m2;
+    wv[6] = d2 * (float)(int)((hi_u >> 16) & 0x1Fu) - m2;
+    wv[7] = d2 * (float)(int)((hi_u >> 24) & 0x1Fu) - m2;
   }
 };
 
 template <int T>
 struct QuantTile<DType::Q6_K, T> {
-  template <bool Full>
-  static __device__ __forceinline__ void dot_chunk(const void* __restrict__ wrow, long long c0,
-                                                   long long c1,
-                                                   const float4* __restrict__ x, int nt, int lane,
-                                                   float (&a)[T][8]) {
-    constexpr long long xstride = kQuantChunk / 4;
-    const uint8_t* base = reinterpret_cast<const uint8_t*>(wrow);
+  static constexpr bool kGuard = false;
+  static constexpr int kStep = 1;
+  struct Raw {
+    uint32_t qw, qhw, d;
+    int slo, shi;  // 已符号扩展的 int8 scale 字节
+  };
+  static __device__ __forceinline__ int o0_init(int lane) {
+    const int h = lane >> 4, p = (lane & 15) * 4;
+    return swz_q_i(h * 128 + p);
+  }
+  static __device__ __forceinline__ int o1_init(int lane) {
+    const int h = lane >> 4, p = (lane & 15) * 4;
+    return swz_q_i(h * 128 + p + 64);
+  }
+  static __device__ __forceinline__ int base_index(long long c) { return (int)(c >> 8); }
+  static __device__ __forceinline__ int lane_index(int ib, int it, int lane) {
+    (void)lane;
+    return ib + it;
+  }
+  static __device__ __forceinline__ Raw load(const uint8_t* base, int k, int lane) {
+    const uint8_t* bk = base + (std::size_t)k * sizeof(BlockQ6_K);
     const int h = lane >> 4;
     const int p = (lane & 15) * 4;
     const int isel = (p & 16) ? 1 : 0;
     const int sbase = h * 8 + isel;
     const int slo = (p < 32) ? sbase : sbase + 2;
     const int shi = (p < 32) ? sbase + 4 : sbase + 6;
-    const int sh_lo = (p < 32) ? 0 : 2;
-    const int sh_hi = (p < 32) ? 4 : 6;
     const int qh_off = 128 + h * 32 + (p & 31);
-    const long long k0 = c0 / 256;
-    const long long k1 = c1 / 256;
-    const long long o0_init = swz_q((long long)h * 128 + p);
-    const long long o1_init = swz_q((long long)h * 128 + p + 64);
-    long long o0 = o0_init, o1 = o1_init;
-    for (long long k = k0; k < k1; ++k) {
-      const uint8_t* bk = base + (std::size_t)k * sizeof(BlockQ6_K);
-      const uint32_t qw = ld_u32_even(bk + h * 64 + p);
-      const uint32_t qhw = ld_u32_even(bk + qh_off);
-      const int8_t* sc = reinterpret_cast<const int8_t*>(bk + 192);
-      const float d = half_at(bk + 208);
-      const float dl = d * (float)sc[slo];
-      const float dh = d * (float)sc[shi];
-      const int ql0 = (int)(qw & 0xFFu), ql1 = (int)((qw >> 8) & 0xFFu);
-      const int ql2 = (int)((qw >> 16) & 0xFFu), ql3 = (int)((qw >> 24) & 0xFFu);
-      const int qh0 = (int)(qhw & 0xFFu), qh1 = (int)((qhw >> 8) & 0xFFu);
-      const int qh2 = (int)((qhw >> 16) & 0xFFu), qh3 = (int)((qhw >> 24) & 0xFFu);
-      const float wv0 = dl * (float)(((ql0 & 0x0F) | (((qh0 >> sh_lo) & 3) << 4)) - 32);
-      const float wv1 = dl * (float)(((ql1 & 0x0F) | (((qh1 >> sh_lo) & 3) << 4)) - 32);
-      const float wv2 = dl * (float)(((ql2 & 0x0F) | (((qh2 >> sh_lo) & 3) << 4)) - 32);
-      const float wv3 = dl * (float)(((ql3 & 0x0F) | (((qh3 >> sh_lo) & 3) << 4)) - 32);
-      const float wv4 = dh * (float)(((ql0 >> 4) | (((qh0 >> sh_hi) & 3) << 4)) - 32);
-      const float wv5 = dh * (float)(((ql1 >> 4) | (((qh1 >> sh_hi) & 3) << 4)) - 32);
-      const float wv6 = dh * (float)(((ql2 >> 4) | (((qh2 >> sh_hi) & 3) << 4)) - 32);
-      const float wv7 = dh * (float)(((ql3 >> 4) | (((qh3 >> sh_hi) & 3) << 4)) - 32);
-      QT_ACCUM_TILE(wv0, wv1, wv2, wv3, wv4, wv5, wv6, wv7, o0, o1);
-      o0 += 64;
-      o1 += 64;
-    }
+    const int8_t* sc = reinterpret_cast<const int8_t*>(bk + 192);
+    Raw r;
+    r.qw = ld_u32_even(bk + h * 64 + p);
+    r.qhw = ld_u32_even(bk + qh_off);
+    r.slo = (int)sc[slo];
+    r.shi = (int)sc[shi];
+    r.d = ld_u16(bk + 208);
+    return r;
+  }
+  static __device__ __forceinline__ void decode(const Raw& r, int lane, float (&wv)[8]) {
+    const int p = (lane & 15) * 4;
+    // ((qh>>sh)&3)<<4 的字节并行重排：lo(sh=0/2) → (qh << (4-sh)) & 0x30/字节；
+    // hi(sh=4/6) → (qh >> (sh-4)) & 0x30/字节（每字节内位段不跨字节污染）。
+    const int shl_lo = (p < 32) ? 4 : 2;
+    const int shr_hi = (p < 32) ? 0 : 2;
+    const float d = pt10_half_to_float((uint16_t)r.d);
+    const float dl = d * (float)r.slo;
+    const float dh = d * (float)r.shi;
+    const uint32_t lo_qh = (r.qhw << shl_lo) & 0x30303030u;
+    const uint32_t hi_qh = (r.qhw >> shr_hi) & 0x30303030u;
+    const uint32_t lo_v = (r.qw & 0x0F0F0F0Fu) | lo_qh;
+    const uint32_t hi_v = ((r.qw >> 4) & 0x0F0F0F0Fu) | hi_qh;
+    wv[0] = dl * (float)((int)(lo_v & 0x3Fu) - 32);
+    wv[1] = dl * (float)((int)((lo_v >> 8) & 0x3Fu) - 32);
+    wv[2] = dl * (float)((int)((lo_v >> 16) & 0x3Fu) - 32);
+    wv[3] = dl * (float)((int)((lo_v >> 24) & 0x3Fu) - 32);
+    wv[4] = dh * (float)((int)(hi_v & 0x3Fu) - 32);
+    wv[5] = dh * (float)((int)((hi_v >> 8) & 0x3Fu) - 32);
+    wv[6] = dh * (float)((int)((hi_v >> 16) & 0x3Fu) - 32);
+    wv[7] = dh * (float)((int)((hi_v >> 24) & 0x3Fu) - 32);
   }
 };
 
-#undef QT_ACCUM_TILE
-
 template <DType DT, int T, bool Full>
-__global__ __launch_bounds__(kMultiThreads) void gemv_quant_multi_kernel(
+__global__ __launch_bounds__(kQuantThreads) void gemv_quant_multi_kernel(
     const void* __restrict__ w, const float* __restrict__ x, long long rows, long long cols,
-    long long m, float* __restrict__ y, long long tile_base, long long tok_tiles) {
+    long long m, float* __restrict__ y, long long tile_base, long long tok_tiles,
+    int group_tiles) {
+  using QT = QuantTile<DT, T>;
+  constexpr int Rw = kQuantRowsPerWarp;
+  using Raw = typename QT::Raw;
   __shared__ __align__(16) float xs[T * kQuantChunk];
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
-  const long long row_blocks = (rows + kMultiWarps - 1) / kMultiWarps;
-  const long long rb = (long long)blockIdx.x % row_blocks;
-  const long long tb = tile_base + (long long)blockIdx.x / row_blocks;
-  const long long row = rb * kMultiWarps + warp;
-  const long long t0 = tb * T;
-  if (!Full && t0 >= m) return;
-  const int nt = Full ? T : (int)((m - t0) < T ? (m - t0) : T);
-  const bool active = row < rows;
+  const long long row_blocks = (rows + kQuantRowsPerBlock - 1) / kQuantRowsPerBlock;
+  // L2 分组序：外层按 token-tile 分组（组内 X 子集 ≤ 2.5 MiB、跨组内全部 row-block 复用
+  // 留在 L2），组内 rb 外层、tile 内层（同一 row-block 的 kQuantRowsPerBlock 行权重连续被组内各 tile 复用）。
+  const long long gt = (long long)group_tiles;
+  const long long group_blocks = row_blocks * gt;
+  const long long gidx = (long long)blockIdx.x / group_blocks;
+  const long long grem = (long long)blockIdx.x - gidx * group_blocks;
+  const long long start_tile = gidx * gt;
+  const int size_g = (int)((tok_tiles - start_tile) < gt ? (tok_tiles - start_tile) : gt);
+  const long long rb = grem / size_g;
+  const long long tb = tile_base + start_tile + (grem - rb * size_g);
+  const long long row0 = rb * kQuantRowsPerBlock + warp * Rw;
+  const long long t0l = tb * T;
+  if (!Full && t0l >= m) return;
+  const int t0 = (int)t0l;
+  const int nt = Full ? T : (int)((m - t0l) < T ? (m - t0l) : T);
   const std::size_t block_bytes = gguf_block_bytes(DT);
   const long long block_elems = gguf_block_elements(DT);
   const std::size_t row_bytes = (std::size_t)(cols / block_elems) * block_bytes;
-  const void* wrow =
-      active ? (reinterpret_cast<const uint8_t*>(w) + (std::size_t)row * row_bytes) : nullptr;
-  float a[T][8];
+  const uint8_t* wbase = reinterpret_cast<const uint8_t*>(w);
+  // 每 warp Rw 行；越界行复用 row 0 的权重指针（结果不写回），避免热循环分支。
+  const uint8_t* roww[Rw];
 #pragma unroll
-  for (int t = 0; t < T; ++t) {
-#pragma unroll
-    for (int k = 0; k < 8; ++k) a[t][k] = 0.f;
+  for (int r = 0; r < Rw; ++r) {
+    const long long rr = (row0 + r < rows) ? (row0 + r) : 0;
+    roww[r] = wbase + (std::size_t)rr * row_bytes;
   }
+  float a[T][Rw][8];
+#pragma unroll
+  for (int t = 0; t < T; ++t)
+#pragma unroll
+    for (int r = 0; r < Rw; ++r)
+#pragma unroll
+      for (int k = 0; k < 8; ++k) a[t][r][k] = 0.f;
   const float4* xs4 = reinterpret_cast<const float4*>(xs);
+  const float4* xq = reinterpret_cast<const float4*>(x);
+  const int colsq = (int)(cols >> 2);
+  const bool warp_active = row0 < rows;
   for (long long c0 = 0; c0 < cols; c0 += kQuantChunk) {
-    const long long chunk = (cols - c0) < kQuantChunk ? (cols - c0) : kQuantChunk;
-    const long long cq = chunk >> 2;  // chunk 是块元素数倍数（>=32），必为 4 的倍数
-    if (chunk == kQuantChunk) {
-      constexpr int kShift = (kQuantChunk == 1024) ? 8 : 7;
-      constexpr long long kCq = kQuantChunk >> 2;
-      for (long long i = tid; i < (long long)nt * kCq; i += kMultiThreads) {
-        const int t = (int)(i >> kShift);
-        const long long q = i & (kCq - 1);
-        const float4 v = *reinterpret_cast<const float4*>(x + (t0 + t) * cols + c0 + (q << 2));
-        float* d = xs + t * kQuantChunk + (swz_q(q << 2) << 2);
-        d[0] = v.x;
-        d[1] = v.y;
-        d[2] = v.z;
-        d[3] = v.w;
+    const int chunk = (int)((cols - c0) < kQuantChunk ? (cols - c0) : kQuantChunk);
+    const int c0q = (int)(c0 >> 2);
+    if (Full && chunk == kQuantChunk) {
+      constexpr int kLoads = (T * (kQuantChunk / 4)) / kQuantThreads;
+#pragma unroll
+      for (int k = 0; k < kLoads; ++k) {
+        const int i = tid + k * kQuantThreads;
+        const int t = i >> 8;  // kQuantChunk/4 = 256 float4 per token
+        const int q = i & (kQuantChunk / 4 - 1);
+        const float4 v = xq[(long long)(t0 + t) * colsq + c0q + q];
+        *reinterpret_cast<float4*>(xs + t * kQuantChunk + (swz_q_i(q << 2) << 2)) = v;
       }
     } else {
-      for (long long i = tid; i < (long long)nt * cq; i += kMultiThreads) {
-        const int t = (int)(i / cq);
-        const long long q = i - (long long)t * cq;
-        const float4 v = *reinterpret_cast<const float4*>(x + (t0 + t) * cols + c0 + (q << 2));
-        float* d = xs + t * kQuantChunk + (swz_q(q << 2) << 2);
-        d[0] = v.x;
-        d[1] = v.y;
-        d[2] = v.z;
-        d[3] = v.w;
+      const int nq = chunk >> 2;
+      for (int i = tid; i < nt * nq; i += kQuantThreads) {
+        const int t = i / nq;
+        const int q = i - t * nq;
+        const float4 v = xq[(long long)(t0 + t) * colsq + c0q + q];
+        *reinterpret_cast<float4*>(xs + t * kQuantChunk + (swz_q_i(q << 2) << 2)) = v;
       }
     }
     __syncthreads();
-    if (active) {
-      QuantTile<DT, T>::template dot_chunk<Full>(wrow, c0, c0 + chunk, xs4, nt, lane, a);
+    if (warp_active) {
+      int o0 = QT::o0_init(lane);
+      int o1 = QT::o1_init(lane);
+      if (chunk == kQuantChunk) {
+        const int ib = QT::base_index(c0);
+        Raw cur[Rw];
+#pragma unroll
+        for (int r = 0; r < Rw; ++r)
+          cur[r] = QT::load(roww[r], QT::lane_index(ib, 0, lane), lane);
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+          float wv[Rw][8];
+#pragma unroll
+          for (int r = 0; r < Rw; ++r) QT::decode(cur[r], lane, wv[r]);
+          if (it < 3) {
+#pragma unroll
+            for (int r = 0; r < Rw; ++r)
+              cur[r] = QT::load(roww[r], QT::lane_index(ib, it + 1, lane), lane);
+          }
+          batch_accum_rows<T, Rw, Full>(wv, xs4, o0, o1, nt, a);
+          o0 += 64;
+          o1 += 64;
+        }
+      } else {
+        const int ib0 = QT::base_index(c0);
+        const int ib1 = QT::base_index(c0 + chunk);
+        for (int ib = ib0; ib < ib1; ib += QT::kStep) {
+          const int idx = QT::lane_index(ib, 0, lane);
+          if (QT::kGuard) {
+            if (idx >= ib1) continue;
+          }
+          float wv[Rw][8];
+#pragma unroll
+          for (int r = 0; r < Rw; ++r) {
+            const Raw raw = QT::load(roww[r], idx, lane);
+            QT::decode(raw, lane, wv[r]);
+          }
+          batch_accum_rows<T, Rw, Full>(wv, xs4, o0, o1, nt, a);
+          o0 += 64;
+          o1 += 64;
+        }
+      }
     }
     __syncthreads();
   }
-  if (active) {
+  if (warp_active) {
 #pragma unroll
     for (int t = 0; t < T; ++t) {
       if (Full || t < nt) {
-        const float v = warp_reduce_sum(tile_finalize(a[t]));
-        if (lane == 0) y[(t0 + t) * rows + row] = v;
+#pragma unroll
+        for (int r = 0; r < Rw; ++r) {
+          if (row0 + r < rows) {
+            const float v = warp_reduce_sum(tile_finalize(a[t][r]));
+            if (lane == 0) y[(long long)(t0 + t) * rows + (row0 + r)] = v;
+          }
+        }
       }
     }
   }
 }
 
-// full-tile 内核（无 per-token 分支、无 64-bit 除法）+ 可选尾部 1 个 token tile（Full=false）。
+// full-tile 内核（无 per-token 分支）+ 可选尾部 1 个 token tile（Full=false）。
 template <DType DT>
 void launch_quant_multi_dt(const void* w, long long rows, long long cols, const float* x,
                            long long m, float* y, cudaStream_t s) {
   constexpr int T = kQuantTile;
-  const long long row_blocks = (rows + kMultiWarps - 1) / kMultiWarps;
+  const long long row_blocks = (rows + kQuantRowsPerBlock - 1) / kQuantRowsPerBlock;
   const long long full_tiles = m / T;
   const long long rem = m - full_tiles * T;
   if (full_tiles > 0) {
     const unsigned long long grid = (unsigned long long)row_blocks * (unsigned long long)full_tiles;
-    gemv_quant_multi_kernel<DT, T, true><<<(unsigned)grid, kMultiThreads, 0, s>>>(
-        w, x, rows, cols, m, y, 0, full_tiles);
+    const int gt = choose_group_tiles(T, cols, full_tiles);
+    gemv_quant_multi_kernel<DT, T, true><<<(unsigned)grid, kQuantThreads, 0, s>>>(
+        w, x, rows, cols, m, y, 0, full_tiles, gt);
   }
   if (rem > 0) {
-    gemv_quant_multi_kernel<DT, T, false><<<(unsigned)row_blocks, kMultiThreads, 0, s>>>(
-        w, x, rows, cols, m, y, full_tiles, 1);
+    gemv_quant_multi_kernel<DT, T, false><<<(unsigned)row_blocks, kQuantThreads, 0, s>>>(
+        w, x, rows, cols, m, y, full_tiles, 1, 1);
   }
 }
 
@@ -821,17 +1054,18 @@ void gpu_gemv_f32_multi(const float* W, std::int64_t rows, std::int64_t cols, co
   if (m == 0) return;
   cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
   constexpr int T = kF32Tile;
-  const long long row_blocks = ((long long)rows + kMultiWarps - 1) / kMultiWarps;
+  const long long row_blocks = ((long long)rows + kF32RowsPerBlock - 1) / kF32RowsPerBlock;
   const long long full_tiles = (long long)m / T;
   const long long rem = (long long)m - full_tiles * T;
   if (full_tiles > 0) {
     const unsigned long long grid = (unsigned long long)row_blocks * (unsigned long long)full_tiles;
-    gemv_f32_multi_kernel<T, true><<<(unsigned)grid, kMultiThreads, 0, s>>>(
-        W, X, (long long)rows, (long long)cols, (long long)m, Y, 0, full_tiles);
+    const int gt = choose_group_tiles(T, (long long)cols, full_tiles);
+    gemv_f32_multi_kernel<T, true><<<(unsigned)grid, kF32Threads, 0, s>>>(
+        W, X, (long long)rows, (long long)cols, (long long)m, Y, 0, full_tiles, gt);
   }
   if (rem > 0) {
-    gemv_f32_multi_kernel<T, false><<<(unsigned)row_blocks, kMultiThreads, 0, s>>>(
-        W, X, (long long)rows, (long long)cols, (long long)m, Y, full_tiles, 1);
+    gemv_f32_multi_kernel<T, false><<<(unsigned)row_blocks, kF32Threads, 0, s>>>(
+        W, X, (long long)rows, (long long)cols, (long long)m, Y, full_tiles, 1, 1);
   }
   ck(cudaGetLastError(), "gpu_gemv_f32_multi launch");
 }

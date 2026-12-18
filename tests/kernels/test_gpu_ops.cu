@@ -3028,7 +3028,7 @@ void test_moe_batch_gemv_f32_multi() {
     std::int64_t rows, cols;
   };
   const Shape shapes[] = {{9, 13}, {17, 64}, {512, 2048}, {2048, 512}};
-  const int ms[] = {0, 1, 7, 8, 9, 63};
+  const int ms[] = {0, 1, 4, 5, 6, 7, 8, 9, 10, 11, 16, 32, 63, 64, 128, 256};
   float* dummy = nullptr;
   cuda_check(cudaMalloc(&dummy, 64 * sizeof(float)), "alloc dummy");
   cuda_check(cudaMemset(dummy, 0, 64 * sizeof(float)), "zero dummy");
@@ -3071,7 +3071,7 @@ void test_moe_batch_gemv_f32_multi() {
     }
     cudaFree(dW);
   }
-  std::printf("  gpu_gemv_f32_multi: m={0,1,7,8,9,63} x 4 shapes bitwise vs per-token gemv_f32 OK\n");
+  std::printf("  gpu_gemv_f32_multi: m={0,1,4,5,6,7,8,9,10,11,16,32,63,64,128,256} x 4 shapes bitwise vs per-token gemv_f32 OK\n");
   CHECK(throws_code([&] { gpu_gemv_f32_multi(dummy, 0, 4, dummy, 1, dummy); },
                     Error::Code::InvalidArgument),
         "gemv_f32_multi rows=0 should throw InvalidArgument");
@@ -3103,7 +3103,7 @@ void test_moe_batch_gemv_quant_multi() {
     std::int64_t rows, cols;
   };
   const Shape shapes[] = {{7, 256}, {512, 2048}, {2048, 512}};
-  const int ms[] = {0, 1, 7, 8, 9, 63};
+  const int ms[] = {0, 1, 4, 5, 6, 7, 8, 9, 10, 11, 16, 32, 63, 64, 128, 256};
   for (DType dt : dts) {
     const std::size_t bb = gemv_block_bytes(dt);
     const std::int64_t be = gemv_block_elements(dt);
@@ -3163,7 +3163,7 @@ void test_moe_batch_gemv_quant_multi() {
     }
     CHECK(total_mism == 0, "gpu_gemv_quant_multi %s not bitwise (mismatch=%zu)", dt_label(dt),
           total_mism);
-    std::printf("  gpu_gemv_quant_multi %-6s m={0,1,7,8,9,63} x 3 shapes: bitwise_mismatch=%zu "
+    std::printf("  gpu_gemv_quant_multi %-6s m={0,1,4,5,6,7,8,9,10,11,16,32,63,64,128,256} x 3 shapes: bitwise_mismatch=%zu "
                 "max_abs=%.3e max_rel=%.3e norm_rel=%.3e\n",
                 dt_label(dt), total_mism, worst_abs, worst_rel, worst_norm);
   }
