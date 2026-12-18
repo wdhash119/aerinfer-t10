@@ -24,6 +24,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -655,6 +656,40 @@ void test_synthetic_ple() {
   CHECK(cs.ple.initialized && cs.ple.layers.size() == 1 && ngram_cpu_eq,
         "CPU(PLE) state/PLe context mismatch");
 
+  // M8-2（T-37）：PLE 模式下强制批处理 vs 旧逐 token 路径对拍（{1,2,3} 强制 batch=1）。
+  {
+    env.set("PT10_GPU_PLE", "1");
+    env.set("PT10_GPU_MOE_BATCH", "0");
+    GpuModelState sb0;
+    init_synth_state(p, g, sb0);
+    std::vector<float> hb0, lb0;
+    gpu_forward_hc(g, p, weights, {1, 2, 3}, sb0, &hb0, &lb0);
+    env.set("PT10_GPU_MOE_BATCH", "1");
+    gpu_moe_batch_reset_stats();
+    GpuModelState sb1;
+    init_synth_state(p, g, sb1);
+    std::vector<float> hb1, lb1;
+    gpu_forward_hc(g, p, weights, {1, 2, 3}, sb1, &hb1, &lb1);
+    const GpuMoeBatchInfo bi = gpu_moe_batch_info();
+    const double bl = max_abs_diff(lb0, lb1);
+    const double bh = max_abs_diff(hb0, hb1);
+    double bhist = 0.0;
+    bool bngram_eq = false;
+    if (sb0.ple.layers.size() == 1 && sb1.ple.layers.size() == 1) {
+      bhist = max_abs_diff(sb0.ple.layers[0].history, sb1.ple.layers[0].history);
+      bngram_eq = sb0.ple.layers[0].ngram_previous == sb1.ple.layers[0].ngram_previous;
+    }
+    std::printf("[synthetic-ple] batch on vs off: logits=%.3e hidden=%.3e history=%.3e "
+                "ngram_eq=%d batch_layers=%llu\n",
+                bl, bh, bhist, bngram_eq ? 1 : 0, (unsigned long long)bi.batch_layers);
+    CHECK(bi.batch_layers == p.n_layers,
+          "PLE batch layers=%llu expected=%u", (unsigned long long)bi.batch_layers, p.n_layers);
+    CHECK(bl <= 1e-5 && bh <= 1e-5 && bhist <= 1e-5,
+          "PLE batch vs old diverge: logits=%.3e hidden=%.3e history=%.3e", bl, bh, bhist);
+    CHECK(bngram_eq, "PLE batch ngram context differs");
+    env.unset("PT10_GPU_MOE_BATCH");
+  }
+
   std::error_code ec;
   std::filesystem::remove(table_path, ec);
   if (g_fail == fail_before) {
@@ -1098,6 +1133,454 @@ void test_synthetic_expert_cache() {
   CHECK(cb.slab_bytes <= cb.budget_bytes, "ecache eviction slab=%zu budget=%zu", cb.slab_bytes,
         cb.budget_bytes);
   CHECK(bl <= 1e-5 && bh <= 1e-5, "ecache eviction diverge: logits=%.3e hidden=%.3e", bl, bh);
+}
+
+// ---------------------------------------------------------------------------
+// M8-2（T-37）：MoE/FFN 预填批处理（PT10_GPU_MOE_BATCH）合成对拍。
+//   * 强制 batch=1 vs 强制 0（旧逐 token）：{1,2,3}、长序列（>=阈值 8，含 QSA 稀疏 20 token）、
+//     单 token 强制批处理、多步跨调用、单专家全 token 聚集、expert cache 禁用回退、dense FFN；
+//   * auto（未设）：ntok<8 走旧路径、ntok>=8 走批处理；
+//   * 统计：batch 层 route_syncs 降为每层 1 次（old_route_syncs 与 batch_layers 可查）。
+// ---------------------------------------------------------------------------
+double synth_state_diff(const arch::Profile& p, const GpuModelGeom& g, const GpuModelState& a,
+                        const GpuModelState& b) {
+  double m = 0.0;
+  auto upd = [&](const std::vector<float>& x, const std::vector<float>& y) {
+    if (x.size() != y.size()) {
+      m = 1e30;
+      return;
+    }
+    m = std::max(m, max_abs_diff(x, y));
+  };
+  for (std::uint32_t l = 0; l < p.n_layers; ++l) {
+    if (g.layer_full[l]) {
+      upd(a.full[l].keys, b.full[l].keys);
+      upd(a.full[l].values, b.full[l].values);
+      upd(a.full[l].indexer_keys, b.full[l].indexer_keys);
+    } else {
+      upd(a.gdn[l].conv_hist, b.gdn[l].conv_hist);
+      upd(a.gdn[l].ssm, b.gdn[l].ssm);
+    }
+  }
+  return m;
+}
+
+/// 把每层 router 权重整矩阵置零：所有 expert logit = 0 → softmax 均匀、稳定排序按 expert 升序
+/// 打破平局 → top-1 路由时每个 token 都选 expert 0（与其输入符号无关的确定性单专家聚集）。
+class ZeroRouterWeights final : public WeightTable {
+ public:
+  ZeroRouterWeights(std::uint64_t seed, const arch::Profile& p, const arch::ArchAdapter& ad)
+      : base_(seed, p, ad) {
+    for (std::uint32_t l = 0; l < p.n_layers; ++l) {
+      zero_names_.insert(ad.tensor_name(p, l, arch::TensorRole::MoeGate));
+    }
+  }
+  const Matrix* find(std::string_view tensor_name) const override {
+    if (zero_names_.find(std::string(tensor_name)) == zero_names_.end()) {
+      return base_.find(tensor_name);
+    }
+    auto it = mod_.find(std::string(tensor_name));
+    if (it != mod_.end()) return &it->second;
+    const Matrix* b = base_.find(tensor_name);
+    if (b == nullptr) return nullptr;
+    Matrix m = *b;
+    for (float& v : m.data) v = 0.0f;
+    auto res = mod_.emplace(std::string(tensor_name), std::move(m));
+    return &res.first->second;
+  }
+
+ private:
+  SyntheticWeights base_;
+  std::set<std::string, std::less<>> zero_names_;
+  mutable std::map<std::string, Matrix, std::less<>> mod_;
+};
+
+void test_synthetic_moe_batch() {
+  std::printf("[synthetic-moe-batch] MoE/FFN 预填批处理：强制 on/off 对拍 + 阈值 + 多步/边界\n");
+  arch::Profile p = default_synthetic_profile(arch::ModelKind::Qwen4ExpMoE);
+  p.hc_count = 4;
+  p.hc_lowrank = p.hidden / 8;
+  if (!p.has_hc()) return;
+  const GpuModelGeom g = gpu_model_geom(p);
+  auto adapter = arch::create_adapter(p.kind);
+  SyntheticWeights weights(31, p, *adapter);
+  std::uint32_t moe_layers = 0;
+  for (std::uint32_t l = 0; l < p.n_layers; ++l) {
+    if (g.layer_moe[l]) ++moe_layers;
+  }
+  CHECK(moe_layers == p.n_layers, "synthetic batch setup: moe_layers=%u n_layers=%u", moe_layers,
+        p.n_layers);
+
+  EnvGuard env;
+  env.save("PT10_GPU_MOE_BATCH");
+  env.save("PT10_GPU_EXPERT_CACHE_MB");
+  env.save("PT10_GPU_LAYER_CACHE_MB");
+
+  const std::vector<int> toks3 = {1, 2, 3};
+  const std::vector<int> toks12 = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+  const std::vector<int> toks20 = {1,  2,  3,  4,  5,  6,  7,  8,  9,  10,
+                                   11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
+  // 实测（M8-2，合成 F32）：logits/hidden max_abs ≤ 2.7e-7（12 token 单专家最差），
+  // GDN/KV state ≤ 5.9e-6；语义为 fp32 只差 routed 专家加权和的累加顺序（旧：路由槽位升序；
+  // 批处理：expert id 升序 scatter_add）。门取实际值 ~40×/~17× 余量，仍远严于任务目标 1e-4。
+  const double kOutTol = 1e-5;    // 批处理 vs 旧逐 token：logits/hidden 容差
+  const double kStateTol = 1e-4;  // GDN/KV 状态容差
+
+  auto run_one = [&](const arch::Profile& pp, const GpuModelGeom& gg, const WeightTable& ww,
+                     const std::vector<int>& ts, std::vector<float>& h, std::vector<float>& l) {
+    GpuModelState st;
+    init_synth_state(pp, gg, st);
+    h.clear();
+    l.clear();
+    gpu_forward_hc(gg, pp, ww, ts, st, &h, &l);
+    return st;
+  };
+
+  // ---- (a) 强制 0（旧路径）vs 强制 1（批处理）：{1,2,3}（ntok=3 < 阈值，强制走批处理）
+  env.set("PT10_GPU_MOE_BATCH", "0");
+  gpu_moe_batch_reset_stats();
+  std::vector<float> h0, l0, h1, l1;
+  const GpuModelState s0 = run_one(p, g, weights, toks3, h0, l0);
+  const GpuMoeBatchInfo i0 = gpu_moe_batch_info();
+  std::printf("[synthetic-moe-batch] force 0 {{1,2,3}}: batch_layers=%llu old_route_syncs=%llu "
+              "route_syncs=%llu expert_slices=%llu\n",
+              (unsigned long long)i0.batch_layers, (unsigned long long)i0.old_route_syncs,
+              (unsigned long long)i0.route_syncs, (unsigned long long)i0.expert_slices);
+  CHECK(i0.batch_layers == 0 && i0.dense_batch_layers == 0 && i0.batch_route_syncs == 0,
+        "batch=0 should not use batch path: layers=%llu", (unsigned long long)i0.batch_layers);
+  CHECK(i0.old_route_syncs == static_cast<std::uint64_t>(moe_layers) * toks3.size() &&
+            i0.route_syncs == i0.old_route_syncs,
+        "batch=0 route_syncs: old=%llu total=%llu expected=%zu",
+        (unsigned long long)i0.old_route_syncs, (unsigned long long)i0.route_syncs,
+        static_cast<std::size_t>(moe_layers) * toks3.size());
+
+  env.set("PT10_GPU_MOE_BATCH", "1");
+  gpu_moe_batch_reset_stats();
+  const GpuModelState s1 = run_one(p, g, weights, toks3, h1, l1);
+  const GpuMoeBatchInfo i1 = gpu_moe_batch_info();
+  {
+    const double dl = max_abs_diff(l0, l1), dh = max_abs_diff(h0, h1);
+    const double ds = synth_state_diff(p, g, s0, s1);
+    std::printf("[synthetic-moe-batch] force 1 {{1,2,3}}: batch_layers=%llu batch_tokens=%llu "
+                "batch_experts=%llu route_syncs=%llu old_route_syncs=%llu expert_slices=%llu "
+                "diff logits=%.3e hidden=%.3e state=%.3e\n",
+                (unsigned long long)i1.batch_layers, (unsigned long long)i1.batch_tokens,
+                (unsigned long long)i1.batch_experts, (unsigned long long)i1.route_syncs,
+                (unsigned long long)i1.old_route_syncs, (unsigned long long)i1.expert_slices,
+                dl, dh, ds);
+    CHECK(i1.batch_layers == moe_layers && i1.batch_route_syncs == moe_layers,
+          "batch=1 layers=%llu expected=%u", (unsigned long long)i1.batch_layers, moe_layers);
+    CHECK(i1.batch_tokens == static_cast<std::uint64_t>(moe_layers) * toks3.size(),
+          "batch=1 tokens=%llu", (unsigned long long)i1.batch_tokens);
+    CHECK(i1.old_route_syncs == 0 && i1.route_syncs == moe_layers,
+          "batch=1 route_syncs old=%llu total=%llu expected=%u",
+          (unsigned long long)i1.old_route_syncs, (unsigned long long)i1.route_syncs, moe_layers);
+    CHECK(i1.batch_experts > 0 &&
+              i1.batch_experts <= i1.batch_tokens * p.moe.experts_per_token,
+          "batch=1 experts=%llu tokens=%llu top_k=%u", (unsigned long long)i1.batch_experts,
+          (unsigned long long)i1.batch_tokens, p.moe.experts_per_token);
+    CHECK(dl <= kOutTol && dh <= kOutTol,
+          "batch vs old {{1,2,3}} diverge: logits=%.3e hidden=%.3e tol=%.1e", dl, dh, kOutTol);
+    CHECK(ds <= kStateTol, "batch vs old {{1,2,3}} state diverge: %.3e", ds);
+    CHECK(s1.position == 3 && l1.size() == l0.size() && h1.size() == h0.size(),
+          "batch=1 position/size mismatch");
+  }
+
+  // ---- (b) auto（未设 env）：ntok=3 (<8) 旧路径；ntok=12 (>=8) 批处理
+  env.unset("PT10_GPU_MOE_BATCH");
+  gpu_moe_batch_reset_stats();
+  {
+    std::vector<float> ha, la;
+    const GpuModelState sa = run_one(p, g, weights, toks3, ha, la);
+    (void)sa;
+    const GpuMoeBatchInfo ia = gpu_moe_batch_info();
+    std::printf("[synthetic-moe-batch] auto {1,2,3}: batch_layers=%llu old_route_syncs=%llu "
+                "diff-logits-vs-force0=%.3e\n",
+                (unsigned long long)ia.batch_layers, (unsigned long long)ia.old_route_syncs,
+                max_abs_diff(la, l0));
+    CHECK(ia.batch_layers == 0 && ia.dense_batch_layers == 0,
+          "auto ntok=3 should take old path: batch_layers=%llu",
+          (unsigned long long)ia.batch_layers);
+    CHECK(ia.old_route_syncs == static_cast<std::uint64_t>(moe_layers) * 3,
+          "auto ntok=3 old_route_syncs=%llu", (unsigned long long)ia.old_route_syncs);
+    CHECK(max_abs_diff(la, l0) == 0.0 && max_abs_diff(ha, h0) == 0.0,
+          "auto ntok<8 must be bitwise old path: logits=%.3e hidden=%.3e",
+          max_abs_diff(la, l0), max_abs_diff(ha, h0));
+  }
+
+  env.set("PT10_GPU_MOE_BATCH", "0");
+  std::vector<float> h12_0, l12_0;
+  const GpuModelState s12_0 = run_one(p, g, weights, toks12, h12_0, l12_0);
+  env.unset("PT10_GPU_MOE_BATCH");
+  gpu_moe_batch_reset_stats();
+  std::vector<float> h12_a, l12_a;
+  const GpuModelState s12_a = run_one(p, g, weights, toks12, h12_a, l12_a);
+  {
+    const GpuMoeBatchInfo ia = gpu_moe_batch_info();
+    const double dl = max_abs_diff(l12_0, l12_a), dh = max_abs_diff(h12_0, h12_a);
+    std::printf("[synthetic-moe-batch] auto {{1..12}}: batch_layers=%llu batch_tokens=%llu "
+                "batch_experts=%llu route_syncs=%llu (old=0) diff logits=%.3e hidden=%.3e\n",
+                (unsigned long long)ia.batch_layers, (unsigned long long)ia.batch_tokens,
+                (unsigned long long)ia.batch_experts, (unsigned long long)ia.route_syncs, dl, dh);
+    CHECK(ia.batch_layers == moe_layers && ia.batch_tokens == moe_layers * 12ull,
+          "auto ntok=12 should batch: layers=%llu tokens=%llu",
+          (unsigned long long)ia.batch_layers, (unsigned long long)ia.batch_tokens);
+    CHECK(ia.old_route_syncs == 0 && ia.route_syncs == moe_layers,
+          "auto ntok=12 route_syncs old=%llu total=%llu",
+          (unsigned long long)ia.old_route_syncs, (unsigned long long)ia.route_syncs);
+    CHECK(dl <= kOutTol && dh <= kOutTol,
+          "auto batch vs old {{1..12}} diverge: logits=%.3e hidden=%.3e", dl, dh);
+    (void)s12_0;
+    (void)s12_a;
+  }
+
+  // ---- (b2) auto 阈值边界：ntok=7 旧路径、ntok=8 批处理，且 8 token 批处理 vs 强制 0 对拍
+  {
+    const std::vector<int> toks7 = {1, 2, 3, 4, 5, 6, 7};
+    const std::vector<int> toks8 = {1, 2, 3, 4, 5, 6, 7, 8};
+    env.unset("PT10_GPU_MOE_BATCH");
+    gpu_moe_batch_reset_stats();
+    std::vector<float> h7, l7;
+    const GpuModelState s7 = run_one(p, g, weights, toks7, h7, l7);
+    (void)s7;
+    const GpuMoeBatchInfo i7 = gpu_moe_batch_info();
+    gpu_moe_batch_reset_stats();
+    std::vector<float> h8, l8;
+    const GpuModelState s8 = run_one(p, g, weights, toks8, h8, l8);
+    (void)s8;
+    const GpuMoeBatchInfo i8 = gpu_moe_batch_info();
+    env.set("PT10_GPU_MOE_BATCH", "0");
+    std::vector<float> h8_0, l8_0;
+    const GpuModelState s8_0 = run_one(p, g, weights, toks8, h8_0, l8_0);
+    const double dl = max_abs_diff(l8_0, l8), dh = max_abs_diff(h8_0, h8);
+    const double ds = synth_state_diff(p, g, s8_0, s8);
+    std::printf("[synthetic-moe-batch] auto boundary ntok=7: batch_layers=%llu old_route_syncs=%llu"
+                " | ntok=8: batch_layers=%llu batch_tokens=%llu | 8-token auto vs force0 diff "
+                "logits=%.3e hidden=%.3e state=%.3e\n",
+                (unsigned long long)i7.batch_layers, (unsigned long long)i7.old_route_syncs,
+                (unsigned long long)i8.batch_layers, (unsigned long long)i8.batch_tokens, dl, dh,
+                ds);
+    CHECK(i7.batch_layers == 0 && i7.old_route_syncs == static_cast<std::uint64_t>(moe_layers) * 7,
+          "auto ntok=7 should be old path: batch_layers=%llu old_syncs=%llu",
+          (unsigned long long)i7.batch_layers, (unsigned long long)i7.old_route_syncs);
+    CHECK(i8.batch_layers == moe_layers && i8.batch_tokens == moe_layers * 8ull &&
+              i8.old_route_syncs == 0,
+          "auto ntok=8 should batch: layers=%llu tokens=%llu old_syncs=%llu",
+          (unsigned long long)i8.batch_layers, (unsigned long long)i8.batch_tokens,
+          (unsigned long long)i8.old_route_syncs);
+    CHECK(dl <= kOutTol && dh <= kOutTol && ds <= kStateTol,
+          "auto 8-token batch vs force0 diverge: logits=%.3e hidden=%.3e state=%.3e", dl, dh, ds);
+  }
+
+  // ---- (c) 长序列含 QSA 稀疏（n_pos 20 > qsa_topk 16）：强制 1 vs 强制 0
+  env.set("PT10_GPU_MOE_BATCH", "0");
+  std::vector<float> h20_0, l20_0;
+  const GpuModelState s20_0 = run_one(p, g, weights, toks20, h20_0, l20_0);
+  gpu_moe_batch_reset_stats();
+  env.set("PT10_GPU_MOE_BATCH", "1");
+  std::vector<float> h20_1, l20_1;
+  const GpuModelState s20_1 = run_one(p, g, weights, toks20, h20_1, l20_1);
+  {
+    const GpuMoeBatchInfo ib = gpu_moe_batch_info();
+    const double dl = max_abs_diff(l20_0, l20_1), dh = max_abs_diff(h20_0, h20_1);
+    const double ds = synth_state_diff(p, g, s20_0, s20_1);
+    std::printf("[synthetic-moe-batch] force 1 vs 0 {{1..20}} QSA: batch_layers=%llu "
+                "batch_tokens=%llu batch_experts=%llu diff logits=%.3e hidden=%.3e state=%.3e\n",
+                (unsigned long long)ib.batch_layers, (unsigned long long)ib.batch_tokens,
+                (unsigned long long)ib.batch_experts, dl, dh, ds);
+    CHECK(ib.batch_layers == moe_layers && ib.batch_tokens == moe_layers * 20ull,
+          "batch 20 tokens counters layers=%llu tokens=%llu",
+          (unsigned long long)ib.batch_layers, (unsigned long long)ib.batch_tokens);
+    CHECK(dl <= kOutTol && dh <= kOutTol && ds <= kStateTol,
+          "batch 20 tokens diverge: logits=%.3e hidden=%.3e state=%.3e", dl, dh, ds);
+    CHECK(s20_1.position == 20 && l20_1.size() == p.vocab, "batch 20 position/size");
+  }
+
+  // ---- (d) 单 token 强制批处理（ntok=1，边界）：vs 旧路径
+  env.set("PT10_GPU_MOE_BATCH", "0");
+  std::vector<float> hd0, ld0;
+  const GpuModelState sd0 = run_one(p, g, weights, {4}, hd0, ld0);
+  gpu_moe_batch_reset_stats();
+  env.set("PT10_GPU_MOE_BATCH", "1");
+  std::vector<float> hd1, ld1;
+  const GpuModelState sd1 = run_one(p, g, weights, {4}, hd1, ld1);
+  {
+    const GpuMoeBatchInfo ib = gpu_moe_batch_info();
+    const double dl = max_abs_diff(ld0, ld1), dh = max_abs_diff(hd0, hd1);
+    std::printf("[synthetic-moe-batch] force 1 vs 0 ntok=1 {{4}}: batch_layers=%llu "
+                "batch_tokens=%llu route_syncs=%llu diff logits=%.3e hidden=%.3e\n",
+                (unsigned long long)ib.batch_layers, (unsigned long long)ib.batch_tokens,
+                (unsigned long long)ib.route_syncs, dl, dh);
+    CHECK(ib.batch_layers == moe_layers && ib.batch_tokens == moe_layers,
+          "batch ntok=1 counters layers=%llu tokens=%llu",
+          (unsigned long long)ib.batch_layers, (unsigned long long)ib.batch_tokens);
+    CHECK(dl <= kOutTol && dh <= kOutTol, "batch ntok=1 diverge: logits=%.3e hidden=%.3e", dl,
+          dh);
+  }
+
+  // ---- (e) 多步跨调用：{1..7} + {8..12}（强制 batch=1）vs 一次 {1..12}（强制 batch=1）
+  env.set("PT10_GPU_MOE_BATCH", "1");
+  {
+    GpuModelState sm;
+    init_synth_state(p, g, sm);
+    std::vector<float> hm, lm;  // 第一条后中间值
+    gpu_forward_hc(g, p, weights, {1, 2, 3, 4, 5, 6, 7}, sm, &hm, &lm);
+    CHECK(sm.position == 7, "batch multistep position after 7 tokens=%u", sm.position);
+    std::vector<float> hm2, lm2;
+    gpu_forward_hc(g, p, weights, {8, 9, 10, 11, 12}, sm, &hm2, &lm2);
+    // 参考：一次 12-token 批处理（上面 auto 已得 l12_a/h12_a，但那是 auto；重新强制 1 跑一次保证同条件）
+    std::vector<float> hr, lr;
+    GpuModelState sr = run_one(p, g, weights, toks12, hr, lr);
+    const double dl = max_abs_diff(lm2, lr), dh = max_abs_diff(hm2, hr);
+    const double ds = synth_state_diff(p, g, sm, sr);
+    std::printf("[synthetic-moe-batch] multistep 7+5 vs 12 (batch=1): diff logits=%.3e hidden=%.3e "
+                "state=%.3e pos=%u\n", dl, dh, ds, sm.position);
+    CHECK(sm.position == 12, "batch multistep final position=%u", sm.position);
+    CHECK(dl <= kOutTol && dh <= kOutTol && ds <= kStateTol,
+          "batch multistep 7+5 diverge: logits=%.3e hidden=%.3e state=%.3e", dl, dh, ds);
+    // 跨阈值续 decode：12 token 批处理后 {13}（forced=1 ntok=1）应与强制 0 一致
+    env.set("PT10_GPU_MOE_BATCH", "0");
+    GpuModelState sref = sr;
+    std::vector<float> href, lref;
+    gpu_forward_hc(g, p, weights, {13}, sref, &href, &lref);
+    env.set("PT10_GPU_MOE_BATCH", "1");
+    std::vector<float> hb, lb;
+    gpu_forward_hc(g, p, weights, {13}, sr, &hb, &lb);
+    const double d13l = max_abs_diff(lref, lb), d13h = max_abs_diff(href, hb);
+    std::printf("[synthetic-moe-batch] decode after batch {{13}} batch=1 vs 0: logits=%.3e "
+                "hidden=%.3e\n", d13l, d13h);
+    CHECK(d13l <= kOutTol && d13h <= kOutTol,
+          "batch decode after batch diverge: logits=%.3e hidden=%.3e", d13l, d13h);
+  }
+
+  // ---- (f0) 覆盖变体（top_k / 分组 / renorm 组合，含 top_k=8 无分组与 top_k=5+分组全槽位有效）
+  {
+    struct Var { const char* name; std::uint32_t topk; std::uint32_t ng; std::uint32_t tg; bool ren; };
+    const Var vars[] = {{"topk8-nogroup", 8, 0, 0, true},
+                        {"topk5-g2", 5, 2, 1, true},
+                        {"topk8-g2-noren", 8, 2, 1, false},
+                        {"topk2-g2", 2, 2, 1, true}};
+    for (const Var& v : vars) {
+      arch::Profile pv = p;
+      pv.moe.experts_per_token = v.topk;
+      pv.moe.n_group = v.ng;
+      pv.moe.topk_group = v.tg;
+      pv.moe.renormalize = v.ren;
+      const GpuModelGeom gv = gpu_model_geom(pv);
+      env.set("PT10_GPU_MOE_BATCH", "0");
+      std::vector<float> hv0, lv0;
+      const GpuModelState sv0 = run_one(pv, gv, weights, toks12, hv0, lv0);
+      env.set("PT10_GPU_MOE_BATCH", "1");
+      std::vector<float> hv1, lv1;
+      const GpuModelState sv1 = run_one(pv, gv, weights, toks12, hv1, lv1);
+      const double dl = max_abs_diff(lv0, lv1), dh = max_abs_diff(hv0, hv1);
+      const double ds = synth_state_diff(pv, gv, sv0, sv1);
+      std::printf("[synthetic-moe-batch] variant %s: diff logits=%.3e hidden=%.3e state=%.3e\n",
+                  v.name, dl, dh, ds);
+      CHECK(dl <= kOutTol && dh <= kOutTol && ds <= kStateTol,
+            "variant %s batch diverge: logits=%.3e hidden=%.3e state=%.3e", v.name, dl, dh, ds);
+    }
+  }
+
+  // ---- (f) 单专家全 token 聚集（router 置零 → 平局按 expert 升序 → top-1 全选 expert 0）：强制 1 vs 0
+  {
+    arch::Profile pb = p;
+    pb.moe.experts_per_token = 1;
+    pb.moe.n_group = 0;
+    pb.moe.topk_group = 0;
+    pb.moe.renormalize = false;
+    const GpuModelGeom gb = gpu_model_geom(pb);
+    ZeroRouterWeights wb(37, pb, *adapter);
+    // 关层权重缓存确保本用例读的是 ZeroRouterWeights（与 wcache 用例 (a) 同法；router 本身
+    // 每层走 load_weight 不经层缓存，此设置主要隔离其它层权重）。
+    env.set("PT10_GPU_LAYER_CACHE_MB", "0");
+    env.set("PT10_GPU_MOE_BATCH", "0");
+    std::vector<float> hb0, lb0;
+    const GpuModelState sb0 = run_one(pb, gb, wb, toks12, hb0, lb0);
+    gpu_moe_batch_reset_stats();
+    env.set("PT10_GPU_MOE_BATCH", "1");
+    std::vector<float> hb1, lb1;
+    const GpuModelState sb1 = run_one(pb, gb, wb, toks12, hb1, lb1);
+    const GpuMoeBatchInfo ib = gpu_moe_batch_info();
+    const double dl = max_abs_diff(lb0, lb1), dh = max_abs_diff(hb0, hb1);
+    const double ds = synth_state_diff(pb, gb, sb0, sb1);
+    std::printf("[synthetic-moe-batch] single-expert top-1 {{1..12}}: batch_layers=%llu "
+                "batch_experts=%llu (expect %u) diff logits=%.3e hidden=%.3e state=%.3e\n",
+                (unsigned long long)ib.batch_layers, (unsigned long long)ib.batch_experts,
+                moe_layers, dl, dh, ds);
+    CHECK(ib.batch_layers == moe_layers, "single-expert batch layers=%llu",
+          (unsigned long long)ib.batch_layers);
+    CHECK(ib.batch_experts == moe_layers,
+          "single-expert should have 1 nonempty expert/layer: got %llu expected %u",
+          (unsigned long long)ib.batch_experts, moe_layers);
+    CHECK(dl <= kOutTol && dh <= kOutTol && ds <= kStateTol,
+          "single-expert batch diverge: logits=%.3e hidden=%.3e state=%.3e", dl, dh, ds);
+    env.unset("PT10_GPU_LAYER_CACHE_MB");
+  }
+
+  // ---- (g) expert cache 禁用回退（PT10_GPU_EXPERT_CACHE_MB=0）与默认缓存结果一致
+  {
+    env.set("PT10_GPU_EXPERT_CACHE_MB", "0");
+    env.set("PT10_GPU_MOE_BATCH", "1");
+    std::vector<float> hc, lc;
+    const GpuModelState sc = run_one(p, g, weights, toks12, hc, lc);
+    env.unset("PT10_GPU_EXPERT_CACHE_MB");
+    const double dl = max_abs_diff(lc, l12_a), dh = max_abs_diff(hc, h12_a);
+    const double ds = synth_state_diff(p, g, sc, s12_a);
+    std::printf("[synthetic-moe-batch] expert-cache-off batch {{1..12}} vs default: "
+                "diff logits=%.3e hidden=%.3e state=%.3e\n", dl, dh, ds);
+    CHECK(dl <= 1e-6 && dh <= 1e-6 && ds <= 1e-6,
+          "expert cache off changes batch numerics: logits=%.3e hidden=%.3e state=%.3e", dl, dh, ds);
+  }
+
+  // ---- (h) dense FFN 层批处理（Qwen4Dense，auto ntok=12>=8）：on vs 强制 0
+  {
+    arch::Profile pd = default_synthetic_profile(arch::ModelKind::Qwen4Dense);
+    pd.hc_count = 4;
+    pd.hc_lowrank = pd.hidden / 8;
+    const GpuModelGeom gd = gpu_model_geom(pd);
+    auto ad2 = arch::create_adapter(pd.kind);
+    SyntheticWeights wd(41, pd, *ad2);
+    env.set("PT10_GPU_MOE_BATCH", "0");
+    std::vector<float> hd_0, ld_0;
+    const GpuModelState sd_0 = run_one(pd, gd, wd, toks12, hd_0, ld_0);
+    env.unset("PT10_GPU_MOE_BATCH");
+    gpu_moe_batch_reset_stats();
+    std::vector<float> hd_a, ld_a;
+    const GpuModelState sd_a = run_one(pd, gd, wd, toks12, hd_a, ld_a);
+    const GpuMoeBatchInfo id = gpu_moe_batch_info();
+    const double dl = max_abs_diff(ld_0, ld_a), dh = max_abs_diff(hd_0, hd_a);
+    const double ds = synth_state_diff(pd, gd, sd_0, sd_a);
+    std::printf("[synthetic-moe-batch] dense auto {{1..12}}: batch_layers=%llu dense_batch_layers=%llu "
+                "route_syncs=%llu diff logits=%.3e hidden=%.3e state=%.3e\n",
+                (unsigned long long)id.batch_layers, (unsigned long long)id.dense_batch_layers,
+                (unsigned long long)id.route_syncs, dl, dh, ds);
+    CHECK(id.batch_layers == 0 && id.dense_batch_layers == pd.n_layers && id.route_syncs == 0,
+          "dense batch counters: layers=%llu dense=%llu syncs=%llu",
+          (unsigned long long)id.batch_layers, (unsigned long long)id.dense_batch_layers,
+          (unsigned long long)id.route_syncs);
+    CHECK(dl <= kOutTol && dh <= kOutTol && ds <= kStateTol,
+          "dense batch diverge: logits=%.3e hidden=%.3e state=%.3e", dl, dh, ds);
+  }
+
+  // ---- (i) 空 token：不改状态、不计批处理统计
+  {
+    env.set("PT10_GPU_MOE_BATCH", "1");
+    GpuModelState se;
+    init_synth_state(p, g, se);
+    const std::uint32_t pos0 = se.position;
+    gpu_moe_batch_reset_stats();
+    std::vector<float> he, le;
+    gpu_forward_hc(g, p, weights, {}, se, &he, &le);
+    const GpuMoeBatchInfo ie = gpu_moe_batch_info();
+    std::printf("[synthetic-moe-batch] empty tokens: pos=%u batch_layers=%llu\n", se.position,
+                (unsigned long long)ie.batch_layers);
+    CHECK(se.position == pos0 && ie.batch_layers == 0 && ie.route_syncs == 0,
+          "empty tokens changed state/stats: pos=%u batch_layers=%llu", se.position,
+          (unsigned long long)ie.batch_layers);
+  }
+
+  env.unset("PT10_GPU_MOE_BATCH");
 }
 
 // 隐藏 lm_head 的权重视图：用于强制 finish() 失败，验证 position/host 状态回滚。
@@ -1807,6 +2290,7 @@ int main() {
   test_synthetic_ple();
   test_synthetic_weight_cache();
   test_synthetic_expert_cache();
+  test_synthetic_moe_batch();
   test_synthetic_qsa_sparse();
   test_synthetic_dense_ffn();
   test_synthetic_state_cache_edges();

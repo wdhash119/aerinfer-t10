@@ -16,6 +16,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 #include "gpu_model.hpp"
@@ -75,5 +76,24 @@ struct GpuExpertCacheInfo {
 
 GpuExpertCacheInfo gpu_expert_cache_info();
 void gpu_expert_cache_reset_stats();
+
+/// M8-2（T-37）MoE/FFN 预填批处理只读统计（PT10_GPU_MOE_BATCH）。
+/// 进程级累计计数器：每次 gpu_forward_hc 成功返回后把本次调用的计数累加进来；
+/// gpu_moe_batch_reset_stats() 只清计数（不影响缓存/权重）。
+/// route_syncs = old_route_syncs + batch_route_syncs；旧逐 token 路径每 (MoE 层, token)
+/// 一次 D2H+sync，批处理路径每 MoE 层一次 D2H+sync（batch_route_syncs = batch_layers）。
+struct GpuMoeBatchInfo {
+  std::uint64_t batch_layers = 0;        ///< 走批处理的 MoE 层次数
+  std::uint64_t dense_batch_layers = 0;  ///< 走批处理的 dense FFN 层次数
+  std::uint64_t batch_tokens = 0;        ///< 批处理 MoE 层累计 token 数（每层 +ntok）
+  std::uint64_t batch_experts = 0;       ///< 批处理 MoE 层累计非空 routed 专家段数
+  std::uint64_t batch_route_syncs = 0;   ///< 批处理层 route D2H+sync 次数（=batch_layers）
+  std::uint64_t old_route_syncs = 0;     ///< 旧逐 token 路径 route D2H+sync 次数
+  std::uint64_t route_syncs = 0;         ///< 两者合计（= 每次调用 PT10_GPU_STATS 的 route_syncs）
+  std::uint64_t expert_slices = 0;       ///< expert_slice 取用次数（含专家缓存命中）
+};
+
+GpuMoeBatchInfo gpu_moe_batch_info();
+void gpu_moe_batch_reset_stats();
 
 }  // namespace pt10::model
