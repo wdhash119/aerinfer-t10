@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <thread>
 #include <vector>
@@ -102,15 +103,27 @@ void test_frame_codec() {
     CHECK(sp.tokens[1] == -1);
     CHECK(sp.tokens[2] == 123456);
   }
-  // OK / ERR / READY 负载解析
-  {
+    // OK / ERR / READY 负载解析
+    {
     tp::OkPayload op;
     CHECK(tp::parse_ok_payload(tp::make_ok_frame(12).payload, &op));
-    CHECK(op.position == 12);
+    CHECK(op.position == 12 && op.peak_device_bytes == 0);
+    // 12 字节 OK 携带 worker 显存峰值（大端/小端只用小端，验证 u64 编码）
+    const std::uint64_t peak = 0x0102030405060708ull;
+    const auto ok_with_peak = tp::make_ok_frame(34, peak);
+    CHECK(ok_with_peak.payload.size() == 12);
+    tp::OkPayload op2;
+    CHECK(tp::parse_ok_payload(ok_with_peak.payload, &op2));
+    CHECK(op2.position == 34 && op2.peak_device_bytes == peak);
+    // 旧 4 字节 OK 兼容（peak=0）
+    tp::OkPayload legacy;
+    CHECK(tp::parse_ok_payload({4, 0, 0, 0}, &legacy));
+    CHECK(legacy.position == 4 && legacy.peak_device_bytes == 0);
     // 长度不对的 OK 被拒绝
     tp::OkPayload bad;
     std::string err;
     CHECK(!tp::parse_ok_payload({1, 2, 3}, &bad, &err));
+    CHECK(!tp::parse_ok_payload(std::vector<std::uint8_t>(8, 0), &bad, &err));
     // ERR 码与消息
     const auto ef = tp::make_err_frame(Error::Code::Contract, "position mismatch");
     tp::ErrPayload ep;
@@ -241,16 +254,20 @@ void test_worker_loop() {
     int sv[2] = {-1, -1};
     CHECK(make_socketpair(sv) == 0);
     std::uint32_t pos = 77;
+    std::uint64_t peak = 0;
     tp::WorkerOps ops;
     ops.reset = [&]() -> std::uint32_t {
       pos = 0;
+      peak = 111;
       return pos;
     };
     ops.step = [&](std::uint32_t start_pos, const std::vector<int>& tokens) -> std::uint32_t {
       if (start_pos != pos) throw Error(Error::Code::Contract, "pos mismatch");
       pos += static_cast<std::uint32_t>(tokens.size());
+      peak += 1000;
       return pos;
     };
+    ops.peak_device_bytes = [&]() -> std::uint64_t { return peak; };
     int rc = -1;
     std::thread th([&]() { rc = tp::run_worker_loop(sv[1], ops); });
 
@@ -262,15 +279,43 @@ void test_worker_loop() {
     tp::OkPayload op;
     CHECK(reply.type == tp::FrameType::kOk && tp::parse_ok_payload(reply.payload, &op));
     CHECK(op.position == 0);
+    CHECK(op.peak_device_bytes == 111);
     CHECK(tp::write_frame_fd(sv[0], tp::make_step_frame(0, {1, 2, 3})) == tp::FrameIo::kOk);
     CHECK(tp::read_frame_fd(sv[0], &reply, &err) == tp::FrameIo::kOk);
     CHECK(reply.type == tp::FrameType::kOk && tp::parse_ok_payload(reply.payload, &op));
     CHECK(op.position == 3);
+    CHECK(op.peak_device_bytes == 1111);
     CHECK(tp::write_frame_fd(sv[0], tp::make_simple_frame(tp::FrameType::kShutdown)) ==
           tp::FrameIo::kOk);
     CHECK(tp::read_frame_fd(sv[0], &reply, &err) == tp::FrameIo::kOk);
     CHECK(reply.type == tp::FrameType::kOk && tp::parse_ok_payload(reply.payload, &op));
     CHECK(op.position == 3);
+    CHECK(op.peak_device_bytes == 1111);
+    th.join();
+    CHECK(rc == 0);
+    ::close(sv[0]);
+    ::close(sv[1]);
+  }
+  // 未安装 peak_device_bytes 回调时 OK 报 0
+  {
+    int sv[2] = {-1, -1};
+    CHECK(make_socketpair(sv) == 0);
+    tp::WorkerOps ops;
+    ops.reset = []() -> std::uint32_t { return 0; };
+    ops.step = [](std::uint32_t, const std::vector<int>&) -> std::uint32_t { return 1; };
+    int rc = -1;
+    std::thread th([&]() { rc = tp::run_worker_loop(sv[1], ops); });
+    tp::Frame reply;
+    std::string err;
+    CHECK(tp::write_frame_fd(sv[0], tp::make_simple_frame(tp::FrameType::kReset)) ==
+          tp::FrameIo::kOk);
+    CHECK(tp::read_frame_fd(sv[0], &reply, &err) == tp::FrameIo::kOk);
+    tp::OkPayload op;
+    CHECK(reply.type == tp::FrameType::kOk && tp::parse_ok_payload(reply.payload, &op));
+    CHECK(op.position == 0 && op.peak_device_bytes == 0);
+    CHECK(tp::write_frame_fd(sv[0], tp::make_simple_frame(tp::FrameType::kShutdown)) ==
+          tp::FrameIo::kOk);
+    CHECK(tp::read_frame_fd(sv[0], &reply, &err) == tp::FrameIo::kOk);
     th.join();
     CHECK(rc == 0);
     ::close(sv[0]);
@@ -354,6 +399,7 @@ void test_worker_group_ok() {
   auto child = [](std::uint32_t rank, int fd) -> int {
     if (!tp::send_ready_frame(fd, rank, 0)) return 1;
     std::uint32_t pos = 0;
+    std::uint64_t peak = 1000ull * rank;
     tp::WorkerOps ops;
     ops.reset = [&]() -> std::uint32_t {
       pos = 0;
@@ -364,8 +410,10 @@ void test_worker_group_ok() {
         throw Error(Error::Code::Contract, "fake position mismatch");
       }
       pos += static_cast<std::uint32_t>(tokens.size());
+      peak += 7ull;
       return pos;
     };
+    ops.peak_device_bytes = [&]() -> std::uint64_t { return peak; };
     return tp::run_worker_loop(fd, ops);
   };
   auto group = tp::TpWorkerGroup::spawn(3, child);
@@ -377,8 +425,12 @@ void test_worker_group_ok() {
   group->wait_ready();
   const auto r = group->reset_all();
   CHECK(r.size() == 2 && r[0] == 0 && r[1] == 0);
+  CHECK(group->last_ok_peaks() == std::vector<std::uint64_t>({1000, 2000}));
+  CHECK(group->worker_peak_bytes_sum() == 3000);
   const auto positions = group->step_all({1, 2, 3}, 0);
   CHECK(positions.size() == 2 && positions[0] == 3 && positions[1] == 3);
+  CHECK(group->last_ok_peaks() == std::vector<std::uint64_t>({1007, 2007}));
+  CHECK(group->worker_peak_bytes_sum() == 3014);
   const auto positions2 = group->step_all({4}, 3);
   CHECK(positions2.size() == 2 && positions2[0] == 4 && positions2[1] == 4);
   // reset 后重新从 0 开始
@@ -573,6 +625,143 @@ void test_topology_rejection() {
   }
 }
 
+void test_worker_group_early_exit() {
+  // (a) worker 在 RESET 后退出：下一次 STEP 发送前健康检查报 Parallel + exit code
+  {
+    auto child = [](std::uint32_t rank, int fd) -> int {
+      if (!tp::send_ready_frame(fd, rank, 0)) return 1;
+      tp::Frame frame;
+      std::string err;
+      if (tp::read_frame_fd(fd, &frame, &err) != tp::FrameIo::kOk) return 1;
+      if (frame.type != tp::FrameType::kReset) return 1;
+      if (tp::write_frame_fd(fd, tp::make_ok_frame(0)) != tp::FrameIo::kOk) return 1;
+      return 4;  // run_worker_loop 等价退出，exit code 4
+    };
+    auto group = tp::TpWorkerGroup::spawn(2, child);
+    const std::vector<pid_t> pids = group->pids();
+    group->wait_ready();
+    CHECK(group->reset_all()[0] == 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    std::string msg;
+    const Error::Code code = expect_error_code([&]() { group->step_all({1, 2}, 0); }, &msg);
+    CHECK(code == Error::Code::Parallel);
+    CHECK(msg.find("exited before STEP") != std::string::npos);
+    CHECK(msg.find("exit code 4") != std::string::npos);
+    CHECK(group->all_reaped());
+    for (pid_t pid : pids) CHECK(pid_gone(pid));
+  }
+  // (b) worker 收到 STEP 后不回包直接退出：wait_step_replies 报 EOF + exit code
+  {
+    auto child = [](std::uint32_t rank, int fd) -> int {
+      if (!tp::send_ready_frame(fd, rank, 0)) return 1;
+      tp::Frame frame;
+      std::string err;
+      if (tp::read_frame_fd(fd, &frame, &err) != tp::FrameIo::kOk) return 1;
+      ::_exit(3);  // 不回复 STEP
+      return 1;
+    };
+    auto group = tp::TpWorkerGroup::spawn(2, child);
+    const std::vector<pid_t> pids = group->pids();
+    group->wait_ready();
+    std::string msg;
+    const Error::Code code = expect_error_code([&]() { group->step_all({1}, 0); }, &msg);
+    CHECK(code == Error::Code::Parallel);
+    CHECK(msg.find("failed to read STEP reply") != std::string::npos);
+    CHECK(msg.find("EOF") != std::string::npos);
+    CHECK(msg.find("exit code 3") != std::string::npos);
+    CHECK(group->all_reaped());
+    for (pid_t pid : pids) CHECK(pid_gone(pid));
+  }
+  // (c) worker 回 OK 后立即退出：STEP 收尾健康检查报 Parallel + exit code
+  {
+    auto child = [](std::uint32_t rank, int fd) -> int {
+      if (!tp::send_ready_frame(fd, rank, 0)) return 1;
+      tp::Frame frame;
+      std::string err;
+      if (tp::read_frame_fd(fd, &frame, &err) != tp::FrameIo::kOk) return 1;
+      if (tp::write_frame_fd(fd, tp::make_ok_frame(1, 42)) != tp::FrameIo::kOk) return 1;
+      return 5;  // 回 OK 后退出
+    };
+    auto group = tp::TpWorkerGroup::spawn(2, child);
+    const std::vector<pid_t> pids = group->pids();
+    group->wait_ready();
+    group->send_step({1}, 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    std::string msg;
+    const Error::Code code = expect_error_code([&]() { group->wait_step_replies(); }, &msg);
+    CHECK(code == Error::Code::Parallel);
+    CHECK(msg.find("exited after STEP") != std::string::npos);
+    CHECK(msg.find("exit code 5") != std::string::npos);
+    CHECK(group->all_reaped());
+    for (pid_t pid : pids) CHECK(pid_gone(pid));
+  }
+}
+
+void test_device_preflight_unset_cvd() {
+  std::string old_cvd;
+  bool had_cvd = false;
+  if (const char* v = std::getenv("CUDA_VISIBLE_DEVICES")) {
+    had_cvd = true;
+    old_cvd = v;
+  }
+  std::string old_dir;
+  bool had_dir = false;
+  if (const char* v = std::getenv("PT10_ENGINE_DEV_DIR")) {
+    had_dir = true;
+    old_dir = v;
+  }
+  const std::filesystem::path dir =
+      std::filesystem::temp_directory_path() /
+      ("pt10-engine-devdir-" + std::to_string(static_cast<long>(::getpid())));
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  std::filesystem::create_directories(dir, ec);
+  for (const char* name : {"nvidia0", "nvidia1"}) {
+    std::FILE* f = std::fopen((dir / name).string().c_str(), "w");
+    if (f) std::fclose(f);
+  }
+  ::unsetenv("CUDA_VISIBLE_DEVICES");
+  ::setenv("PT10_ENGINE_DEV_DIR", dir.string().c_str(), 1);
+
+  pt10::test::SyntheticTokenizer tok;
+  EngineConfig cfg;
+  cfg.model_path = "synthetic:moe";
+  auto expect_spec = [&](const std::string& spec, std::string* msg) {
+    TopologyHandle th;
+    th.spec = spec;
+    return expect_error_code([&]() { (void)Engine::create(cfg, th, tok); }, msg);
+  };
+  // 只有 2 个 /dev/nvidiaN 节点：tp4 在 fork/构造前被拒（InvalidArgument）
+  {
+    std::string msg;
+    const Error::Code code = expect_spec("tp4", &msg);
+    CHECK(code == Error::Code::InvalidArgument);
+    CHECK(msg.find("only 2 visible") != std::string::npos);
+  }
+  // tp2 通过设备预检，随后在合成路径报 Unsupported（证明预检不误拒）
+  {
+    std::string msg;
+    const Error::Code code = expect_spec("tp2", &msg);
+    CHECK(code == Error::Code::Unsupported);
+  }
+  // 显式设备下标越界/重复也被预检拒绝
+  CHECK(expect_spec("tp2:dev=0,2", nullptr) == Error::Code::InvalidArgument);
+  CHECK(expect_spec("tp2:dev=0,0", nullptr) == Error::Code::InvalidArgument);
+  // 只剩 1 个节点时 tp2 也被拒
+  std::filesystem::remove(dir / "nvidia1", ec);
+  {
+    std::string msg;
+    const Error::Code code = expect_spec("tp2", &msg);
+    CHECK(code == Error::Code::InvalidArgument);
+    CHECK(msg.find("only 1 visible") != std::string::npos);
+  }
+  std::filesystem::remove_all(dir, ec);
+  if (had_cvd) ::setenv("CUDA_VISIBLE_DEVICES", old_cvd.c_str(), 1);
+  else ::unsetenv("CUDA_VISIBLE_DEVICES");
+  if (had_dir) ::setenv("PT10_ENGINE_DEV_DIR", old_dir.c_str(), 1);
+  else ::unsetenv("PT10_ENGINE_DEV_DIR");
+}
+
 }  // namespace
 
 int main() {
@@ -583,7 +772,9 @@ int main() {
   test_worker_loop();
   test_worker_group_ok();
   test_worker_group_error();
+  test_worker_group_early_exit();
   test_topology_rejection();
+  test_device_preflight_unset_cvd();
   std::printf("pt10_test_engine_tp: %d passed, %d failed\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

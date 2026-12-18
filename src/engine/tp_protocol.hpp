@@ -14,7 +14,8 @@
 // 负载：
 //   RESET / SHUTDOWN : 空
 //   STEP             : uint32 start_pos, uint32 n_tokens, int32 tokens[n_tokens]
-//   OK               : uint32 position
+//   OK               : uint32 position, uint64 peak_device_bytes（12 字节；v1 早期 4 字节
+//                      OK 仅含 position，接收端按 peak_device_bytes=0 兼容）
 //   ERR              : uint32 error_code, uint32 msg_len, char msg[msg_len]
 //   READY            : uint32 rank, uint32 position
 #pragma once
@@ -56,6 +57,8 @@ struct StepPayload {
 
 struct OkPayload {
   std::uint32_t position = 0;
+  /// worker 本地设备显存采样峰值（自上次 RESET 以来，字节；0 = 未采样/旧格式）。
+  std::uint64_t peak_device_bytes = 0;
 };
 
 struct ErrPayload {
@@ -76,7 +79,7 @@ bool decode_frame(const std::uint8_t* data, std::size_t len, Frame* out,
 /// 构造帧。
 Frame make_simple_frame(FrameType type);
 Frame make_step_frame(std::uint32_t start_pos, const std::vector<int>& tokens);
-Frame make_ok_frame(std::uint32_t position);
+Frame make_ok_frame(std::uint32_t position, std::uint64_t peak_device_bytes = 0);
 Frame make_err_frame(Error::Code code, const std::string& message);
 Frame make_ready_frame(std::uint32_t rank, std::uint32_t position);
 

@@ -156,8 +156,13 @@ int main() {
       info.topology.c_str(), info.devices.size(), info.model.c_str(), info.vocab, info.context,
       create_ms);
   CHECK(info.topology.rfind("tp", 0) == 0);
+  CHECK(info.topology == pt10::parallel::to_string(parsed));
   CHECK(info.devices.size() == parsed.n_ranks());
   CHECK(info.vocab == 248320);
+  for (std::uint32_t r = 0; r < parsed.n_ranks() && r < info.devices.size(); ++r) {
+    CHECK(info.devices[r].id == parsed.device_ids[r]);
+    CHECK(!info.devices[r].name.empty());
+  }
 
   // prompt {1,2,3}：与 M2-1/M3 golden / TP 模型层测试同一序列。
   const std::vector<int> prompt = {1, 2, 3};
@@ -173,11 +178,13 @@ int main() {
 
   std::printf(
       "[tp-real] e2e: wall_ms=%.1f prefill_ms=%.1f decode_ms=%.1f ttft_ms=%.1f completion=%u "
-      "finish=%s kv_tokens=%llu kv_bytes=%llu tp_exchange_bytes=%llu text=\"%s\"\n",
+      "finish=%s kv_tokens=%llu kv_bytes=%llu tp_exchange_bytes=%llu peak_device_bytes=%llu "
+      "text=\"%s\"\n",
       wall_ms, u.prefill_ms, u.decode_ms, u.ttft_ms, u.completion_tokens,
       u.finish_reason.c_str(), static_cast<unsigned long long>(u.kv_tokens_committed),
       static_cast<unsigned long long>(tel.kv_bytes),
-      static_cast<unsigned long long>(u.tp_exchange_bytes), printable(out).c_str());
+      static_cast<unsigned long long>(u.tp_exchange_bytes),
+      static_cast<unsigned long long>(u.peak_device_bytes), printable(out).c_str());
 
   CHECK(u.prompt_tokens == 3);
   CHECK(u.completion_tokens >= 1);
@@ -185,6 +192,21 @@ int main() {
   CHECK(u.prefill_ms > 0.0);
   CHECK(u.tp_exchange_bytes > 0);
   CHECK(tel.tp_exchange_bytes == u.tp_exchange_bytes);
+  // 真实几何（hidden=2048 → 8192 B/次 allreduce；153 次 allreduce = 120 MoE token-layer
+  // + 30 GDN attn + 3 embedding；1 次 lm_head allgather = (tp-1) * (vocab/tp) * 4 B）。
+  const std::uint64_t nranks = parsed.n_ranks();
+  const std::uint64_t expected_exchange =
+      153ull * (nranks - 1) * 8192ull +
+      (nranks - 1) * static_cast<std::uint64_t>(info.vocab / nranks) * 4ull;
+  std::printf("[tp-real] expected tp_exchange_bytes=%llu (nranks=%llu)\n",
+              static_cast<unsigned long long>(expected_exchange),
+              static_cast<unsigned long long>(nranks));
+  CHECK(u.tp_exchange_bytes == expected_exchange);
+  // peak_device_bytes：各参与 rank 本地设备采样峰值之和（见 docs/ENGINE_TP.md §4）。
+  CHECK(u.peak_device_bytes > 0);
+  CHECK(tel.peak_device_bytes == u.peak_device_bytes);
+  const std::uint64_t peak_upper = nranks * (2ull << 30);  // 保守上界：每卡 ≤ 2 GiB
+  CHECK(u.peak_device_bytes <= peak_upper);
   CHECK(tel.kv_bytes > 0);
   CHECK(u.kv_tokens_committed >= prompt.size());
   CHECK(u.finish_reason == "length" || u.finish_reason == "stop" || u.finish_reason == "eos");

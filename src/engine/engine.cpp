@@ -28,14 +28,17 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -47,6 +50,9 @@
 #include "tp_control.hpp"
 #ifdef PT10_ENGINE_HAS_GPU_MODEL
 #include "gpu_model.hpp"
+#endif
+#ifdef PT10_ENGINE_HAS_GPU_MODEL
+#include <cuda_runtime.h>
 #endif
 #ifdef PT10_ENGINE_HAS_TP
 #include <unistd.h>
@@ -68,6 +74,104 @@ double ms_since(const Clock::time_point& t0) {
   return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 }
 
+#ifdef PT10_ENGINE_HAS_GPU_MODEL
+/// 设备显存采样器（M5-2）：后台线程每 interval_ms 对本地设备调用 cudaMemGetInfo，记录
+/// used = total - free 的采样最大值；reset_peak() 重置为当前时刻基线值。只读驱动状态、
+/// 不抛异常（查询失败保持旧值）。采样峰值受采样间隔限制，是真实峰值的下界；used 包含
+/// CUDA context、常驻权重缓存与同卡其他进程占用（口径见 docs/ENGINE_TP.md §4）。
+class DeviceMemoryMonitor {
+ public:
+  explicit DeviceMemoryMonitor(int device = -1, int interval_ms = 10)
+      : interval_ms_(interval_ms < 1 ? 1 : interval_ms) {
+    if (device < 0) {
+      int cur = 0;
+      if (cudaGetDevice(&cur) == cudaSuccess) dev_ = cur;
+    } else {
+      dev_ = device;
+    }
+    reset_peak();
+    thread_ = std::thread([this] { loop(); });
+  }
+
+  ~DeviceMemoryMonitor() {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      stop_ = true;
+    }
+    cv_.notify_all();
+    if (thread_.joinable()) thread_.join();
+  }
+
+  DeviceMemoryMonitor(const DeviceMemoryMonitor&) = delete;
+  DeviceMemoryMonitor& operator=(const DeviceMemoryMonitor&) = delete;
+
+  void reset_peak() {
+    (void)cudaSetDevice(dev_);
+    std::uint64_t used = 0;
+    if (query_used(&used)) {
+      std::lock_guard<std::mutex> lk(mu_);
+      baseline_ = used;
+      peak_ = used;
+    }
+  }
+
+  std::uint64_t peak_bytes() {
+    (void)cudaSetDevice(dev_);
+    std::uint64_t used = 0;
+    if (query_used(&used)) {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (used > peak_) peak_ = used;
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    return peak_;
+  }
+
+  std::uint64_t baseline_bytes() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return baseline_;
+  }
+
+  int device() const noexcept { return dev_; }
+
+ private:
+  static bool query_used(std::uint64_t* used) {
+    std::size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return false;
+    if (total_b < free_b) return false;
+    *used = static_cast<std::uint64_t>(total_b - free_b);
+    return true;
+  }
+
+  void sample_into_peak() {
+    std::uint64_t used = 0;
+    if (!query_used(&used)) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (used > peak_) peak_ = used;
+  }
+
+  void loop() {
+    (void)cudaSetDevice(dev_);
+    for (;;) {
+      {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait_for(lk, std::chrono::milliseconds(interval_ms_), [this] { return stop_; });
+        if (stop_) return;
+      }
+      sample_into_peak();
+    }
+  }
+
+  int dev_ = 0;
+  int interval_ms_ = 10;
+  mutable std::mutex mu_;
+  std::condition_variable cv_;
+  bool stop_ = false;
+  std::uint64_t peak_ = 0;
+  std::uint64_t baseline_ = 0;
+  std::thread thread_;
+};
+#endif
+
 // ---------------------------------------------------------------------------
 // 前向后端抽象：CPU 参考（合成/真实权重共用）与 GPU 整模前向各自实现。
 // 生命周期由 ReferenceEngine 持有；权重表由后端自己持有，保证比前向模型活得久。
@@ -86,6 +190,8 @@ class ForwardRunner {
   virtual std::uint64_t kv_state_bytes() const = 0;
   /// 累计 TP 集合通信字节（单卡/CPU 为 0；TP runner 返回 RankRuntime::exchange_bytes()）。
   virtual std::uint64_t tp_exchange_bytes() const { return 0; }
+  /// 本次 reset() 以来设备显存采样峰值（字节；CPU 参考为 0）。TP 为各 rank 峰值之和。
+  virtual std::uint64_t peak_device_bytes() const { return 0; }
 };
 
 /// CPU 参考前向后端（CpuReferenceModel）。weights 可以是 SyntheticWeights（合成路径）
@@ -150,10 +256,14 @@ class GpuRunner final : public ForwardRunner {
   GpuRunner(arch::Profile profile, std::unique_ptr<model::WeightTable> weights)
       : profile_(std::move(profile)), weights_(std::move(weights)) {
     geom_ = model::gpu_model_geom(profile_);
-    reset();
+    reset_gpu_state(profile_, geom_, state_);
   }
 
-  void reset() override { reset_gpu_state(profile_, geom_, state_); }
+  void reset() override {
+    reset_gpu_state(profile_, geom_, state_);
+    if (!monitor_) monitor_ = std::make_unique<DeviceMemoryMonitor>(-1);
+    monitor_->reset_peak();
+  }
   std::uint32_t position() const override { return state_.position; }
   void step(const std::vector<int>& tokens, std::uint32_t start_pos,
             std::vector<float>* last_hidden, std::vector<float>* logits) override {
@@ -175,12 +285,16 @@ class GpuRunner final : public ForwardRunner {
     }
     return bytes;
   }
+  std::uint64_t peak_device_bytes() const override {
+    return monitor_ ? monitor_->peak_bytes() : 0;
+  }
 
  private:
   arch::Profile profile_;
   std::unique_ptr<model::WeightTable> weights_;
   model::GpuModelGeom geom_;
   model::GpuModelState state_;
+  std::unique_ptr<DeviceMemoryMonitor> monitor_;
 };
 
 #ifdef PT10_ENGINE_HAS_TP
@@ -209,6 +323,7 @@ class TpGpuRunner final : public ForwardRunner {
     rt_ = parallel::RankRuntime::bootstrap(o, *arena_);
     rt_->attach_profile(profile_);
     pv_ = std::make_unique<parallel::TpWeightProvider>(*rt_);
+    monitor_ = std::make_unique<DeviceMemoryMonitor>(topo_.device_ids[0]);
     if (group_) group_->wait_ready();
   }
 
@@ -218,6 +333,7 @@ class TpGpuRunner final : public ForwardRunner {
 
   void reset() override {
     reset_gpu_state(profile_, geom_, state_);
+    if (monitor_) monitor_->reset_peak();
     if (!group_) return;
     const std::vector<std::uint32_t> positions = group_->reset_all();
     for (std::uint32_t p : positions) {
@@ -275,6 +391,12 @@ class TpGpuRunner final : public ForwardRunner {
     return rt_ ? rt_->exchange_bytes() : 0;
   }
 
+  std::uint64_t peak_device_bytes() const override {
+    const std::uint64_t rank0 = monitor_ ? monitor_->peak_bytes() : 0;
+    const std::uint64_t workers = group_ ? group_->worker_peak_bytes_sum() : 0;
+    return rank0 + workers;
+  }
+
  private:
   arch::Profile profile_;
   std::unique_ptr<model::WeightTable> weights_;
@@ -285,6 +407,7 @@ class TpGpuRunner final : public ForwardRunner {
   std::unique_ptr<parallel::RankRuntime> rt_;
   std::unique_ptr<parallel::TpWeightProvider> pv_;
   std::unique_ptr<tp::TpWorkerGroup> group_;
+  std::unique_ptr<DeviceMemoryMonitor> monitor_;
 };
 
 /// worker rank 子进程入口：打开自己的 GgufWeightTable（mmap 共享文件页），bootstrap
@@ -317,6 +440,7 @@ int gpu_worker_main(std::uint32_t rank, int ctrl_fd, const RealEngineOptions& op
     parallel::TpWeightProvider pv(*rt);
     model::GpuModelState state;
     reset_gpu_state(profile, geom, state);
+    DeviceMemoryMonitor monitor(topo.device_ids[rank]);
     std::string rerr;
     if (!tp::send_ready_frame(ctrl_fd, rank, state.position, &rerr)) {
       std::fprintf(stderr, "[pt10 tp worker %u] failed to send READY: %s\n", rank,
@@ -326,6 +450,7 @@ int gpu_worker_main(std::uint32_t rank, int ctrl_fd, const RealEngineOptions& op
     tp::WorkerOps ops;
     ops.reset = [&]() -> std::uint32_t {
       reset_gpu_state(profile, geom, state);
+      monitor.reset_peak();
       return state.position;
     };
     ops.step = [&](std::uint32_t start_pos, const std::vector<int>& tokens) -> std::uint32_t {
@@ -338,8 +463,10 @@ int gpu_worker_main(std::uint32_t rank, int ctrl_fd, const RealEngineOptions& op
       std::vector<float> logits;
       // 所有 rank 都以非空输出指针进入，保证集合通信代码路径一致（避免条件分支死锁）。
       model::gpu_forward_hc_tp(geom, profile, *table, tokens, state, &hidden, &logits, pv, *rt);
+      (void)monitor.peak_bytes();
       return state.position;
     };
+    ops.peak_device_bytes = [&monitor]() -> std::uint64_t { return monitor.peak_bytes(); };
     return tp::run_worker_loop(ctrl_fd, ops);
   } catch (const Error& e) {
     (void)tp::write_frame_fd(ctrl_fd, tp::make_err_frame(e.code(), e.what()));
@@ -416,6 +543,9 @@ class ReferenceEngine final : public Engine {
 
   std::string generate(const std::vector<int>& prompt_tokens, const SamplingParams& params,
                        const TokenSink& sink, std::atomic<bool>* cancel_flag) override {
+    // M5-2：Engine 后端状态（GpuModelState/GPU 缓存/TP worker 组）只能被一个 forward 在飞；
+    // 即使 max_concurrency > 1（ModelRegistry::lease 允许多个请求线程进入）也在这里串行化。
+    std::lock_guard<std::mutex> gen_lk(generate_mu_);
     if (backend_ == nullptr) {
       throw Error(Error::Code::Unsupported,
                   "engine: dry_run instance cannot generate (no forward backend)",
@@ -573,8 +703,14 @@ class ReferenceEngine final : public Engine {
     return result;
   }
 
-  Usage last_usage() const override { return last_usage_; }
-  RequestTelemetry last_telemetry() const override { return last_telemetry_; }
+  Usage last_usage() const override {
+    std::lock_guard<std::mutex> lk(generate_mu_);
+    return last_usage_;
+  }
+  RequestTelemetry last_telemetry() const override {
+    std::lock_guard<std::mutex> lk(generate_mu_);
+    return last_telemetry_;
+  }
 
   std::uint32_t count_tokens(std::string_view text) const override {
     if (tokenizer_ != nullptr) {
@@ -615,7 +751,7 @@ class ReferenceEngine final : public Engine {
                                   : 0.0;
     usage.decode_tok_per_s =
         decode_ms > 0.0 ? static_cast<double>(usage.completion_tokens) / (decode_ms / 1000.0) : 0.0;
-    usage.peak_device_bytes = 0;
+    usage.peak_device_bytes = backend_ != nullptr ? backend_->peak_device_bytes() : 0;
     usage.kv_tokens_committed = backend_ != nullptr ? backend_->position() : 0;
     usage.tp_exchange_bytes = tp_exchange_bytes;
 
@@ -627,7 +763,7 @@ class ReferenceEngine final : public Engine {
     tel.completion_tokens = usage.completion_tokens;
     tel.ttft_ms = usage.ttft_ms;
     tel.total_ms = total_ms;
-    tel.peak_device_bytes = 0;
+    tel.peak_device_bytes = usage.peak_device_bytes;
     tel.kv_bytes = backend_ != nullptr ? backend_->kv_state_bytes() : 0;
     tel.tp_exchange_bytes = tp_exchange_bytes;
     tel.finish_reason = usage.finish_reason;
@@ -644,6 +780,7 @@ class ReferenceEngine final : public Engine {
   const Tokenizer* tokenizer_ = nullptr;
   std::uint32_t sampling_seed_ = 0;
   std::vector<DeviceInfo> devices_;
+  mutable std::mutex generate_mu_;  ///< 串行化 generate() 与 last_usage()/last_telemetry() 读
   Usage last_usage_;
   RequestTelemetry last_telemetry_;
 };
@@ -709,6 +846,30 @@ std::unique_ptr<Engine> create_tp_engine(RealEngineOptions opts, const parallel:
 }
 #endif  // PT10_ENGINE_HAS_TP
 
+/// 未设置 CUDA_VISIBLE_DEVICES 时用 /dev/nvidiaN 节点数做 fork 前设备上限预检（读不到
+/// 返回 0 = 不做限制，仍由 fork 后 probe_devices()/RankRuntime 兜底）。
+/// PT10_ENGINE_DEV_DIR 可覆盖扫描目录（测试/诊断）。
+std::uint32_t count_nvidia_device_nodes() {
+  const char* env_dir = std::getenv("PT10_ENGINE_DEV_DIR");
+  const std::string dir = (env_dir != nullptr && env_dir[0] != '\0') ? std::string(env_dir) : "/dev";
+  std::error_code ec;
+  std::uint32_t count = 0;
+  for (auto it = std::filesystem::directory_iterator(dir, ec);
+       !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+    const std::string name = it->path().filename().string();
+    if (name.size() <= 6 || name.compare(0, 6, "nvidia") != 0) continue;
+    bool digits = true;
+    for (std::size_t i = 6; i < name.size(); ++i) {
+      if (!std::isdigit(static_cast<unsigned char>(name[i]))) {
+        digits = false;
+        break;
+      }
+    }
+    if (digits) ++count;
+  }
+  return count;
+}
+
 }  // namespace
 
 std::uint32_t visible_device_count_from_env() {
@@ -744,7 +905,12 @@ std::optional<parallel::Topology> parse_engine_topology(const TopologyHandle& ha
     throw Error(Error::Code::Unsupported,
                 "engine: unsupported tp degree (only tp2 / tp4 are supported)", handle.spec);
   }
-  const std::uint32_t n_visible = visible_device_count_from_env();
+  const std::uint32_t n_visible_env = visible_device_count_from_env();
+  std::uint32_t n_visible = n_visible_env;
+  if (n_visible == 0) {
+    // 未设置/空 CUDA_VISIBLE_DEVICES：读 /dev/nvidiaN 做 fork 前上限预检；读不到则保持 0 跳过。
+    n_visible = count_nvidia_device_nodes();
+  }
   if (n_visible > 0) {
     t = parallel::parse_topology(handle.spec, n_visible);
   }
@@ -764,8 +930,8 @@ std::unique_ptr<Engine> create_cpu_reference_engine(SyntheticEngineOptions opts)
       std::make_unique<model::SyntheticWeights>(opts.weight_seed, profile, *adapter);
   auto backend = std::make_unique<CpuRunner>(profile, std::move(weights));
   return std::make_unique<ReferenceEngine>(std::move(profile), std::move(model_name),
-                                           "cpu-reference", 1u, std::move(backend), opts.tokenizer,
-                                           opts.sampling_seed);
+                                           "cpu-reference", opts.max_concurrency, std::move(backend),
+                                           opts.tokenizer, opts.sampling_seed);
 }
 
 RealBackend parse_real_backend(const std::string& s) {
@@ -889,6 +1055,7 @@ std::unique_ptr<Engine> Engine::create(const EngineConfig& cfg, const TopologyHa
     opts.sampling_seed = cfg.seed;
     opts.tokenizer = &tok;
     opts.max_context = cfg.max_context;
+    opts.max_concurrency = cfg.max_concurrency;
     return engine::create_cpu_reference_engine(std::move(opts));
   }
   if (path.empty()) {

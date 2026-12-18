@@ -21,6 +21,9 @@ target_compile_options(pt10_engine PRIVATE -Wall -Wextra)
 # 判定条件与 src/model/CMakeLists.txt 挂 gpu_model.cu 的条件一致（EXISTS + pt10_kernels）。
 if(TARGET pt10_kernels AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/../model/gpu_model.cu)
   target_compile_definitions(pt10_engine PRIVATE PT10_ENGINE_HAS_GPU_MODEL=1)
+  # M5-2：engine.cpp 的 DeviceMemoryMonitor 直接调 cudaMemGetInfo/cudaSetDevice。
+  find_package(CUDAToolkit REQUIRED)
+  target_link_libraries(pt10_engine PUBLIC CUDA::cudart)
   # M4-4 TP 路径还需要 pt10_parallel（TpWeightProvider / RankRuntime / gpu_forward_hc_tp）。
   if(TARGET pt10_parallel)
     target_compile_definitions(pt10_engine PRIVATE PT10_ENGINE_HAS_TP=1)

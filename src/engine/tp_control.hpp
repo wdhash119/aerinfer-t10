@@ -26,6 +26,8 @@ struct WorkerOps {
   std::function<std::uint32_t()> reset;
   /// 处理 tokens（位置从 start_pos 开始），返回处理后的 position；失败抛 Error。
   std::function<std::uint32_t(std::uint32_t start_pos, const std::vector<int>& tokens)> step;
+  /// 可选：返回 worker 本地设备自上次 reset 以来的显存采样峰值（字节）；空/抛错时上报 0。
+  std::function<std::uint64_t()> peak_device_bytes;
 };
 
 /// 纯命令循环：读 RESET/STEP/SHUTDOWN 帧，执行 ops 并回 OK{position}/ERR{code,msg}。
@@ -69,6 +71,15 @@ class TpWorkerGroup {
   /// 便捷组合：send_step + wait_step_replies。
   std::vector<std::uint32_t> step_all(const std::vector<int>& tokens, std::uint32_t start_pos);
 
+  /// 最近一次 OK 回复中各 worker 上报的本地设备显存采样峰值（按 rank 1..n_ranks-1 顺序）。
+  std::vector<std::uint64_t> last_ok_peaks() const;
+  /// 各 worker 最近上报峰值之和（无 worker 为 0）。
+  std::uint64_t worker_peak_bytes_sum() const noexcept;
+
+  /// 健康检查：用 waitpid(WNOHANG) 探测已退出的 worker；若有则强制回收全组并抛
+  /// Error{Parallel}（detail 含 exit code/signal）。phase 仅用于错误消息定位。
+  void check_workers_alive(const std::string& phase);
+
   /// 优雅关闭：广播 SHUTDOWN、限时等 OK、回收全部子进程（超时升级 SIGTERM→SIGKILL）。
   /// 返回 true 表示所有 worker 都回 OK 且以 exit 0 退出；不抛异常。
   bool shutdown(std::vector<int>* statuses = nullptr);
@@ -83,11 +94,16 @@ class TpWorkerGroup {
     pid_t pid = -1;
     bool reaped = false;
     int status = 0;
+    std::uint64_t peak_device_bytes = 0;  ///< 最近一次 OK 上报的 worker 本地设备峰值
   };
 
   TpWorkerGroup() = default;
   void close_fds();
   bool reap_with_escalation(int grace_ms, bool sigterm_first);
+  /// 尝试回收已退出的 worker（WNOHANG）；已退出返回 true 并写 detail。
+  bool poll_worker_exit(Channel& c, std::string* detail);
+  /// 轮询最多约 100ms 拿到 worker 退出状态，返回 "exit code N" / "killed by signal N"（拿不到返空）。
+  std::string describe_worker_exit(Channel& c);
   [[noreturn]] void fail(const std::string& message, const std::string& detail);
   std::vector<Channel> channels_;
   std::vector<pid_t> pids_;

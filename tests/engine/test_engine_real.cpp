@@ -165,9 +165,10 @@ int main() {
   const pt10::Usage u = eng->last_usage();
   std::printf(
       "[real-engine] e2e: completion=%u finish=%s prefill_ms=%.1f ttft_ms=%.1f decode_ms=%.1f "
-      "wall_ms=%.1f kv_tokens=%llu text=\"%s\"\n",
+      "wall_ms=%.1f kv_tokens=%llu peak_device_bytes=%llu text=\"%s\"\n",
       u.completion_tokens, u.finish_reason.c_str(), u.prefill_ms, u.ttft_ms, u.decode_ms, wall_ms,
-      static_cast<unsigned long long>(u.kv_tokens_committed), printable(out).c_str());
+      static_cast<unsigned long long>(u.kv_tokens_committed),
+      static_cast<unsigned long long>(u.peak_device_bytes), printable(out).c_str());
   CHECK(u.prompt_tokens == static_cast<std::uint32_t>(prompt.size()));
   CHECK(u.completion_tokens >= 1);
   CHECK(u.prefill_ms > 0.0);
@@ -179,6 +180,11 @@ int main() {
               static_cast<unsigned long long>(tel.kv_bytes));
   CHECK(tel.completion_tokens == u.completion_tokens);
   CHECK(tel.kv_bytes > 0);
+  CHECK(tel.peak_device_bytes == u.peak_device_bytes);
+  if (info.topology == "gpu-model") {
+    CHECK(u.peak_device_bytes > 0);
+    CHECK(u.peak_device_bytes <= (2ull << 30));  // 单卡保守上界 2 GiB
+  }
 
   std::printf("test_engine_real: %d passed, %d failed\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

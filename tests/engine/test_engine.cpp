@@ -12,6 +12,7 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "cpu_reference_engine.hpp"
@@ -679,6 +680,64 @@ void test_sampler_boundaries() {
   }
 }
 
+// -------------------- 并发 generate 串行保护（M5-2） --------------------
+// 同一 Engine 被多个请求线程同时调用（max_concurrency > 1 时 ModelRegistry::lease 放行）
+// 必须串行化：ReferenceEngine::generate 内锁把 forward/状态访问序列化，结果与单独运行一致。
+void test_concurrent_generate_serialized() {
+  SyntheticTokenizer tok(-1);
+  const arch::ModelKind kind = arch::ModelKind::Qwen4ExpMoE;
+  const std::uint64_t weight_seed = 7;
+  EngineConfig cfg;
+  cfg.model_path = "synthetic:moe";
+  cfg.seed = weight_seed;
+  cfg.max_concurrency = 2;
+  auto eng = Engine::create(cfg, TopologyHandle{}, tok);
+  CHECK(eng != nullptr);
+  CHECK(eng->info().max_concurrency == 2);
+
+  const std::vector<int> prompt_a = {3, 5, 8};
+  const std::vector<int> prompt_b = {11, 2, 7};
+  const std::uint32_t max_tokens = 4;
+  const std::string expected_a =
+      pieces_of(tok, reference_greedy(model::default_synthetic_profile(kind), weight_seed,
+                                      prompt_a, max_tokens, -1));
+  const std::string expected_b =
+      pieces_of(tok, reference_greedy(model::default_synthetic_profile(kind), weight_seed,
+                                      prompt_b, max_tokens, -1));
+  CHECK(!expected_a.empty());
+  CHECK(!expected_b.empty());
+  CHECK(expected_a != expected_b);
+
+  std::string got_a, got_b;
+  std::atomic<bool> threw{false};
+  std::thread ta([&] {
+    try {
+      got_a = eng->generate(prompt_a, greedy_params(max_tokens), nullptr, nullptr);
+      (void)eng->last_usage();
+      (void)eng->last_telemetry();
+    } catch (...) {
+      threw = true;
+    }
+  });
+  std::thread tb([&] {
+    try {
+      got_b = eng->generate(prompt_b, greedy_params(max_tokens), nullptr, nullptr);
+      (void)eng->last_usage();
+      (void)eng->last_telemetry();
+    } catch (...) {
+      threw = true;
+    }
+  });
+  ta.join();
+  tb.join();
+  CHECK(!threw.load());
+  CHECK(got_a == expected_a);
+  CHECK(got_b == expected_b);
+  // 并发后引擎仍可用，结果依旧确定
+  const std::string again = eng->generate(prompt_a, greedy_params(max_tokens), nullptr, nullptr);
+  CHECK(again == expected_a);
+}
+
 }  // namespace
 
 int main() {
@@ -700,6 +759,8 @@ int main() {
   test_eos();
   std::fprintf(stderr, "[engine] sampler_boundaries\n");
   test_sampler_boundaries();
+  std::fprintf(stderr, "[engine] concurrent_generate_serialized\n");
+  test_concurrent_generate_serialized();
   std::printf("test_engine: %d passed, %d failed\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

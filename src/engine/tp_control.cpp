@@ -18,8 +18,14 @@ namespace {
 
 void sleep_ms(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
 
-int send_ok(int fd, std::uint32_t position) {
-  return write_frame_fd(fd, make_ok_frame(position)) == FrameIo::kOk ? 0 : 1;
+std::string describe_status(int status) {
+  if (WIFEXITED(status)) return "exit code " + std::to_string(WEXITSTATUS(status));
+  if (WIFSIGNALED(status)) return "killed by signal " + std::to_string(WTERMSIG(status));
+  return "status " + std::to_string(status);
+}
+
+int send_ok(int fd, std::uint32_t position, std::uint64_t peak_device_bytes) {
+  return write_frame_fd(fd, make_ok_frame(position, peak_device_bytes)) == FrameIo::kOk ? 0 : 1;
 }
 
 int send_err(int fd, Error::Code code, const std::string& message) {
@@ -31,6 +37,14 @@ int send_err(int fd, Error::Code code, const std::string& message) {
 
 int run_worker_loop(int ctrl_fd, WorkerOps& ops) {
   std::uint32_t last_pos = 0;
+  auto current_peak = [&ops]() -> std::uint64_t {
+    if (!ops.peak_device_bytes) return 0;
+    try {
+      return ops.peak_device_bytes();
+    } catch (...) {
+      return 0;
+    }
+  };
   for (;;) {
     Frame frame;
     std::string err;
@@ -43,7 +57,7 @@ int run_worker_loop(int ctrl_fd, WorkerOps& ops) {
         try {
           const std::uint32_t pos = ops.reset ? ops.reset() : last_pos;
           last_pos = pos;
-          if (send_ok(ctrl_fd, pos) != 0) return 1;
+          if (send_ok(ctrl_fd, pos, current_peak()) != 0) return 1;
         } catch (const Error& e) {
           return send_err(ctrl_fd, e.code(), e.what());
         } catch (const std::exception& e) {
@@ -65,7 +79,7 @@ int run_worker_loop(int ctrl_fd, WorkerOps& ops) {
           }
           const std::uint32_t pos = ops.step(sp.start_pos, sp.tokens);
           last_pos = pos;
-          if (send_ok(ctrl_fd, pos) != 0) return 1;
+          if (send_ok(ctrl_fd, pos, current_peak()) != 0) return 1;
         } catch (const Error& e) {
           return send_err(ctrl_fd, e.code(), e.what());
         } catch (const std::exception& e) {
@@ -76,7 +90,7 @@ int run_worker_loop(int ctrl_fd, WorkerOps& ops) {
         break;
       }
       case FrameType::kShutdown: {
-        (void)write_frame_fd(ctrl_fd, make_ok_frame(last_pos));
+        (void)write_frame_fd(ctrl_fd, make_ok_frame(last_pos, current_peak()));
         return 0;
       }
       default: {
@@ -281,13 +295,69 @@ void TpWorkerGroup::fail(const std::string& message, const std::string& detail) 
   throw Error(Error::Code::Parallel, message, detail);
 }
 
+bool TpWorkerGroup::poll_worker_exit(Channel& c, std::string* detail) {
+  if (c.reaped) {
+    if (detail != nullptr) *detail = describe_status(c.status);
+    return true;
+  }
+  if (c.pid <= 0) return false;
+  int status = 0;
+  const pid_t r = ::waitpid(c.pid, &status, WNOHANG);
+  if (r == c.pid) {
+    c.reaped = true;
+    c.status = status;
+    if (detail != nullptr) *detail = describe_status(status);
+    return true;
+  }
+  if (r < 0 && errno == ECHILD) {
+    c.reaped = true;
+    c.status = 0;
+    if (detail != nullptr) *detail = "already reaped (ECHILD)";
+    return true;
+  }
+  return false;
+}
+
+std::string TpWorkerGroup::describe_worker_exit(Channel& c) {
+  std::string detail;
+  for (int i = 0; i < 10; ++i) {
+    if (poll_worker_exit(c, &detail)) return detail;
+    sleep_ms(10);
+  }
+  return std::string();
+}
+
+void TpWorkerGroup::check_workers_alive(const std::string& phase) {
+  for (auto& c : channels_) {
+    std::string detail;
+    if (poll_worker_exit(c, &detail)) {
+      fail("tp: worker rank " + std::to_string(c.rank) + " exited " + phase, detail);
+    }
+  }
+}
+
+std::vector<std::uint64_t> TpWorkerGroup::last_ok_peaks() const {
+  std::vector<std::uint64_t> out;
+  out.reserve(channels_.size());
+  for (const auto& c : channels_) out.push_back(c.peak_device_bytes);
+  return out;
+}
+
+std::uint64_t TpWorkerGroup::worker_peak_bytes_sum() const noexcept {
+  std::uint64_t sum = 0;
+  for (const auto& c : channels_) sum += c.peak_device_bytes;
+  return sum;
+}
+
 void TpWorkerGroup::wait_ready() {
   for (auto& c : channels_) {
     Frame frame;
     std::string err;
     const FrameIo io = read_frame_fd(c.fd, &frame, &err);
     if (io == FrameIo::kEof) {
-      fail("tp: worker rank " + std::to_string(c.rank) + " exited before READY", "EOF");
+      const std::string detail = describe_worker_exit(c);
+      fail("tp: worker rank " + std::to_string(c.rank) + " exited before READY",
+           detail.empty() ? "EOF" : "EOF (" + detail + ")");
     }
     if (io != FrameIo::kOk) {
       fail("tp: failed to read READY from worker rank " + std::to_string(c.rank), err);
@@ -319,6 +389,7 @@ void TpWorkerGroup::wait_ready() {
 }
 
 std::vector<std::uint32_t> TpWorkerGroup::reset_all() {
+  check_workers_alive("before RESET");
   const Frame frame = make_simple_frame(FrameType::kReset);
   for (auto& c : channels_) {
     std::string err;
@@ -333,8 +404,9 @@ std::vector<std::uint32_t> TpWorkerGroup::reset_all() {
     std::string err;
     const FrameIo io = read_frame_fd(c.fd, &reply, &err);
     if (io != FrameIo::kOk) {
+      const std::string detail = io == FrameIo::kEof ? describe_worker_exit(c) : std::string();
       fail("tp: failed to read RESET reply from worker rank " + std::to_string(c.rank),
-           io == FrameIo::kEof ? "EOF" : err);
+           io == FrameIo::kEof ? (detail.empty() ? "EOF" : "EOF (" + detail + ")") : err);
     }
     if (reply.type == FrameType::kErr) {
       ErrPayload ep;
@@ -355,12 +427,14 @@ std::vector<std::uint32_t> TpWorkerGroup::reset_all() {
     if (!parse_ok_payload(reply.payload, &op, &perr)) {
       fail("tp: worker rank " + std::to_string(c.rank) + " sent malformed OK", perr);
     }
+    c.peak_device_bytes = op.peak_device_bytes;
     positions.push_back(op.position);
   }
   return positions;
 }
 
 void TpWorkerGroup::send_step(const std::vector<int>& tokens, std::uint32_t start_pos) {
+  check_workers_alive("before STEP");
   const Frame frame = make_step_frame(start_pos, tokens);
   for (auto& c : channels_) {
     std::string err;
@@ -378,8 +452,9 @@ std::vector<std::uint32_t> TpWorkerGroup::wait_step_replies() {
     std::string err;
     const FrameIo io = read_frame_fd(c.fd, &reply, &err);
     if (io != FrameIo::kOk) {
+      const std::string detail = io == FrameIo::kEof ? describe_worker_exit(c) : std::string();
       fail("tp: failed to read STEP reply from worker rank " + std::to_string(c.rank),
-           io == FrameIo::kEof ? "EOF" : err);
+           io == FrameIo::kEof ? (detail.empty() ? "EOF" : "EOF (" + detail + ")") : err);
     }
     if (reply.type == FrameType::kErr) {
       ErrPayload ep;
@@ -400,8 +475,10 @@ std::vector<std::uint32_t> TpWorkerGroup::wait_step_replies() {
     if (!parse_ok_payload(reply.payload, &op, &perr)) {
       fail("tp: worker rank " + std::to_string(c.rank) + " sent malformed OK", perr);
     }
+    c.peak_device_bytes = op.peak_device_bytes;
     positions.push_back(op.position);
   }
+  check_workers_alive("after STEP");
   return positions;
 }
 

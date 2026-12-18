@@ -28,9 +28,19 @@ std::uint16_t get_u16(const std::uint8_t* p) {
   return static_cast<std::uint16_t>(p[0]) | (static_cast<std::uint16_t>(p[1]) << 8);
 }
 
+void put_u64(std::vector<std::uint8_t>& out, std::uint64_t v) {
+  for (int i = 0; i < 8; ++i) out.push_back(static_cast<std::uint8_t>((v >> (8 * i)) & 0xffu));
+}
+
 std::uint32_t get_u32(const std::uint8_t* p) {
   return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
          (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24);
+}
+
+std::uint64_t get_u64(const std::uint8_t* p) {
+  std::uint64_t v = 0;
+  for (int i = 0; i < 8; ++i) v |= static_cast<std::uint64_t>(p[i]) << (8 * i);
+  return v;
 }
 
 bool valid_frame_type(std::uint8_t t) {
@@ -192,10 +202,11 @@ Frame make_step_frame(std::uint32_t start_pos, const std::vector<int>& tokens) {
   return f;
 }
 
-Frame make_ok_frame(std::uint32_t position) {
+Frame make_ok_frame(std::uint32_t position, std::uint64_t peak_device_bytes) {
   Frame f;
   f.type = FrameType::kOk;
   put_u32(f.payload, position);
+  put_u64(f.payload, peak_device_bytes);
   return f;
 }
 
@@ -251,11 +262,12 @@ bool parse_ok_payload(const std::vector<std::uint8_t>& payload, OkPayload* out,
     set_error(error, "parse_ok_payload: null output");
     return false;
   }
-  if (payload.size() != 4) {
+  if (payload.size() != 4 && payload.size() != 12) {
     set_error(error, "OK payload length mismatch");
     return false;
   }
   out->position = get_u32(payload.data());
+  out->peak_device_bytes = payload.size() == 12 ? get_u64(payload.data() + 4) : 0;
   return true;
 }
 

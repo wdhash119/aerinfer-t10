@@ -21,6 +21,7 @@ struct SyntheticEngineOptions {
   const Tokenizer* tokenizer = nullptr;  ///< 可空；空时用 "<tok:id>" 作为解码片段
   std::string model_name;          ///< 空则用 profile.model_name
   std::uint32_t max_context = 0;   ///< 0 => profile.context_train
+  std::uint32_t max_concurrency = 1;  ///< 透传到 Engine::Info（generate 内部仍串行化）
 };
 
 std::unique_ptr<Engine> create_cpu_reference_engine(SyntheticEngineOptions opts);
