@@ -175,4 +175,76 @@ void gpu_final_norm(const float* x, const float* norm, std::int64_t hidden, floa
 void gpu_lm_head(const float* hidden_vec, const float* lm, std::int64_t vocab, std::int64_t hidden,
                  float* logits, void* stream = nullptr);
 
+// ---------------------------------------------------------------------------
+// 设备端小算子 / 融合算子（M3-2 additive；供 GPU 驻留管线使用）
+//
+// 通用约定（全部函数）：
+//   - 指针参数均为 device 指针，fp32 行主序（另有 uint16/int32 标注的除外）；
+//   - 异步：kernel 排入 `stream`（nullptr = default stream），函数立即返回，不做 H2D/D2H、
+//     不做内部 cudaDeviceSynchronize；调用方按需同步/跨流建依赖，可用同一 stream 串联；
+//   - 标量参数（float scale 等）按值传入；需要“device 上的动态标量”（如 MoE 路由权重）用
+//     名字带 `_dev` 的版本，直接读 device 指针，避免 D2H 同步；
+//   - 非法几何（n/rows/cols/heads/head_dim <= 0 等）在 host 侧抛 Error{InvalidArgument}；
+//   - 逐元素运算用显式 __fmul_rn/__fadd_rn（不收缩 FMA），与 CPU 参考顺序一致。
+// ---------------------------------------------------------------------------
+
+/// y[i] = a[i] + b[i]（n 个元素）。y 可与 a 或 b 别名。
+void gpu_add(const float* a, const float* b, float* y, std::int64_t n, void* stream = nullptr);
+
+/// y[i] = a[i] * b[i]（n 个元素）。y 可与 a 或 b 别名。
+void gpu_mul(const float* a, const float* b, float* y, std::int64_t n, void* stream = nullptr);
+
+/// y[i] = y[i] + scale * x[i]（n 个元素）。y 可与 x 别名（原地累加）。
+void gpu_axpy(float* y, const float* x, float scale, std::int64_t n, void* stream = nullptr);
+
+/// y[i] = y[i] + scale_dev[0] * x[i]（n 个元素，scale 在 device 上，单元素 fp32）。
+/// MoE 专家加权合入（替代逐专家 host 循环/D2H 读权重）。y 可与 x 别名。scale_dev 必须有效。
+void gpu_add_scaled_dev(float* y, const float* x, const float* scale_dev, std::int64_t n,
+                        void* stream = nullptr);
+
+/// y[i] = scale_dev[0] * x[i]（n 个元素，覆盖写）。y 可与 x 别名。
+void gpu_scale_dev(const float* x, const float* scale_dev, float* y, std::int64_t n,
+                   void* stream = nullptr);
+
+/// 加权和：x [k, n] 行主（第 j 行 x + j*n），w_dev [k]（device fp32 权重），y [n]。
+/// y[i] = Σ_{j=0}^{k-1} w_dev[j] * x[j*n + i]（j 升序累加，与 CPU 参考逐项同序）。
+/// 多专家输出合并 / routed+shared 合并；y 不得与 x 别名。
+void gpu_weighted_sum(const float* x, const float* w_dev, std::int64_t k, std::int64_t n,
+                      float* y, void* stream = nullptr);
+
+/// SwiGLU：y[i] = silu(gate[i]) * up[i] = gate[i] / (1 + exp(-gate[i])) * up[i]（n 个元素）。
+/// 与 gpu_silu + 乘 同式；y 可与 gate 或 up 之一别名（逐元素读后写）。
+void gpu_silu_mul(const float* gate, const float* up, float* y, std::int64_t n,
+                  void* stream = nullptr);
+
+/// bias add：x [rows, cols] 行主，bias [cols]（可 null，视为全 0 拷贝），y [rows, cols]。
+/// y[r, c] = x[r, c] + bias[c]。y 可与 x 别名。
+void gpu_bias_add(const float* x, const float* bias, std::int64_t rows, std::int64_t cols, float* y,
+                  void* stream = nullptr);
+
+/// FullAttn q/gate 拆分（真实 bundle 中 attn_q 投影按 head 交错存 [q(hd), gate(hd)]）：
+/// src [heads, 2*head_dim] → q [heads, head_dim]、gate [heads, head_dim]：
+///   q[h*hd + d]    = src[h*2*hd + d]
+///   gate[h*hd + d] = src[h*2*hd + hd + d]
+void gpu_deinterleave_qgate(const float* src, std::int64_t heads, std::int64_t head_dim, float* q,
+                            float* gate, void* stream = nullptr);
+
+/// head 复制（GQA/GDN 分组扩张）：src [src_heads, head_dim] → dst [dst_heads, head_dim]，
+/// 要求 dst_heads % src_heads == 0；group = dst_heads / src_heads；
+/// dst[h*hd + d] = src[(h / group)*hd + d]（即 h=h_kv 的 kv head 覆盖连续 group 个 dst head）。
+/// dst 不得与 src 别名（除非两者相同且 src_heads==dst_heads）。
+void gpu_expand_heads(const float* src, std::int64_t src_heads, std::int64_t dst_heads,
+                      std::int64_t head_dim, float* dst, void* stream = nullptr);
+
+/// bfloat16 → fp32（n 个元素）：src 为 bf16 位型 uint16，dst 为 fp32；按位左移 16，逐位精确。
+void gpu_bf16_to_f32(const std::uint16_t* src, float* dst, std::int64_t n, void* stream = nullptr);
+
+/// fp16（IEEE binary16）→ fp32（n 个元素）：src 为 uint16 位型，dst 为 fp32；逐位精确。
+void gpu_f16_to_f32(const std::uint16_t* src, float* dst, std::int64_t n, void* stream = nullptr);
+
+/// 行 gather：table [rows, row_len] 行主，idx [n]（device int32，每项为行号），
+/// out [n, row_len]：out[i*row_len + c] = table[idx[i]*row_len + c]。out 不得与 table 别名。
+void gpu_gather_rows(const float* table, const int32_t* idx, std::int64_t n, std::int64_t row_len,
+                     float* out, void* stream = nullptr);
+
 }  // namespace pt10::kernels

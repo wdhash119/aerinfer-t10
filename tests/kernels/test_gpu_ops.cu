@@ -43,6 +43,7 @@
 #include <string>
 #include <vector>
 
+#include "block_decode.hpp"
 #include "gpu_ops.hpp"
 #include "kernels.hpp"
 #include "model.hpp"
@@ -2463,6 +2464,277 @@ void test_fused_layers() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// M3-2 additive 小算子 / 融合算子（CPU 参考对拍）
+// ---------------------------------------------------------------------------
+void test_additive_small_ops() {
+  std::printf("[test] M3-2 additive small/fused ops\n");
+  // add / mul / axpy / add_scaled_dev / scale_dev
+  {
+    const std::int64_t n = 2048;
+    const std::vector<float> a = uniform_f32(n, 4101);
+    const std::vector<float> b = uniform_f32(n, 4102);
+    const float scale = -0.375f;
+    float* da = dalloc_and_copy(a);
+    float* db = dalloc_and_copy(b);
+    float* dy = nullptr;
+    cuda_check(cudaMalloc(&dy, (std::size_t)n * sizeof(float)), "alloc y");
+    std::vector<float> gy((std::size_t)n), cy((std::size_t)n);
+    auto d2h = [&]() {
+      cuda_check(cudaDeviceSynchronize(), "sync small ops");
+      cuda_check(cudaMemcpy(gy.data(), dy, gy.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H y");
+    };
+
+    gpu_add(da, db, dy, n);
+    d2h();
+    for (std::int64_t i = 0; i < n; ++i) cy[(std::size_t)i] = a[(std::size_t)i] + b[(std::size_t)i];
+    check_close_dual("gpu_add", gy, cy, 1e-6, 1e-6);
+
+    gpu_mul(da, db, dy, n);
+    d2h();
+    for (std::int64_t i = 0; i < n; ++i) cy[(std::size_t)i] = a[(std::size_t)i] * b[(std::size_t)i];
+    check_close_dual("gpu_mul", gy, cy, 1e-6, 1e-6);
+
+    cuda_check(cudaMemcpy(dy, da, (std::size_t)n * sizeof(float), cudaMemcpyDeviceToDevice), "D2D");
+    gpu_axpy(dy, db, scale, n);
+    d2h();
+    for (std::int64_t i = 0; i < n; ++i) cy[(std::size_t)i] = a[(std::size_t)i] + scale * b[(std::size_t)i];
+    check_close_dual("gpu_axpy", gy, cy, 1e-6, 1e-6);
+
+    // 原地别名：y == x
+    cuda_check(cudaMemcpy(dy, da, (std::size_t)n * sizeof(float), cudaMemcpyDeviceToDevice), "D2D");
+    gpu_axpy(dy, dy, scale, n);
+    d2h();
+    for (std::int64_t i = 0; i < n; ++i) cy[(std::size_t)i] = a[(std::size_t)i] + scale * a[(std::size_t)i];
+    check_close_dual("gpu_axpy alias", gy, cy, 1e-6, 1e-6);
+
+    std::vector<float> svec = {scale};
+    float* ds = dalloc_and_copy(svec);
+    cuda_check(cudaMemcpy(dy, da, (std::size_t)n * sizeof(float), cudaMemcpyDeviceToDevice), "D2D");
+    gpu_add_scaled_dev(dy, db, ds, n);
+    d2h();
+    for (std::int64_t i = 0; i < n; ++i) cy[(std::size_t)i] = a[(std::size_t)i] + scale * b[(std::size_t)i];
+    check_close_dual("gpu_add_scaled_dev", gy, cy, 1e-6, 1e-6);
+
+    gpu_scale_dev(db, ds, dy, n);
+    d2h();
+    for (std::int64_t i = 0; i < n; ++i) cy[(std::size_t)i] = scale * b[(std::size_t)i];
+    check_close_dual("gpu_scale_dev", gy, cy, 1e-6, 1e-6);
+
+    cudaFree(da);
+    cudaFree(db);
+    cudaFree(ds);
+    cudaFree(dy);
+  }
+
+  // weighted_sum：x [k, n]，w_dev [k]
+  {
+    const std::int64_t k = 4, n = 256;
+    const std::vector<float> x = uniform_f32(k * n, 4201);
+    const std::vector<float> w = uniform_f32(k, 4202);
+    float* dx = dalloc_and_copy(x);
+    float* dw = dalloc_and_copy(w);
+    float* dy = nullptr;
+    cuda_check(cudaMalloc(&dy, (std::size_t)n * sizeof(float)), "alloc ws y");
+    gpu_weighted_sum(dx, dw, k, n, dy);
+    cuda_check(cudaDeviceSynchronize(), "sync ws");
+    std::vector<float> gy((std::size_t)n), cy((std::size_t)n);
+    cuda_check(cudaMemcpy(gy.data(), dy, gy.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H ws");
+    for (std::int64_t i = 0; i < n; ++i) {
+      float acc = w[0] * x[(std::size_t)i];
+      for (std::int64_t j = 1; j < k; ++j) acc += w[(std::size_t)j] * x[(std::size_t)(j * n + i)];
+      cy[(std::size_t)i] = acc;
+    }
+    check_close_dual("gpu_weighted_sum k=4", gy, cy, 1e-6, 1e-6);
+    cudaFree(dx);
+    cudaFree(dw);
+    cudaFree(dy);
+  }
+
+  // silu_mul (SwiGLU)
+  {
+    const std::int64_t n = 1024;
+    const std::vector<float> gate = uniform_f32(n, 4301);
+    const std::vector<float> up = uniform_f32(n, 4302);
+    float* dg = dalloc_and_copy(gate);
+    float* du = dalloc_and_copy(up);
+    float* dy = nullptr;
+    cuda_check(cudaMalloc(&dy, (std::size_t)n * sizeof(float)), "alloc silu_mul y");
+    gpu_silu_mul(dg, du, dy, n);
+    cuda_check(cudaDeviceSynchronize(), "sync silu_mul");
+    std::vector<float> gy((std::size_t)n), cy((std::size_t)n);
+    cuda_check(cudaMemcpy(gy.data(), dy, gy.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H silu_mul");
+    for (std::int64_t i = 0; i < n; ++i) cy[(std::size_t)i] = silu_cpu(gate[(std::size_t)i]) * up[(std::size_t)i];
+    check_close_dual("gpu_silu_mul", gy, cy, 1e-5, 1e-6);
+    cudaFree(dg);
+    cudaFree(du);
+    cudaFree(dy);
+  }
+
+  // bias_add（含 bias=null）
+  {
+    const std::int64_t rows = 5, cols = 37;
+    const std::vector<float> x = uniform_f32(rows * cols, 4401);
+    const std::vector<float> bias = uniform_f32(cols, 4402);
+    float* dx = dalloc_and_copy(x);
+    float* db = dalloc_and_copy(bias);
+    float* dy = nullptr;
+    cuda_check(cudaMalloc(&dy, (std::size_t)(rows * cols) * sizeof(float)), "alloc bias y");
+    std::vector<float> gy((std::size_t)(rows * cols)), cy((std::size_t)(rows * cols));
+    gpu_bias_add(dx, db, rows, cols, dy);
+    cuda_check(cudaDeviceSynchronize(), "sync bias_add");
+    cuda_check(cudaMemcpy(gy.data(), dy, gy.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H bias");
+    for (std::int64_t r = 0; r < rows; ++r) {
+      for (std::int64_t c = 0; c < cols; ++c) {
+        const std::size_t i = (std::size_t)(r * cols + c);
+        cy[i] = x[i] + bias[(std::size_t)c];
+      }
+    }
+    check_close_dual("gpu_bias_add", gy, cy, 1e-6, 1e-6);
+    gpu_bias_add(dx, nullptr, rows, cols, dy);
+    cuda_check(cudaDeviceSynchronize(), "sync bias_add null");
+    cuda_check(cudaMemcpy(gy.data(), dy, gy.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H bias null");
+    check_close_dual("gpu_bias_add null", gy, x, 1e-6, 1e-6);
+    cudaFree(dx);
+    cudaFree(db);
+    cudaFree(dy);
+  }
+
+  // deinterleave_qgate：[heads, 2*hd] -> q/gate 各 [heads, hd]
+  {
+    const std::int64_t heads = 4, hd = 8;
+    const std::vector<float> src = uniform_f32(heads * 2 * hd, 4501);
+    float* dsrc = dalloc_and_copy(src);
+    float* dq = nullptr;
+    float* dgate = nullptr;
+    cuda_check(cudaMalloc(&dq, (std::size_t)(heads * hd) * sizeof(float)), "alloc q");
+    cuda_check(cudaMalloc(&dgate, (std::size_t)(heads * hd) * sizeof(float)), "alloc gate");
+    gpu_deinterleave_qgate(dsrc, heads, hd, dq, dgate);
+    cuda_check(cudaDeviceSynchronize(), "sync deinterleave");
+    std::vector<float> gq((std::size_t)(heads * hd)), gg((std::size_t)(heads * hd));
+    cuda_check(cudaMemcpy(gq.data(), dq, gq.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H q");
+    cuda_check(cudaMemcpy(gg.data(), dgate, gg.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H gate");
+    std::vector<float> cq((std::size_t)(heads * hd)), cg((std::size_t)(heads * hd));
+    for (std::int64_t h = 0; h < heads; ++h) {
+      for (std::int64_t d = 0; d < hd; ++d) {
+        cq[(std::size_t)(h * hd + d)] = src[(std::size_t)(h * 2 * hd + d)];
+        cg[(std::size_t)(h * hd + d)] = src[(std::size_t)(h * 2 * hd + hd + d)];
+      }
+    }
+    check_close_dual("gpu_deinterleave_qgate q", gq, cq, 1e-6, 1e-6);
+    check_close_dual("gpu_deinterleave_qgate gate", gg, cg, 1e-6, 1e-6);
+    cudaFree(dsrc);
+    cudaFree(dq);
+    cudaFree(dgate);
+  }
+
+  // expand_heads：dst[h] = src[h / group]
+  {
+    const std::int64_t src_heads = 2, dst_heads = 8, hd = 8;
+    const std::vector<float> src = uniform_f32(src_heads * hd, 4601);
+    float* dsrc = dalloc_and_copy(src);
+    float* ddst = nullptr;
+    cuda_check(cudaMalloc(&ddst, (std::size_t)(dst_heads * hd) * sizeof(float)), "alloc expand dst");
+    gpu_expand_heads(dsrc, src_heads, dst_heads, hd, ddst);
+    cuda_check(cudaDeviceSynchronize(), "sync expand");
+    std::vector<float> gd((std::size_t)(dst_heads * hd));
+    cuda_check(cudaMemcpy(gd.data(), ddst, gd.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H expand");
+    const std::int64_t group = dst_heads / src_heads;
+    std::vector<float> cd((std::size_t)(dst_heads * hd));
+    for (std::int64_t h = 0; h < dst_heads; ++h) {
+      for (std::int64_t d = 0; d < hd; ++d) cd[(std::size_t)(h * hd + d)] = src[(std::size_t)((h / group) * hd + d)];
+    }
+    check_close_dual("gpu_expand_heads 2->8", gd, cd, 1e-6, 1e-6);
+    cudaFree(dsrc);
+    cudaFree(ddst);
+  }
+
+  // bf16 -> f32 / f16 -> f32（逐位）
+  {
+    std::vector<std::uint16_t> bf = {0x0000, 0x8000, 0x3F80, 0xBF80, 0x7F80, 0xFF80, 0x7FC0, 0x0001, 0xFFFF};
+    std::vector<std::uint16_t> hf = {0x0000, 0x8000, 0x3C00, 0xBC00, 0x7C00, 0xFC00, 0x7E00, 0x0001, 0xFBFF};
+    std::mt19937 rng(4701);
+    for (int i = 0; i < 2048; ++i) {
+      bf.push_back((std::uint16_t)(rng() & 0xFFFF));
+      hf.push_back((std::uint16_t)(rng() & 0xFFFF));
+    }
+    // bf16
+    {
+      const std::int64_t n = (std::int64_t)bf.size();
+      std::uint16_t* dsrc = dalloc_and_copy(bf);
+      float* ddst = nullptr;
+      cuda_check(cudaMalloc(&ddst, (std::size_t)n * sizeof(float)), "alloc bf dst");
+      gpu_bf16_to_f32(dsrc, ddst, n);
+      cuda_check(cudaDeviceSynchronize(), "sync bf16");
+      std::vector<float> gy((std::size_t)n);
+      cuda_check(cudaMemcpy(gy.data(), ddst, gy.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H bf16");
+      std::size_t mism = 0;
+      for (std::int64_t i = 0; i < n; ++i) {
+        const std::uint32_t bits = (std::uint32_t)bf[(std::size_t)i] << 16;
+        std::uint32_t gb = 0;
+        std::memcpy(&gb, &gy[(std::size_t)i], 4);
+        if (gb != bits) ++mism;
+      }
+      CHECK(mism == 0, "gpu_bf16_to_f32 bitwise mismatch=%zu", mism);
+      std::printf("  gpu_bf16_to_f32 n=%lld bitwise_mismatch=%zu\n", (long long)n, mism);
+      cudaFree(dsrc);
+      cudaFree(ddst);
+    }
+    // f16（NaN 只比 NaN，其余逐位）
+    {
+      const std::int64_t n = (std::int64_t)hf.size();
+      std::uint16_t* dsrc = dalloc_and_copy(hf);
+      float* ddst = nullptr;
+      cuda_check(cudaMalloc(&ddst, (std::size_t)n * sizeof(float)), "alloc f16 dst");
+      gpu_f16_to_f32(dsrc, ddst, n);
+      cuda_check(cudaDeviceSynchronize(), "sync f16");
+      std::vector<float> gy((std::size_t)n);
+      cuda_check(cudaMemcpy(gy.data(), ddst, gy.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H f16");
+      std::size_t mism = 0;
+      for (std::int64_t i = 0; i < n; ++i) {
+        const float cf = pt10_half_to_float(hf[(std::size_t)i]);
+        const float gf = gy[(std::size_t)i];
+        if (std::isnan(cf)) {
+          if (!std::isnan(gf)) ++mism;
+          continue;
+        }
+        std::uint32_t gb = 0, cb = 0;
+        std::memcpy(&gb, &gf, 4);
+        std::memcpy(&cb, &cf, 4);
+        if (gb != cb) ++mism;
+      }
+      CHECK(mism == 0, "gpu_f16_to_f32 bitwise mismatch=%zu", mism);
+      std::printf("  gpu_f16_to_f32 n=%lld bitwise_mismatch=%zu\n", (long long)n, mism);
+      cudaFree(dsrc);
+      cudaFree(ddst);
+    }
+  }
+
+  // gather_rows
+  {
+    const std::int64_t rows = 10, row_len = 13, n = 6;
+    const std::vector<float> table = uniform_f32(rows * row_len, 4801);
+    const std::vector<std::int32_t> idx = {7, 0, 3, 9, 1, 1};
+    float* dt = dalloc_and_copy(table);
+    std::int32_t* di = dalloc_and_copy(idx);
+    float* dout = nullptr;
+    cuda_check(cudaMalloc(&dout, (std::size_t)(n * row_len) * sizeof(float)), "alloc gather out");
+    gpu_gather_rows(dt, di, n, row_len, dout);
+    cuda_check(cudaDeviceSynchronize(), "sync gather");
+    std::vector<float> go((std::size_t)(n * row_len)), co((std::size_t)(n * row_len));
+    cuda_check(cudaMemcpy(go.data(), dout, go.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H gather");
+    for (std::int64_t r = 0; r < n; ++r) {
+      for (std::int64_t c = 0; c < row_len; ++c) {
+        co[(std::size_t)(r * row_len + c)] = table[(std::size_t)(idx[(std::size_t)r] * row_len + c)];
+      }
+    }
+    check_close_dual("gpu_gather_rows", go, co, 1e-6, 1e-6);
+    cudaFree(dt);
+    cudaFree(di);
+    cudaFree(dout);
+  }
+}
+
 int main() {
   std::printf("pt10_test_gpu_ops start\n");
   test_elementwise();
@@ -2477,6 +2749,7 @@ int main() {
   test_hc();
   test_embedding_finalnorm_lmhead();
   test_real_geometry_ops();
+  test_additive_small_ops();
   test_fused_layers();
   // 退出码语义：合成路径有失败 → 1（优先，不被 SKIP 掩盖）；
   // 合成路径全过且真实 gate 被跳过 → 77（ctest SKIP_RETURN_CODE）；全过 → 0。

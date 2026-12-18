@@ -1,6 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // 自写：dot / GEMV（fp32 与 GGUF 块量化权重直读）+ 块反量化。面向 sm_75（T10）的 B=1 decode 路径。
 // 无 fast math；块解码公式全部取自 block_decode.hpp（与 CPU 参考实现同一份代码，逐位一致）。
+//
+// M3-2（T-2，worker-kernel）吞吐重构（配方参考，未复制代码行）：
+//   - ninfer-t10 src/ops/linear/gguf/ggml_bridge_vec.cuh（Apache-2.0）：warp 行映射 +
+//     每 slice 一次解码成寄存器里的权重字再与激活点积；本文件据此改写为「每 lane 每次迭代
+//     处理 8 个连续/成组元素、float4 激活载入、多累加器 ILP、4 字节权重载入」。
+//   - llama.cpp ggml-cuda vec_dot 配方（经 ninfer-t10 与 PORTING.md 既有口径转述）：K-quant
+//     每 64 元素组共享一组 scale/min，先解到寄存器再乘加；IQ4_NL 码表寄存器合成。
+//   - references/shale（MIT）：仅借设计（warp 内多 lane 分工、多累加器），未复制代码。
+// 数值口径：权重按 float 解码后与 fp32 激活 FMA；归约顺序从「单累加器顺序加」改为
+// 「每组 8 个独立累加器、末尾树合并」，仍满足 pt10_test_kernels 的 norm_rel < 1e-4 门。
 #include "kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -27,6 +37,25 @@ __device__ __forceinline__ float warp_reduce_sum(float v) {
   for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
   return v;
 }
+
+__device__ __forceinline__ uint16_t ld_u16(const void* p) {
+  return __ldg(reinterpret_cast<const unsigned short*>(p));
+}
+
+__device__ __forceinline__ uint32_t ld_u32_aligned(const void* p) {
+  return __ldg(reinterpret_cast<const uint32_t*>(p));
+}
+
+// 2 字节对齐地址上的 4 字节载入（GGUF 块头 2B 的 d/dmin 使块内 payload 至少 2B 对齐，
+// 但块步长 34/18/210 不保证 4B 对齐）；两条 u16 载入合成为一个字，比 4 条字节载入少一半指令。
+__device__ __forceinline__ uint32_t ld_u32_even(const void* p) {
+  const uint8_t* b = reinterpret_cast<const uint8_t*>(p);
+  const uint32_t lo = (uint32_t)ld_u16(b);
+  const uint32_t hi = (uint32_t)ld_u16(b + 2);
+  return lo | (hi << 16);
+}
+
+__device__ __forceinline__ float half_at(const void* p) { return pt10_half_to_float(ld_u16(p)); }
 
 // ---------------------------------------------------------------------------
 // dot_f32：单 block 归约（保持确定性加法顺序：线程内顺序和 + 固定树归约）。
@@ -74,7 +103,13 @@ __global__ void gemv_f32_kernel(const float* __restrict__ w, const float* __rest
 }
 
 // ---------------------------------------------------------------------------
-// gemv_quant：每个 warp 负责一个输出行；lane 按元素位置分工。
+// gemv_quant（M3-2 向量化）：每个 warp 负责一个输出行；每个 lane 每次迭代处理 8 个元素
+// （两个 float4 激活载入），用 8 个独立累加器保 ILP，末尾树合并后做 warp 归约。
+//   - Q8_0：8 lane/块（每 lane 8B int8，2×float4），每 warp 迭代 8 块（8 个 32 值块）。
+//   - Q4_0 / IQ4_NL：4 lane/块（每 lane 4B nibble → 8 值，低 nibble 4 个 + 高 nibble 4 个，
+//     分别对应元素 4*sub..+3 与 16+4*sub..+3），每 warp 迭代 8 块。
+//   - Q4_K / Q5_K / Q6_K：32 lane/块（每 lane 4B 权重字 → 8 值），每 warp 迭代 1 个 256 值块，
+//     scale/min 在寄存器里一次解出（每 64 元素组一组），Q5_K 的 4 位高位由 qh 字移位掩码展开。
 // ---------------------------------------------------------------------------
 template <DType DT>
 __device__ __forceinline__ float quant_row_dot(const void* __restrict__ wrow, const float* __restrict__ x,
@@ -85,14 +120,30 @@ __device__ __forceinline__ float quant_row_dot<DType::Q8_0>(const void* __restri
                                                             const float* __restrict__ x, long long cols,
                                                             int lane) {
   const long long nb = cols / 32;
-  const BlockQ8_0* blk = reinterpret_cast<const BlockQ8_0*>(wrow);
-  float acc = 0.0f;
-  for (long long b = 0; b < nb; ++b) {
-    const float d = pt10_half_to_float(blk[b].d);
-    const long long e = b * 32 + lane;
-    acc = fmaf(d * (float)blk[b].qs[lane], x[e], acc);
+  const uint8_t* base = reinterpret_cast<const uint8_t*>(wrow);
+  const int grp = lane >> 2;  // 8 blocks per warp iteration
+  const int sub = lane & 3;   // 8 bytes per lane per block
+  float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f, a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
+  for (long long b0 = 0; b0 < nb; b0 += 8) {
+    const long long b = b0 + grp;
+    if (b >= nb) continue;
+    const uint8_t* blk = base + (std::size_t)b * sizeof(BlockQ8_0);
+    const float d = half_at(blk);
+    const uint32_t w0 = ld_u32_even(blk + 2 + sub * 8);
+    const uint32_t w1 = ld_u32_even(blk + 2 + sub * 8 + 4);
+    const long long e = b * 32 + sub * 8;
+    const float4 x0 = *reinterpret_cast<const float4*>(x + e);
+    const float4 x1 = *reinterpret_cast<const float4*>(x + e + 4);
+    a0 = fmaf(d * (float)(int8_t)(w0 & 0xFFu), x0.x, a0);
+    a1 = fmaf(d * (float)(int8_t)((w0 >> 8) & 0xFFu), x0.y, a1);
+    a2 = fmaf(d * (float)(int8_t)((w0 >> 16) & 0xFFu), x0.z, a2);
+    a3 = fmaf(d * (float)(int8_t)((w0 >> 24) & 0xFFu), x0.w, a3);
+    a4 = fmaf(d * (float)(int8_t)(w1 & 0xFFu), x1.x, a4);
+    a5 = fmaf(d * (float)(int8_t)((w1 >> 8) & 0xFFu), x1.y, a5);
+    a6 = fmaf(d * (float)(int8_t)((w1 >> 16) & 0xFFu), x1.z, a6);
+    a7 = fmaf(d * (float)(int8_t)((w1 >> 24) & 0xFFu), x1.w, a7);
   }
-  return warp_reduce_sum(acc);
+  return ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
 }
 
 template <>
@@ -100,18 +151,59 @@ __device__ __forceinline__ float quant_row_dot<DType::Q4_0>(const void* __restri
                                                             const float* __restrict__ x, long long cols,
                                                             int lane) {
   const long long nb = cols / 32;
-  const BlockQ4_0* blk = reinterpret_cast<const BlockQ4_0*>(wrow);
-  float acc = 0.0f;
-  const int byte = lane & 15;
-  const int high = lane >> 4;
-  for (long long b = 0; b < nb; ++b) {
-    const float d = pt10_half_to_float(blk[b].d);
-    const uint8_t qb = blk[b].qs[byte];
-    const int q = (high ? (int)(qb >> 4) : (int)(qb & 0x0Fu)) - 8;
-    const long long e = b * 32 + lane;
-    acc = fmaf(d * (float)q, x[e], acc);
+  const uint8_t* base = reinterpret_cast<const uint8_t*>(wrow);
+  const int grp = lane >> 2;  // 8 blocks per warp iteration
+  const int sub = lane & 3;   // 4 bytes -> 8 nibble values
+  float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f, a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
+  for (long long b0 = 0; b0 < nb; b0 += 8) {
+    const long long b = b0 + grp;
+    if (b >= nb) continue;
+    const uint8_t* blk = base + (std::size_t)b * sizeof(BlockQ4_0);
+    const float d = half_at(blk);
+    const uint32_t w = ld_u32_even(blk + 2 + sub * 4);
+    const long long e = b * 32 + sub * 4;
+    const float4 x0 = *reinterpret_cast<const float4*>(x + e);
+    const float4 x1 = *reinterpret_cast<const float4*>(x + e + 16);
+    a0 = fmaf(d * (float)((int)(w & 0x0Fu) - 8), x0.x, a0);
+    a1 = fmaf(d * (float)((int)((w >> 8) & 0x0Fu) - 8), x0.y, a1);
+    a2 = fmaf(d * (float)((int)((w >> 16) & 0x0Fu) - 8), x0.z, a2);
+    a3 = fmaf(d * (float)((int)((w >> 24) & 0x0Fu) - 8), x0.w, a3);
+    a4 = fmaf(d * (float)((int)((w >> 4) & 0x0Fu) - 8), x1.x, a4);
+    a5 = fmaf(d * (float)((int)((w >> 12) & 0x0Fu) - 8), x1.y, a5);
+    a6 = fmaf(d * (float)((int)((w >> 20) & 0x0Fu) - 8), x1.z, a6);
+    a7 = fmaf(d * (float)((int)((w >> 28) & 0x0Fu) - 8), x1.w, a7);
   }
-  return warp_reduce_sum(acc);
+  return ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+}
+
+template <>
+__device__ __forceinline__ float quant_row_dot<DType::IQ4_NL>(const void* __restrict__ wrow,
+                                                              const float* __restrict__ x, long long cols,
+                                                              int lane) {
+  const long long nb = cols / 32;
+  const uint8_t* base = reinterpret_cast<const uint8_t*>(wrow);
+  const int grp = lane >> 2;
+  const int sub = lane & 3;
+  float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f, a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
+  for (long long b0 = 0; b0 < nb; b0 += 8) {
+    const long long b = b0 + grp;
+    if (b >= nb) continue;
+    const uint8_t* blk = base + (std::size_t)b * sizeof(BlockIQ4_NL);
+    const float d = half_at(blk);
+    const uint32_t w = ld_u32_even(blk + 2 + sub * 4);
+    const long long e = b * 32 + sub * 4;
+    const float4 x0 = *reinterpret_cast<const float4*>(x + e);
+    const float4 x1 = *reinterpret_cast<const float4*>(x + e + 16);
+    a0 = fmaf(d * (float)iq4nl_value((int)(w & 0x0Fu)), x0.x, a0);
+    a1 = fmaf(d * (float)iq4nl_value((int)((w >> 8) & 0x0Fu)), x0.y, a1);
+    a2 = fmaf(d * (float)iq4nl_value((int)((w >> 16) & 0x0Fu)), x0.z, a2);
+    a3 = fmaf(d * (float)iq4nl_value((int)((w >> 24) & 0x0Fu)), x0.w, a3);
+    a4 = fmaf(d * (float)iq4nl_value((int)((w >> 4) & 0x0Fu)), x1.x, a4);
+    a5 = fmaf(d * (float)iq4nl_value((int)((w >> 12) & 0x0Fu)), x1.y, a5);
+    a6 = fmaf(d * (float)iq4nl_value((int)((w >> 20) & 0x0Fu)), x1.z, a6);
+    a7 = fmaf(d * (float)iq4nl_value((int)((w >> 28) & 0x0Fu)), x1.w, a7);
+  }
+  return ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
 }
 
 template <>
@@ -120,28 +212,34 @@ __device__ __forceinline__ float quant_row_dot<DType::Q4_K>(const void* __restri
                                                             int lane) {
   const long long nb = cols / 256;
   const BlockQ4_K* blk = reinterpret_cast<const BlockQ4_K*>(wrow);
-  float acc = 0.0f;
+  const int j = lane >> 3;    // 64-element group (4 groups)
+  const int sub = lane & 7;   // 4-byte chunk inside the group's 32 qs bytes
+  float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f, a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
   for (long long k = 0; k < nb; ++k) {
-    const float d = pt10_half_to_float(blk[k].d);
-    const float mn = pt10_half_to_float(blk[k].dmin);
-#pragma unroll
-    for (int c = 0; c < 4; ++c) {
-      uint8_t sc0, mm0, sc1, mm1;
-      q4k_scale_min(blk[k].scales, 2 * c + 0, sc0, mm0);
-      q4k_scale_min(blk[k].scales, 2 * c + 1, sc1, mm1);
-      const float d1 = d * (float)sc0;
-      const float m1 = mn * (float)mm0;
-      const float d2 = d * (float)sc1;
-      const float m2 = mn * (float)mm1;
-      const uint8_t qv = blk[k].qs[c * 32 + lane];
-      const long long e0 = k * 256 + c * 64 + lane;
-      const float w0 = d1 * (float)(int)(qv & 0x0Fu) - m1;
-      const float w1 = d2 * (float)(int)(qv >> 4) - m2;
-      acc = fmaf(w0, x[e0], acc);
-      acc = fmaf(w1, x[e0 + 32], acc);
-    }
+    const BlockQ4_K* bk = blk + k;
+    const uint32_t qw = ld_u32_aligned(reinterpret_cast<const uint32_t*>(bk->qs) + lane);
+    uint8_t sc0, mm0, sc1, mm1;
+    q4k_scale_min(bk->scales, 2 * j + 0, sc0, mm0);
+    q4k_scale_min(bk->scales, 2 * j + 1, sc1, mm1);
+    const float d = half_at(&bk->d);
+    const float mn = half_at(&bk->dmin);
+    const float d1 = d * (float)sc0;
+    const float m1 = mn * (float)mm0;
+    const float d2 = d * (float)sc1;
+    const float m2 = mn * (float)mm1;
+    const long long e = k * 256 + j * 64 + sub * 4;
+    const float4 x0 = *reinterpret_cast<const float4*>(x + e);
+    const float4 x1 = *reinterpret_cast<const float4*>(x + e + 32);
+    a0 = fmaf(d1 * (float)(int)(qw & 0x0Fu) - m1, x0.x, a0);
+    a1 = fmaf(d1 * (float)(int)((qw >> 8) & 0x0Fu) - m1, x0.y, a1);
+    a2 = fmaf(d1 * (float)(int)((qw >> 16) & 0x0Fu) - m1, x0.z, a2);
+    a3 = fmaf(d1 * (float)(int)((qw >> 24) & 0x0Fu) - m1, x0.w, a3);
+    a4 = fmaf(d2 * (float)(int)((qw >> 4) & 0x0Fu) - m2, x1.x, a4);
+    a5 = fmaf(d2 * (float)(int)((qw >> 12) & 0x0Fu) - m2, x1.y, a5);
+    a6 = fmaf(d2 * (float)(int)((qw >> 20) & 0x0Fu) - m2, x1.z, a6);
+    a7 = fmaf(d2 * (float)(int)((qw >> 28) & 0x0Fu) - m2, x1.w, a7);
   }
-  return warp_reduce_sum(acc);
+  return ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
 }
 
 template <>
@@ -150,31 +248,37 @@ __device__ __forceinline__ float quant_row_dot<DType::Q5_K>(const void* __restri
                                                             int lane) {
   const long long nb = cols / 256;
   const BlockQ5_K* blk = reinterpret_cast<const BlockQ5_K*>(wrow);
-  float acc = 0.0f;
+  const int j = lane >> 3;
+  const int sub = lane & 7;
+  float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f, a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
   for (long long k = 0; k < nb; ++k) {
-    const float d = pt10_half_to_float(blk[k].d);
-    const float mn = pt10_half_to_float(blk[k].dmin);
-#pragma unroll
-    for (int c = 0; c < 4; ++c) {
-      uint8_t sc0, mm0, sc1, mm1;
-      q4k_scale_min(blk[k].scales, 2 * c + 0, sc0, mm0);
-      q4k_scale_min(blk[k].scales, 2 * c + 1, sc1, mm1);
-      const float d1 = d * (float)sc0;
-      const float m1 = mn * (float)mm0;
-      const float d2 = d * (float)sc1;
-      const float m2 = mn * (float)mm1;
-      const uint8_t qv = blk[k].qs[c * 32 + lane];
-      const uint8_t qhb = blk[k].qh[lane];
-      const int lo = (int)(qv & 0x0Fu) + ((qhb & (1u << (2 * c))) ? 16 : 0);
-      const int hi = (int)(qv >> 4) + ((qhb & (2u << (2 * c))) ? 16 : 0);
-      const long long e0 = k * 256 + c * 64 + lane;
-      const float w0 = d1 * (float)lo - m1;
-      const float w1 = d2 * (float)hi - m2;
-      acc = fmaf(w0, x[e0], acc);
-      acc = fmaf(w1, x[e0 + 32], acc);
-    }
+    const BlockQ5_K* bk = blk + k;
+    const uint32_t qw = ld_u32_aligned(reinterpret_cast<const uint32_t*>(bk->qs) + lane);
+    const uint32_t qhw = ld_u32_aligned(reinterpret_cast<const uint32_t*>(bk->qh) + sub);
+    const uint32_t lo_bits = (qhw >> (2 * j)) & 0x01010101u;
+    const uint32_t hi_bits = (qhw >> (2 * j + 1)) & 0x01010101u;
+    uint8_t sc0, mm0, sc1, mm1;
+    q4k_scale_min(bk->scales, 2 * j + 0, sc0, mm0);
+    q4k_scale_min(bk->scales, 2 * j + 1, sc1, mm1);
+    const float d = half_at(&bk->d);
+    const float mn = half_at(&bk->dmin);
+    const float d1 = d * (float)sc0;
+    const float m1 = mn * (float)mm0;
+    const float d2 = d * (float)sc1;
+    const float m2 = mn * (float)mm1;
+    const long long e = k * 256 + j * 64 + sub * 4;
+    const float4 x0 = *reinterpret_cast<const float4*>(x + e);
+    const float4 x1 = *reinterpret_cast<const float4*>(x + e + 32);
+    a0 = fmaf(d1 * (float)((int)(qw & 0x0Fu) + (((lo_bits) & 1u) ? 16 : 0)) - m1, x0.x, a0);
+    a1 = fmaf(d1 * (float)((int)((qw >> 8) & 0x0Fu) + (((lo_bits >> 8) & 1u) ? 16 : 0)) - m1, x0.y, a1);
+    a2 = fmaf(d1 * (float)((int)((qw >> 16) & 0x0Fu) + (((lo_bits >> 16) & 1u) ? 16 : 0)) - m1, x0.z, a2);
+    a3 = fmaf(d1 * (float)((int)((qw >> 24) & 0x0Fu) + (((lo_bits >> 24) & 1u) ? 16 : 0)) - m1, x0.w, a3);
+    a4 = fmaf(d2 * (float)((int)((qw >> 4) & 0x0Fu) + (((hi_bits) & 1u) ? 16 : 0)) - m2, x1.x, a4);
+    a5 = fmaf(d2 * (float)((int)((qw >> 12) & 0x0Fu) + (((hi_bits >> 8) & 1u) ? 16 : 0)) - m2, x1.y, a5);
+    a6 = fmaf(d2 * (float)((int)((qw >> 20) & 0x0Fu) + (((hi_bits >> 16) & 1u) ? 16 : 0)) - m2, x1.z, a6);
+    a7 = fmaf(d2 * (float)((int)((qw >> 28) & 0x0Fu) + (((hi_bits >> 24) & 1u) ? 16 : 0)) - m2, x1.w, a7);
   }
-  return warp_reduce_sum(acc);
+  return ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
 }
 
 template <>
@@ -182,51 +286,42 @@ __device__ __forceinline__ float quant_row_dot<DType::Q6_K>(const void* __restri
                                                             const float* __restrict__ x, long long cols,
                                                             int lane) {
   const long long nb = cols / 256;
-  const BlockQ6_K* blk = reinterpret_cast<const BlockQ6_K*>(wrow);
-  float acc = 0.0f;
+  const uint8_t* base = reinterpret_cast<const uint8_t*>(wrow);
+  const int h = lane >> 4;        // 128-element half of the 256 block
+  const int p = (lane & 15) * 4;  // 4-byte chunk offset within the half's 64 ql bytes
+  const int isel = (p & 16) ? 1 : 0;
+  const int sbase = h * 8 + isel;
+  const int slo = (p < 32) ? sbase : sbase + 2;
+  const int shi = (p < 32) ? sbase + 4 : sbase + 6;
+  const int sh_lo = (p < 32) ? 0 : 2;
+  const int sh_hi = (p < 32) ? 4 : 6;
+  const int qh_off = 128 + h * 32 + (p & 31);
+  float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f, a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
   for (long long k = 0; k < nb; ++k) {
-    const float d = pt10_half_to_float(blk[k].d);
-#pragma unroll
-    for (int h = 0; h < 2; ++h) {
-      const uint8_t* ql = blk[k].ql + h * 64;
-      const uint8_t* qh = blk[k].qh + h * 32;
-      const int8_t* sc = blk[k].scales + h * 8;
-      const int is = lane >> 4;
-      const int q1 = (int)((ql[lane + 0] & 0x0Fu) | (((qh[lane] >> 0) & 3u) << 4)) - 32;
-      const int q2 = (int)((ql[lane + 32] & 0x0Fu) | (((qh[lane] >> 2) & 3u) << 4)) - 32;
-      const int q3 = (int)((ql[lane + 0] >> 4) | (((qh[lane] >> 4) & 3u) << 4)) - 32;
-      const int q4 = (int)((ql[lane + 32] >> 4) | (((qh[lane] >> 6) & 3u) << 4)) - 32;
-      const long long base = k * 256 + h * 128 + lane;
-      const float w1 = d * (float)sc[is + 0] * (float)q1;
-      const float w2 = d * (float)sc[is + 2] * (float)q2;
-      const float w3 = d * (float)sc[is + 4] * (float)q3;
-      const float w4 = d * (float)sc[is + 6] * (float)q4;
-      acc = fmaf(w1, x[base], acc);
-      acc = fmaf(w2, x[base + 32], acc);
-      acc = fmaf(w3, x[base + 64], acc);
-      acc = fmaf(w4, x[base + 96], acc);
-    }
+    const uint8_t* bk = base + (std::size_t)k * sizeof(BlockQ6_K);
+    const uint32_t qw = ld_u32_even(bk + h * 64 + p);
+    const uint32_t qhw = ld_u32_even(bk + qh_off);
+    const int8_t* sc = reinterpret_cast<const int8_t*>(bk + 192);
+    const float d = half_at(bk + 208);
+    const float dl = d * (float)sc[slo];
+    const float dh = d * (float)sc[shi];
+    const long long e = k * 256 + h * 128 + p;
+    const float4 x0 = *reinterpret_cast<const float4*>(x + e);
+    const float4 x1 = *reinterpret_cast<const float4*>(x + e + 64);
+    const int ql0 = (int)(qw & 0xFFu), ql1 = (int)((qw >> 8) & 0xFFu);
+    const int ql2 = (int)((qw >> 16) & 0xFFu), ql3 = (int)((qw >> 24) & 0xFFu);
+    const int qh0 = (int)(qhw & 0xFFu), qh1 = (int)((qhw >> 8) & 0xFFu);
+    const int qh2 = (int)((qhw >> 16) & 0xFFu), qh3 = (int)((qhw >> 24) & 0xFFu);
+    a0 = fmaf(dl * (float)(((ql0 & 0x0F) | (((qh0 >> sh_lo) & 3) << 4)) - 32), x0.x, a0);
+    a1 = fmaf(dl * (float)(((ql1 & 0x0F) | (((qh1 >> sh_lo) & 3) << 4)) - 32), x0.y, a1);
+    a2 = fmaf(dl * (float)(((ql2 & 0x0F) | (((qh2 >> sh_lo) & 3) << 4)) - 32), x0.z, a2);
+    a3 = fmaf(dl * (float)(((ql3 & 0x0F) | (((qh3 >> sh_lo) & 3) << 4)) - 32), x0.w, a3);
+    a4 = fmaf(dh * (float)(((ql0 >> 4) | (((qh0 >> sh_hi) & 3) << 4)) - 32), x1.x, a4);
+    a5 = fmaf(dh * (float)(((ql1 >> 4) | (((qh1 >> sh_hi) & 3) << 4)) - 32), x1.y, a5);
+    a6 = fmaf(dh * (float)(((ql2 >> 4) | (((qh2 >> sh_hi) & 3) << 4)) - 32), x1.z, a6);
+    a7 = fmaf(dh * (float)(((ql3 >> 4) | (((qh3 >> sh_hi) & 3) << 4)) - 32), x1.w, a7);
   }
-  return warp_reduce_sum(acc);
-}
-
-template <>
-__device__ __forceinline__ float quant_row_dot<DType::IQ4_NL>(const void* __restrict__ wrow,
-                                                              const float* __restrict__ x, long long cols,
-                                                              int lane) {
-  const long long nb = cols / 32;
-  const BlockIQ4_NL* blk = reinterpret_cast<const BlockIQ4_NL*>(wrow);
-  float acc = 0.0f;
-  const int byte = lane & 15;
-  const int high = lane >> 4;
-  for (long long b = 0; b < nb; ++b) {
-    const float d = pt10_half_to_float(blk[b].d);
-    const uint8_t qb = blk[b].qs[byte];
-    const int nib = high ? (int)(qb >> 4) : (int)(qb & 0x0Fu);
-    const long long e = b * 32 + lane;
-    acc = fmaf(d * (float)iq4nl_value(nib), x[e], acc);
-  }
-  return warp_reduce_sum(acc);
+  return ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
 }
 
 template <DType DT>
@@ -240,7 +335,7 @@ __global__ void gemv_quant_kernel(const void* __restrict__ w, const float* __res
   const long long block_elems = gguf_block_elements(DT);
   const std::size_t row_bytes = (std::size_t)(cols / block_elems) * block_bytes;
   const void* wrow = reinterpret_cast<const uint8_t*>(w) + (std::size_t)row * row_bytes;
-  const float acc = quant_row_dot<DT>(wrow, x, cols, lane);
+  const float acc = warp_reduce_sum(quant_row_dot<DT>(wrow, x, cols, lane));
   if (lane == 0) y[row] = acc;
 }
 

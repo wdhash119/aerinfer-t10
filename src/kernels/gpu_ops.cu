@@ -31,6 +31,7 @@
 
 #include "gpu_ops.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -767,6 +768,121 @@ __global__ void lm_head_kernel(const float* __restrict__ hidden, const float* __
   if (threadIdx.x == 0) logits[r] = red[0];
 }
 
+// ---------------------------------------------------------------------------
+// M3-2 additive 小算子 / 融合算子（M3-2，owner: worker-kernel）
+// 逐元素运算用显式 __fmul_rn / __fadd_rn，不收缩 FMA，与 CPU 参考同序。
+// ---------------------------------------------------------------------------
+
+__global__ void add_kernel(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ y,
+                           long long n) {
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  y[i] = __fadd_rn(a[i], b[i]);
+}
+
+__global__ void mul_kernel(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ y,
+                           long long n) {
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  y[i] = __fmul_rn(a[i], b[i]);
+}
+
+__global__ void axpy_kernel(float* __restrict__ y, const float* __restrict__ x, float scale, long long n) {
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  y[i] = __fadd_rn(y[i], __fmul_rn(scale, x[i]));
+}
+
+__global__ void add_scaled_dev_kernel(float* __restrict__ y, const float* __restrict__ x,
+                                      const float* __restrict__ scale_dev, long long n) {
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const float scale = scale_dev[0];
+  y[i] = __fadd_rn(y[i], __fmul_rn(scale, x[i]));
+}
+
+__global__ void scale_dev_kernel(const float* __restrict__ x, const float* __restrict__ scale_dev,
+                                 float* __restrict__ y, long long n) {
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  y[i] = __fmul_rn(scale_dev[0], x[i]);
+}
+
+__global__ void weighted_sum_kernel(const float* __restrict__ x, const float* __restrict__ w_dev,
+                                    long long k, long long n, float* __restrict__ y) {
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  float acc = __fmul_rn(w_dev[0], x[i]);
+  for (long long j = 1; j < k; ++j) acc = __fadd_rn(acc, __fmul_rn(w_dev[j], x[j * n + i]));
+  y[i] = acc;
+}
+
+__global__ void silu_mul_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                float* __restrict__ y, long long n) {
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const float g = gate[i];
+  const float s = g / (1.0f + expf(-g));
+  y[i] = __fmul_rn(s, up[i]);
+}
+
+__global__ void bias_add_kernel(const float* __restrict__ x, const float* __restrict__ bias, long long rows,
+                                long long cols, float* __restrict__ y) {
+  const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  const long long total = rows * cols;
+  if (idx >= total) return;
+  const long long c = idx % cols;
+  const float b = bias != nullptr ? bias[c] : 0.0f;
+  y[idx] = __fadd_rn(x[idx], b);
+}
+
+__global__ void deinterleave_qgate_kernel(const float* __restrict__ src, long long heads,
+                                          long long head_dim, float* __restrict__ q,
+                                          float* __restrict__ gate) {
+  const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  const long long total = heads * head_dim;
+  if (idx >= total) return;
+  const long long h = idx / head_dim;
+  const long long d = idx % head_dim;
+  const long long base = h * 2 * head_dim;
+  q[idx] = src[base + d];
+  gate[idx] = src[base + head_dim + d];
+}
+
+__global__ void expand_heads_kernel(const float* __restrict__ src, long long src_heads, long long dst_heads,
+                                    long long head_dim, float* __restrict__ dst) {
+  const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  const long long total = dst_heads * head_dim;
+  if (idx >= total) return;
+  const long long h = idx / head_dim;
+  const long long d = idx % head_dim;
+  const long long group = dst_heads / src_heads;
+  dst[idx] = src[(h / group) * head_dim + d];
+}
+
+__global__ void bf16_to_f32_kernel(const unsigned short* __restrict__ src, float* __restrict__ dst, long long n) {
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  dst[i] = __uint_as_float((uint32_t)src[i] << 16);
+}
+
+__global__ void f16_to_f32_kernel(const unsigned short* __restrict__ src, float* __restrict__ dst, long long n) {
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  dst[i] = __half2float(__ushort_as_half(src[i]));
+}
+
+__global__ void gather_rows_kernel(const float* __restrict__ table, const int* __restrict__ idx, long long n,
+                                   long long row_len, float* __restrict__ out) {
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  const long long total = n * row_len;
+  if (i >= total) return;
+  const long long r = i / row_len;
+  const long long c = i % row_len;
+  const long long src_row = (long long)idx[r];
+  out[i] = table[src_row * row_len + c];
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -1040,6 +1156,129 @@ void gpu_lm_head(const float* hidden, const float* lm, std::int64_t vocab, std::
   lm_head_kernel<<<(int)vocab, kThreads, 0, s>>>(hidden, lm, (long long)vocab, (long long)hidden_dim,
                                                  logits);
   ck(cudaGetLastError(), "gpu_lm_head launch");
+}
+
+// ---------------------------------------------------------------------------
+// M3-2 additive 小算子 / 融合算子（公共 API）
+// ---------------------------------------------------------------------------
+
+void gpu_add(const float* a, const float* b, float* y, std::int64_t n, void* stream) {
+  if (n <= 0) throw Error(Error::Code::InvalidArgument, "gpu_add: n must be > 0");
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const int grid = (int)((n + kThreads - 1) / kThreads);
+  add_kernel<<<grid, kThreads, 0, s>>>(a, b, y, (long long)n);
+  ck(cudaGetLastError(), "gpu_add launch");
+}
+
+void gpu_mul(const float* a, const float* b, float* y, std::int64_t n, void* stream) {
+  if (n <= 0) throw Error(Error::Code::InvalidArgument, "gpu_mul: n must be > 0");
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const int grid = (int)((n + kThreads - 1) / kThreads);
+  mul_kernel<<<grid, kThreads, 0, s>>>(a, b, y, (long long)n);
+  ck(cudaGetLastError(), "gpu_mul launch");
+}
+
+void gpu_axpy(float* y, const float* x, float scale, std::int64_t n, void* stream) {
+  if (n <= 0) throw Error(Error::Code::InvalidArgument, "gpu_axpy: n must be > 0");
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const int grid = (int)((n + kThreads - 1) / kThreads);
+  axpy_kernel<<<grid, kThreads, 0, s>>>(y, x, scale, (long long)n);
+  ck(cudaGetLastError(), "gpu_axpy launch");
+}
+
+void gpu_add_scaled_dev(float* y, const float* x, const float* scale_dev, std::int64_t n, void* stream) {
+  if (n <= 0) throw Error(Error::Code::InvalidArgument, "gpu_add_scaled_dev: n must be > 0");
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const int grid = (int)((n + kThreads - 1) / kThreads);
+  add_scaled_dev_kernel<<<grid, kThreads, 0, s>>>(y, x, scale_dev, (long long)n);
+  ck(cudaGetLastError(), "gpu_add_scaled_dev launch");
+}
+
+void gpu_scale_dev(const float* x, const float* scale_dev, float* y, std::int64_t n, void* stream) {
+  if (n <= 0) throw Error(Error::Code::InvalidArgument, "gpu_scale_dev: n must be > 0");
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const int grid = (int)((n + kThreads - 1) / kThreads);
+  scale_dev_kernel<<<grid, kThreads, 0, s>>>(x, scale_dev, y, (long long)n);
+  ck(cudaGetLastError(), "gpu_scale_dev launch");
+}
+
+void gpu_weighted_sum(const float* x, const float* w_dev, std::int64_t k, std::int64_t n, float* y,
+                      void* stream) {
+  if (k <= 0 || n <= 0) throw Error(Error::Code::InvalidArgument, "gpu_weighted_sum: k/n must be > 0");
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const int grid = (int)((n + kThreads - 1) / kThreads);
+  weighted_sum_kernel<<<grid, kThreads, 0, s>>>(x, w_dev, (long long)k, (long long)n, y);
+  ck(cudaGetLastError(), "gpu_weighted_sum launch");
+}
+
+void gpu_silu_mul(const float* gate, const float* up, float* y, std::int64_t n, void* stream) {
+  if (n <= 0) throw Error(Error::Code::InvalidArgument, "gpu_silu_mul: n must be > 0");
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const int grid = (int)((n + kThreads - 1) / kThreads);
+  silu_mul_kernel<<<grid, kThreads, 0, s>>>(gate, up, y, (long long)n);
+  ck(cudaGetLastError(), "gpu_silu_mul launch");
+}
+
+void gpu_bias_add(const float* x, const float* bias, std::int64_t rows, std::int64_t cols, float* y,
+                  void* stream) {
+  if (rows <= 0 || cols <= 0) throw Error(Error::Code::InvalidArgument, "gpu_bias_add: rows/cols must be > 0");
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const long long total = (long long)rows * cols;
+  const int grid = (int)((total + kThreads - 1) / kThreads);
+  bias_add_kernel<<<grid, kThreads, 0, s>>>(x, bias, (long long)rows, (long long)cols, y);
+  ck(cudaGetLastError(), "gpu_bias_add launch");
+}
+
+void gpu_deinterleave_qgate(const float* src, std::int64_t heads, std::int64_t head_dim, float* q,
+                            float* gate, void* stream) {
+  if (heads <= 0 || head_dim <= 0) {
+    throw Error(Error::Code::InvalidArgument, "gpu_deinterleave_qgate: heads/head_dim must be > 0");
+  }
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const long long total = (long long)heads * head_dim;
+  const int grid = (int)((total + kThreads - 1) / kThreads);
+  deinterleave_qgate_kernel<<<grid, kThreads, 0, s>>>(src, (long long)heads, (long long)head_dim, q, gate);
+  ck(cudaGetLastError(), "gpu_deinterleave_qgate launch");
+}
+
+void gpu_expand_heads(const float* src, std::int64_t src_heads, std::int64_t dst_heads, std::int64_t head_dim,
+                      float* dst, void* stream) {
+  if (src_heads <= 0 || dst_heads <= 0 || head_dim <= 0 || dst_heads % src_heads != 0) {
+    throw Error(Error::Code::InvalidArgument, "gpu_expand_heads: invalid head geometry");
+  }
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const long long total = (long long)dst_heads * head_dim;
+  const int grid = (int)((total + kThreads - 1) / kThreads);
+  expand_heads_kernel<<<grid, kThreads, 0, s>>>(src, (long long)src_heads, (long long)dst_heads,
+                                                (long long)head_dim, dst);
+  ck(cudaGetLastError(), "gpu_expand_heads launch");
+}
+
+void gpu_bf16_to_f32(const std::uint16_t* src, float* dst, std::int64_t n, void* stream) {
+  if (n <= 0) throw Error(Error::Code::InvalidArgument, "gpu_bf16_to_f32: n must be > 0");
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const int grid = (int)((n + kThreads - 1) / kThreads);
+  bf16_to_f32_kernel<<<grid, kThreads, 0, s>>>(reinterpret_cast<const unsigned short*>(src), dst, (long long)n);
+  ck(cudaGetLastError(), "gpu_bf16_to_f32 launch");
+}
+
+void gpu_f16_to_f32(const std::uint16_t* src, float* dst, std::int64_t n, void* stream) {
+  if (n <= 0) throw Error(Error::Code::InvalidArgument, "gpu_f16_to_f32: n must be > 0");
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const int grid = (int)((n + kThreads - 1) / kThreads);
+  f16_to_f32_kernel<<<grid, kThreads, 0, s>>>(reinterpret_cast<const unsigned short*>(src), dst, (long long)n);
+  ck(cudaGetLastError(), "gpu_f16_to_f32 launch");
+}
+
+void gpu_gather_rows(const float* table, const int32_t* idx, std::int64_t n, std::int64_t row_len, float* out,
+                     void* stream) {
+  if (n <= 0 || row_len <= 0) throw Error(Error::Code::InvalidArgument, "gpu_gather_rows: n/row_len must be > 0");
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const long long total = (long long)n * row_len;
+  const int grid = (int)((total + kThreads - 1) / kThreads);
+  gather_rows_kernel<<<grid, kThreads, 0, s>>>(table, reinterpret_cast<const int*>(idx), (long long)n,
+                                               (long long)row_len, out);
+  ck(cudaGetLastError(), "gpu_gather_rows launch");
 }
 
 }  // namespace pt10::kernels

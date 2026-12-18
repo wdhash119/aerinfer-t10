@@ -17,9 +17,11 @@ GPU 负载条件：
 
 | 文件 | SPDX | provenance / 说明 |
 |---|---|---|
-| `src/kernels/block_decode.hpp` | Apache-2.0 | 自写：GGUF 块布局与 CPU/GPU 共用解码公式（Q8_0/Q4_0/Q4_K/Q5_K/Q6_K/Q8_1/IQ4_NL）；IQ4_NL 为 T-15 补入（码表 `kvalues_iq4nl` 与 `src/gguf/dequant.cpp` 一致，16 个值逐值相同；公式低 16 元素取低 nibble、高 16 元素取高 nibble） |
-| `src/kernels/dot_gemv.cu` | Apache-2.0 | 自写：dot_f32 / gemv_f32 / gemv_quant（6 种量化：Q8_0/Q4_0/Q4_K/Q5_K/Q6_K/**IQ4_NL**）/ dequant_row（同 6 种） |
-| `src/kernels/mmq_gemv.cu` | Apache-2.0 | 自写（照配方重写）：Q8_1 激活量化 + mmvq（dp4a：Q8_0/Q4_0/IQ4_NL 走各自 fp32 乘加路径，Q4_K/Q5_K/Q6_K 走 fp32 FMA；6 种 dtype 均支持） |
+| `src/kernels/block_decode.hpp` | Apache-2.0 | 自写：GGUF 块布局与 CPU/GPU 共用解码公式（Q8_0/Q4_0/Q4_K/Q5_K/Q6_K/Q8_1/IQ4_NL）；IQ4_NL 为 T-15 补入（码表 `kvalues_iq4nl` 与 `src/gguf/dequant.cpp` 一致，16 个值逐值相同；公式低 16 元素取低 nibble、高 16 元素取高 nibble）；M3-2 起 `iq4nl_value()` 改为 4 个 32-bit 立即数寄存器合成（0 stack，逐值相同，见 §7） |
+| `src/kernels/gpu_ops.{hpp,cu}` | Apache-2.0 | 自写：非 GEMV 设备算子；M3-2 additive 追加小/融合算子（add/mul/axpy/add_scaled_dev/scale_dev/weighted_sum/silu_mul/bias_add/deinterleave_qgate/expand_heads/bf16_to_f32/f16_to_f32/gather_rows，异步、显式 `__fmul_rn`/`__fadd_rn`） |
+| `src/tools/probe-t10-2026-12-18-kernel-{baseline,optimized}.json` | - | M3-2 同会话 A/B 对照（旧二进制 `/public/src/pt10-w-kernel2/build/src/tools/pt10-probe` 3 轮 vs 新构建 3 轮，--iters 20；日志在远程 `/public/src/pt10-kernel/logs/`） |
+| `src/kernels/dot_gemv.cu` | Apache-2.0 | 自写：dot_f32 / gemv_f32 / gemv_quant（6 种量化：Q8_0/Q4_0/Q4_K/Q5_K/Q6_K/**IQ4_NL**）/ dequant_row（同 6 种）。M3-2 吞吐重构（见 §7）：每 lane 每次迭代 8 元素 + float4 激活 + 4B 权重字 + 8 累加器；配方参考 ninfer-t10 `ggml_bridge_vec.cuh`（Apache-2.0）与 llama.cpp ggml-cuda vec_dot 设计，未复制代码行 |
+| `src/kernels/mmq_gemv.cu` | Apache-2.0 | 自写（照配方重写）：Q8_1 激活量化 + mmvq；M3-2 起 6 种 dtype 全走 dp4a 整数点积 + 寄存器权重字（Q4_K/Q5_K min 项用 `dp4a(0x01010101, x)` 求整数和；Q6_K 无 min 项）；8/4 lane 块组映射（见 §7） |
 | `src/kernels/device_cuda.cu` | Apache-2.0 | 自写：标定用流式只读带宽内核 |
 | `src/kernels/kernels.hpp` | Apache-2.0 | 自写伞头：本域内核声明（`gemv_quant`/`dequant_row` 的 dtype 集含 IQ4_NL）；原先内嵌的 KvQ8 / Likeliest 已于 T-4 拆到 `shale_types.hpp`，本文件只 `#include` 它，消费者无需改 include |
 | `src/kernels/shale_types.hpp` | MIT | provenance: shale (VecSzn / PolyStrata) `engine/include/strata/poly/kernels.hpp` @ a8dc9f388181be32e863747226e333b640d8c99a；只装 Kvq8 → KvQ8 与 Likeliest 两结构，从 `kernels.hpp` **机械搬运**（字段/类型/默认值/语义零改动，T-4 拆分的理由是让 SPDX 与实际来源一致：伞头是自写的 Apache-2.0，不该携带 MIT 段落） |
@@ -294,3 +296,72 @@ Q8_1 量化误差已被两边抵消。另有两项独立断言覆盖量化本身
    该例外不影响 `dequant_row` 逐位门与 fdec 的 rel_l2 门（实测 2.1–2.4e-3）。
    （注：`q8_1_finite.hpp` 上游注释写的是 `STRATA_Q81_FASTMATH_DIV`；如需与上游宏名保持一致，改动只涉及
    这一对宏名，不改变行为。）
+
+## 7. M3-2（T-2）吞吐重构与 additive 算子
+
+测量：2026-12-18 11:39/11:49 CST，WS-DEVGUET（Tesla T10 sm_75，CUDA 13.4，`CUDA_VISIBLE_DEVICES=0`，
+四卡空闲、独占 GPU 锁 `/public/src/pt10-gpu.lock`）；同会话 ABBA 交错：基线臂用旧构建二进制
+`/public/src/pt10-w-kernel2/build/src/tools/pt10-probe`（pre-M3 HEAD），新臂用本树 `build/src/tools/pt10-probe`，
+各 3 轮 `--iters 20`，取中位。JSON：`src/tools/probe-t10-2026-12-18-kernel-baseline.json` /
+`-optimized.json`（各轮原文在远程 `/public/src/pt10-kernel/logs/`）。实测纯读峰值两臂 392.6–392.9 GB/s
+（同机 12-17 文件为 384.6，分母口径仍按报告写明本轮中位 392.65 与 384.6 同时给出）。
+
+| kernel | dtype | 基线中位 ms | 新中位 ms | 加速 | 新 GB/s | 新 ps/elem |
+|---|---|---:|---:|---:|---:|---:|
+| gemv_quant | Q8_0 | 0.1607 | 0.0968 | 1.66× | 368.4 | 2.89 |
+| gemv_quant | Q4_0 | 0.1316 | 0.0706 | 1.86× | 267.3 | 2.10 |
+| gemv_quant | Q4_K | 0.1132 | 0.0684 | 1.65× | 275.9 | 2.04 |
+| gemv_quant | Q5_K | 0.1178 | 0.0738 | 1.60× | 312.6 | 2.20 |
+| gemv_quant | Q6_K | 0.1032 | 0.0783 | 1.32× | 351.4 | 2.33 |
+| gemv_quant | IQ4_NL | 0.3162 | 0.0811 | 3.90× | 232.7 | 2.42 |
+| mmvq m1 | Q8_0 | 0.1391 | 0.0949 | 1.47× | 375.9 | 2.83 |
+| mmvq m1 | Q4_0 | 0.1101 | 0.0607 | 1.81× | 310.8 | 1.81 |
+| mmvq m1 | Q4_K | 0.1588 | 0.0664 | 2.39× | 284.4 | 1.98 |
+| mmvq m1 | Q5_K | 0.1643 | 0.0737 | 2.23× | 312.9 | 2.20 |
+| mmvq m1 | Q6_K | 0.1510 | 0.0772 | 1.96× | 356.6 | 2.30 |
+| mmvq m1 | IQ4_NL | 0.3397 | 0.0893 | 3.80× | 211.4 | 2.66 |
+| mmvq m4 | Q8_0 | 0.1851 | 0.1150 | 1.61× | 310.1 | 3.43 |
+| mmvq m4 | Q4_0 | 0.1658 | 0.0908 | 1.83× | 207.9 | 2.71 |
+| mmvq m4 | Q4_K | 0.3900 | 0.1203 | 3.24× | 156.9 | 3.59 |
+| mmvq m4 | Q5_K | 0.3969 | 0.1253 | 3.17× | 184.2 | 3.74 |
+| mmvq m4 | Q6_K | 0.3816 | 0.1151 | 3.32× | 239.2 | 3.43 |
+| mmvq m4 | IQ4_NL | 0.5744 | 0.1034 | 5.56× | 182.5 | 3.08 |
+
+（形状 8192×4096，权重字节分子；ps/elem = ms×1e9 / 33,554,432。旧 12-17 基线 JSON 的 Q8_0/Q4_0/Q4_K/Q5_K/
+Q6_K/IQ4_NL 为 0.1952/0.1884/0.1653/0.1727/0.1482/0.4002 ms——本轮同会话基线更快，故报告以同会话中位为准并
+同时列出旧文件值；对旧文件加速为 2.02×/2.67×/2.42×/2.34×/1.89×/4.94×。）
+
+实现要点（全部在 ownedScope `src/kernels/**`）：
+
+1. `block_decode.hpp::iq4nl_value`：局部 `tab[16]` 动态下标→4 个 32-bit 立即数寄存器合成，
+   `gemv_quant/dequant_row/mmvq` 的 IQ4_NL 实例 ptxas stack 从 16B 降为 **0B**（逐值相同，锚点/逐位门全过）。
+2. `dot_gemv.cu`：warp/行映射不变，每 lane 每次迭代 8 元素（Q8_0 8 lane/块 × 8 块/迭代；Q4_0/IQ4_NL
+   4 lane/块 × 8 块/迭代；K-quant 32 lane/块 × 1 块）——两个 `float4` 激活载入、4B/8B 权重载入
+   （2B 对齐地址用两条 u16 合并，Q4_K/Q5_K 4B 对齐直接 u32）、8 个独立累加器末尾树合并；
+   Q4_K/Q5_K 的 6-bit scale/min 在寄存器解一次；Q5_K 高位用 `qh` 字移位掩码展开；Q6_K 用 h/p 分块
+   4B ql+qh 字 + 每 lane 2 个 scale；ptxas：gemv_quant 48–55 regs、0 stack、0 spill，
+   gemv_f32 不变（本轮实测 0.1734 ms / 387.0 GB/s = 实测峰值 392.64 的 98.57%；基线臂 0.1734 ms / 386.9 GB/s）。
+3. `mmq_gemv.cu`：6 种 dtype 全 dp4a；Q4_K/Q5_K 以 `dp4a(q_word, x_word)` 与
+   `dp4a(0x01010101, x_word)` 求和分别算 `Σq·x` 与 `Σx`，得 `xd·(d·Σq·x − m·Σx)`；Q6_K 无 min 项，
+   `d·sc·dp4a`；权重字在 M 列间复用，x 4B 对齐字与 `half d` 每块每列只载一次（旧版每 32 组重复）。
+   ptxas：mmvq 46–66 regs、0 stack、0 spill（M=8 两个 K 实例 66 regs）。
+4. `gpu_ops.{hpp,cu}` additive 算子（不改既有签名/语义）：`gpu_add`/`gpu_mul`/`gpu_axpy`
+   （y 可别名）/`gpu_add_scaled_dev`（device 单元素 fp32 scale，免 D2H）/`gpu_scale_dev`/
+   `gpu_weighted_sum`（x [k,n] + w_dev [k] → y [n]，j 升序累加）/`gpu_silu_mul`（SwiGLU）/
+   `gpu_bias_add`（bias 可 null）/`gpu_deinterleave_qgate`（[heads,2*hd]→q/gate 各 [heads,hd]）/
+   `gpu_expand_heads`（dst[h]=src[h/(dst/src)]）/`gpu_bf16_to_f32`/`gpu_f16_to_f32`（逐位）/
+   `gpu_gather_rows`。 全部异步、device 指针、逐元素用 `__fmul_rn`/`__fadd_rn`。
+
+门结果（远程 `/public/src/pt10-kernel/logs/`）：
+
+- `kernel_final_tests.log`：`pt10_test_kernels` rc=0，`PASS (0 failures)`（含 IQ4_NL 锚点/逐位、gemv_quant
+  6 dtype norm_rel<1e-4、mmvq m=1..4 5e-3、fdec/fattn/lmhead）。
+- `kernel_final_gpu_ops.log`：`pt10_test_gpu_ops` 合成路径 rc=77（真实 gate SKIP），`PASS (0 failures)`；
+  新增 `[test] M3-2 additive small/fused ops` 全部过（add/mul/axpy/add_scaled_dev/scale_dev/
+  weighted_sum/bias_add/gather/deinterleave/expand 逐位 0 max_abs，silu_mul max_abs 5.96e-8，
+  bf16/f16→f32 逐位 mismatch=0）。另以独立 standalone（仅链 pt10_kernels，避免当时 shared tree
+  worker-core 编辑中的 pt10_model 链接失败）复核同一批新算子 PASS。
+
+已知限制/未做项：仅 sm_75 实测；Q4_0/Q4_K/Q5_K gemv 仍瓶颈在 nibble 解包与转换（267–313 GB/s，非带宽打满）；
+Q9_0/Q2_K 等其它 dtype 不支持；未为 mmvq 做 M>8；本轮未重新测 12-17 的 fdec/fattn/lmhead 项（probe JSON
+仍含它们，未变设计）。

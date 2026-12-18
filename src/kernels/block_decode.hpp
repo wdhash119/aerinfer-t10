@@ -119,9 +119,16 @@ PT10_HD inline float pt10_half_to_float(uint16_t h) {
 }
 
 /// IQ4_NL 非线性 4-bit 码表（ggml-common.h kvalues_iq4nl @ 3cf03257）。
+/// 码表以 4 个 32-bit 立即数（每字 4 个 little-endian int8）寄存器合成，不做局部数组查表：
+/// 原实现 `const signed char tab[16]` 动态下标会被 nvcc 落到 local memory（ptxas 报 16B
+/// stack frame），gemv/mmvq/dequant_row 的 IQ4_NL 实例都受影响；寄存器合成后逐值相同、0 stack。
 PT10_HD inline int iq4nl_value(int i) {
-  const signed char tab[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
-  return (int)tab[i & 15];
+  const unsigned idx = (unsigned)i & 15u;
+  // idx 0..3: -127,-104,-83,-65 | 4..7: -49,-35,-22,-10
+  // idx 8..11: 1,13,25,38       | 12..15: 53,69,89,113
+  const uint32_t w = idx < 8u ? (idx < 4u ? 0xBFAD9881u : 0xF6EADDCFu)
+                              : (idx < 12u ? 0x26190D01u : 0x71594535u);
+  return (int)(int8_t)(uint8_t)((w >> ((idx & 3u) * 8u)) & 0xFFu);
 }
 
 /// K-quant 的 6-bit scale/min 解包（与 ggml 的 get_scale_min_k4 同一规则）。
