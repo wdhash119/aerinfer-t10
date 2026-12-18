@@ -1899,6 +1899,144 @@ class HideTensorWeights final : public WeightTable {
 };
 
 // ---------------------------------------------------------------------------
+// M10-4（T-63）：批量 FullAttn 内核模型集成等价测试。
+// full_attn_batch_step 将连续稠密前缀 token（n_pos>8、无 QSA 稀疏触发且 fast 几何 16B 对齐）
+// 一次调 kernels::gpu_full_attn_batch_dense；开头 n_pos<=8 通用回退与尾部 QSA 稀疏 dmask
+// token 仍逐 token 走 kernels::gpu_full_attn。对拍 PT10_GPU_MOE_BATCH=1（新批量 attention，
+// 同批处理 HC/GDN/MoE）vs =0（旧逐 token 全路径）：logits/hidden/state 逐位相同（diff==0）。
+// 覆盖：默认 qsa_topk=16 下 ntok=9/12/16（全稠密，batch 段 n_pos 9..）、ntok=32（1..16 稠密
+// 前缀 + 17..32 QSA 稀疏后缀）；qsa_topk=12/ntok=20、qsa_topk=9/ntok=12、qsa_topk=8/ntok=12
+// （dense 边界 0 个批量 token）；两段续算 pos_base=12（第二段 n_pos 13..16 稠密前缀批量 +
+// 17..24 稀疏后缀）与 pos_base=12 + qsa_topk=8（全稀疏、批量段为空）。
+// ---------------------------------------------------------------------------
+void test_synthetic_full_attn_batch_integration() {
+  const int fail_before = g_fail;
+  std::printf("[synthetic-fullattn-batch] M10-4 批量 FullAttn 集成（dense 前缀+QSA sparse 后缀）\n");
+  arch::Profile p = default_synthetic_profile(arch::ModelKind::Qwen4ExpMoE);
+  p.hc_count = 4;
+  p.hc_lowrank = p.hidden / 8;
+  if (!p.has_hc()) return;
+  auto adapter = arch::create_adapter(p.kind);
+  SyntheticWeights weights(67, p, *adapter);
+  std::uint32_t moe_layers = 0;
+  {
+    const GpuModelGeom g0 = gpu_model_geom(p);
+    for (std::uint32_t l = 0; l < p.n_layers; ++l) {
+      if (g0.layer_moe[l]) ++moe_layers;
+    }
+  }
+  EnvGuard env;
+  env.save("PT10_GPU_MOE_BATCH");
+  env.save("PT10_GPU_EXPERT_CACHE_MB");
+  env.save("PT10_GPU_LAYER_CACHE_MB");
+  env.set("PT10_GPU_EXPERT_CACHE_MB", "0");
+  env.set("PT10_GPU_LAYER_CACHE_MB", "0");
+
+  auto make_toks = [](int n, int start) {
+    std::vector<int> ts;
+    ts.reserve(static_cast<std::size_t>(n));
+    for (int i = 0; i < n; ++i) ts.push_back(1 + ((start + i) % 50));
+    return ts;
+  };
+
+  // 单段/两段调用：force1（新批量 attention）vs force0（旧逐 token）；比较最终 logits/hidden
+  // 与状态逐位一致。
+  auto run_seg_compare = [&](const char* tag, const arch::Profile& pp,
+                             const std::vector<std::vector<int>>& chunks, int qsa_topk) {
+    const GpuModelGeom gg = gpu_model_geom(pp);
+    std::size_t total_tok = 0;
+    for (const auto& c : chunks) total_tok += c.size();
+    gpu_moe_batch_reset_stats();
+    env.set("PT10_GPU_MOE_BATCH", "0");
+    GpuModelState s0;
+    init_synth_state(pp, gg, s0);
+    std::vector<float> h0, l0;
+    for (const auto& c : chunks) {
+      h0.clear();
+      l0.clear();
+      gpu_forward_hc(gg, pp, weights, c, s0, &h0, &l0);
+    }
+    const GpuMoeBatchInfo i0 = gpu_moe_batch_info();
+    env.set("PT10_GPU_MOE_BATCH", "1");
+    gpu_moe_batch_reset_stats();
+    GpuModelState s1;
+    init_synth_state(pp, gg, s1);
+    std::vector<float> h1, l1;
+    for (const auto& c : chunks) {
+      h1.clear();
+      l1.clear();
+      gpu_forward_hc(gg, pp, weights, c, s1, &h1, &l1);
+    }
+    const GpuMoeBatchInfo i1 = gpu_moe_batch_info();
+    const double dl = max_abs_diff(l0, l1);
+    const double dh = max_abs_diff(h0, h1);
+    const double ds = synth_state_diff(pp, gg, s0, s1);
+    const std::uint64_t exp_layers = static_cast<std::uint64_t>(moe_layers) * chunks.size();
+    std::printf("[synthetic-fullattn-batch] %s topk=%d ntok=%zu chunks=%zu: batch_layers=%llu "
+                "old_route_syncs=%llu diff logits=%.3e hidden=%.3e state=%.3e pos=%u\n",
+                tag, qsa_topk, total_tok, chunks.size(), (unsigned long long)i1.batch_layers,
+                (unsigned long long)i1.old_route_syncs, dl, dh, ds, s1.position);
+    CHECK(dl == 0.0 && dh == 0.0 && ds == 0.0,
+          "fullattn-batch integration %s diverge: logits=%.3e hidden=%.3e state=%.3e", tag, dl,
+          dh, ds);
+    CHECK(i0.batch_layers == 0 && i0.old_route_syncs > 0,
+          "fullattn-batch %s force0 counters: batch_layers=%llu old=%llu", tag,
+          (unsigned long long)i0.batch_layers, (unsigned long long)i0.old_route_syncs);
+    CHECK(i1.batch_layers == exp_layers && i1.old_route_syncs == 0,
+          "fullattn-batch %s force1 counters: batch_layers=%llu expected=%llu old=%llu", tag,
+          (unsigned long long)i1.batch_layers, (unsigned long long)exp_layers,
+          (unsigned long long)i1.old_route_syncs);
+    CHECK(s1.position == s0.position, "fullattn-batch %s position %u != %u", tag, s1.position,
+          s0.position);
+  };
+
+  // (a) 默认 qsa_topk=16：ntok 9/12/16 全稠密（batch 覆盖 n_pos 9..ntok）与 ntok=32
+  //     （n_pos 1..16 稠密前缀：1..8 通用回退 + 9..16 批量；n_pos 17..32 QSA 稀疏后缀）。
+  run_seg_compare("dense_n9", p, {make_toks(9, 0)}, 16);
+  run_seg_compare("dense_n12", p, {make_toks(12, 0)}, 16);
+  run_seg_compare("dense_n16", p, {make_toks(16, 0)}, 16);
+  run_seg_compare("dense16_sparse16_n32", p, {make_toks(32, 0)}, 16);
+
+  // (b) qsa_topk 边界：12/ntok20（dense 1..12 + sparse 13..20）、9/ntok12（dense 1..9 仅 1 个
+  //     批量 token + sparse 10..12）、8/ntok12（dense 1..8 全部 n_pos<=8 通用回退，批量段为空，
+  //     9..12 稀疏）。
+  {
+    arch::Profile pq = p;
+    pq.attn.qsa_enabled = true;
+    pq.attn.qsa_index_topk = 12;
+    run_seg_compare("topk12_n20", pq, {make_toks(20, 0)}, 12);
+  }
+  {
+    arch::Profile pq = p;
+    pq.attn.qsa_enabled = true;
+    pq.attn.qsa_index_topk = 9;
+    run_seg_compare("topk9_n12", pq, {make_toks(12, 0)}, 9);
+  }
+  {
+    arch::Profile pq = p;
+    pq.attn.qsa_enabled = true;
+    pq.attn.qsa_index_topk = 8;
+    run_seg_compare("topk8_n12_empty_batch", pq, {make_toks(12, 0)}, 8);
+  }
+
+  // (c) 两段续算 pos_base>0：默认 topk=16，12+12 token。第二段 pos_base=12：n_pos 13..16 稠密
+  //     前缀（4 个批量 token，batch_lo=0 且 pos_base 传入 12）→ n_pos 17..24 QSA 稀疏后缀；
+  //     topk=8 时第二段 n_pos 全 > qsa_topk → 全稀疏（批量段为空）。
+  run_seg_compare("chunked12_12_topk16", p, {make_toks(12, 0), make_toks(12, 12)}, 16);
+  {
+    arch::Profile pq = p;
+    pq.attn.qsa_enabled = true;
+    pq.attn.qsa_index_topk = 8;
+    run_seg_compare("chunked12_12_topk8_all_sparse", pq,
+                    {make_toks(12, 0), make_toks(12, 12)}, 8);
+  }
+
+  std::printf("[synthetic-fullattn-batch] %s (%d failures)\n",
+              g_fail == fail_before ? "PASS" : "FAILED", g_fail - fail_before);
+  env.unset("PT10_GPU_MOE_BATCH");
+}
+
+// ---------------------------------------------------------------------------
 // M4-2：QSA 稀疏分支（n_pos > qsa_index_topk）合成触发测试，对照 CPU 参考 +
 // 稠密对照确认分支确实生效。
 // ---------------------------------------------------------------------------
@@ -2648,6 +2786,7 @@ int main() {
   test_synthetic_moe_batch();
   test_synthetic_moe_batch_async();
   test_synthetic_prefill_batch();
+  test_synthetic_full_attn_batch_integration();
   test_synthetic_qsa_sparse();
   test_synthetic_dense_ffn();
   test_synthetic_state_cache_edges();

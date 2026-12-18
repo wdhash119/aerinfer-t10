@@ -28,6 +28,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "full_attn_batch.hpp"
 #include "geom.hpp"
 #include "gpu_glue.hpp"
 #include "gpu_model.hpp"
@@ -1926,9 +1927,17 @@ void FastForward::gdn_batch_step() {
 }
 
 // M9-1（T-48）：批处理 FullAttn mixer（10 层）。投影批量写入连续 token 行（K/V、indexer K
-// 直接落 KV cache 的 pos_base_+t 槽位）；norm/RoPE/deinterleave 批处理；attention 本体仍逐
-// token 调未改动的 kernels::gpu_full_attn（q/gate/y 指向批缓冲行，attn_out 单 token scratch
-// 顺序复用），QSA 稀疏触发条件/mask 构造/统计语义不变；最后 attn_o 批量投影到 mixer_out。
+// 直接落 KV cache 的 pos_base_+t 槽位）；norm/RoPE/deinterleave 批处理；最后 attn_o 批量投影到
+// mixer_out。
+// M10-4（T-63）：attention 本体不再全部逐 token 调 kernels::gpu_full_attn。每层把连续稠密前缀
+// token（无 QSA 稀疏 dmask：n_pos <= qsa_topk 或 QSA 未启用；且 n_pos=pos_base_+t+1 > 8 满足旧
+// fast 条件、head_dim%4==0 且 q_buf/keys/values 16B 对齐）一次调用
+// kernels::gpu_full_attn_batch_dense（q/gate/y 分别指向批缓冲 pre_.q_buf/pre_.gate_buf/pre_.y
+// 的 step 行，stride=q_dim，keys/values 行距 kv_dim=n_kv_heads*hd，pos_base=pos_base_+batch_lo）；
+// 其 y 与逐 token 调旧 gpu_full_attn(dm=nullptr) 逐位相同。开头 n_pos<=8 的通用回退 token 与尾部
+// n_pos>qsa_topk 的 QSA 稀疏 dmask token 仍按原顺序逐 token 调未改动的
+// kernels::gpu_full_attn（dmask 构造/pos_mask/n_pos/QSA 统计语义不变；旧 out scratch
+// w.attn_out 仅在逐 token 路径使用）。
 void FastForward::full_attn_batch_step() {
   FullW& w = full_;
   const long long ntok = static_cast<long long>(ntok_);
@@ -1975,7 +1984,37 @@ void FastForward::full_attn_batch_step() {
   prefill::rope_batch(pre_.q_buf, q_dim_ll, n_heads, hd, g_.rotary_dim, g_.rope_theta,
                       pos_base_ll, ntok, nullptr);
 
+  // M10-4（T-63）：批量 attention 的三段连续区间（n_pos=pos_base_+t+1 随 t 单调增）：
+  //   [0, gen_end)             n_pos<=8：旧通用回退路径逐 token；
+  //   [batch_lo, batch_hi)     n_pos>8 稠密快路径：一次 gpu_full_attn_batch_dense；
+  //   [dense_end, ntok)        仅 QSA 启用时存在：n_pos>qsa_topk 稀疏 dmask 逐 token。
+  // dense_end = ntok，或（QSA 启用时）满足 pos_base_+t+1 <= qsa_topk 的 token 数；几何不满足
+  // 批量核 fast 条件时 batch_lo=batch_hi=gen_end，稠密段退回首调旧 gpu_full_attn（同旧行为）。
+  const bool qsa_sparse_on = g_.indexer && g_.qsa_topk > 0;
+  long long dense_end = ntok;
+  if (qsa_sparse_on) {
+    dense_end = std::min(ntok, std::max(0LL, static_cast<long long>(g_.qsa_topk) - pos_base_ll));
+  }
+  const long long gen_end = std::min(dense_end, std::max(0LL, 8LL - pos_base_ll));
+  const bool attn_batch_geom =
+      (hd % 4 == 0) && ((reinterpret_cast<std::uintptr_t>(pre_.q_buf) & 15u) == 0) &&
+      ((reinterpret_cast<std::uintptr_t>(sd_.keys) & 15u) == 0) &&
+      ((reinterpret_cast<std::uintptr_t>(sd_.values) & 15u) == 0);
+  const long long batch_lo = gen_end;
+  const long long batch_hi = attn_batch_geom ? dense_end : gen_end;
+  if (batch_lo < batch_hi) {
+    const long long btok = batch_hi - batch_lo;
+    kernels::gpu_full_attn_batch_dense(
+        pre_.q_buf + static_cast<std::size_t>(batch_lo) * q_dim_ll, q_dim_ll, sd_.keys,
+        sd_.values, static_cast<long long>(kv_dim), static_cast<long long>(n_heads),
+        static_cast<long long>(n_kv_heads), static_cast<long long>(hd),
+        pre_.gate_buf + static_cast<std::size_t>(batch_lo) * q_dim_ll, q_dim_ll,
+        pre_.y + static_cast<std::size_t>(batch_lo) * q_dim_ll, q_dim_ll, btok,
+        static_cast<std::uint32_t>(pos_base_ll + batch_lo), nullptr);
+  }
+
   for (long long t = 0; t < ntok; ++t) {
+    if (t >= batch_lo && t < batch_hi) continue;  // 已由批量 attention 一次写 y 行
     const std::uint32_t pos = pos_base_ + static_cast<std::uint32_t>(t);
     const std::uint32_t n_pos = pos + 1;
     const unsigned char* dmask = nullptr;
