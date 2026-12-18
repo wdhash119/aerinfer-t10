@@ -631,3 +631,96 @@ m=256 9.3433 / 9.1423 / 9.5588 / 9.5922 / 9.9272 / 9.1820 ms。）
 - 未跑项：`PT10_REAL_WEIGHTS=1` 真实权重 gate 与 `pt10_test_gpu_model` 整模回归本轮未跑
   （M9-1/T-48 并行在途改 `gpu_forward_fast.cu`，且本任务仅内核域；单 token `gemv_quant`/
   `gemv_f32` 与 `gpu_ops.hpp` 未改，真实路径调用约定不变）。
+
+## 11. M10-2（T-56）批量稠密 FullAttention 内核（`src/kernels/full_attn_batch.{hpp,cu}`，additive）
+
+### 11.1 文件、API 与 provenance
+
+| 文件 | SPDX | provenance / 说明 |
+|---|---|---|
+| `src/kernels/full_attn_batch.hpp` | Apache-2.0 | 自写 additive 头：`gpu_full_attn_batch_dense(...)` 声明与语义/前置条件注释；不改 `gpu_ops.hpp` 与冻结头 |
+| `src/kernels/full_attn_batch.cu` | Apache-2.0 | 自写：批量快路径 kernel（逐字复用本仓库 `gpu_ops.cu` M7-1 `full_attn_fast_kernel` 的算术/归约/合并表达式，仅按 token 推导行指针与 `n_pos=pos_base+t+1`）+ 与 `full_attn_generic_kernel` 逐条同序的通用回退设备函数；无新第三方代码 |
+| `src/kernels/CMakeLists.txt` | Apache-2.0 | 仅在 `PT10_KERNEL_SOURCES` 追加 `full_attn_batch.cu`（沿用 EXISTS guard，加入既有 `pt10_kernels` 静态库） |
+| `tests/kernels/test_full_attn_batch.cu`、`tests/kernels/CMakeLists.txt` | Apache-2.0 | 新增 `pt10_test_full_attn_batch`：批量 vs 逐 token `gpu_full_attn` 逐位对拍 + 错误行为/越界哨兵 |
+| `src/tools/pt10-probe.cu` | Apache-2.0 | 追加 §8b 对比：真实几何 (16/2/256, pos_base=0) N=256/512/1024/2048 逐 token loop vs 单次 batch（CUDA event，`--iters` 内均值，计时后校验两路 y `bit_diff=0`） |
+
+API：`void pt10::kernels::gpu_full_attn_batch_dense(const float* q_batch, std::int64_t q_stride,
+const float* keys, const float* values, std::int64_t kv_stride, std::int64_t n_heads,
+std::int64_t n_kv_heads, std::int64_t head_dim, const float* gates, std::int64_t gate_stride,
+float* ys, std::int64_t y_stride, std::int64_t ntok, std::uint32_t pos_base,
+void* stream = nullptr);`
+语义：对 `t∈[0,ntok)` 以 `n_pos=pos_base+t+1`、`q_t=q_batch+t*q_stride`、`gate_t=gates+t*gate_stride`、
+`y_t=ys+t*y_stride`（stride 均以 float 元素计）计算，`y_t` 与逐 token
+`gpu_full_attn(q_t, keys, values, n_pos, n_heads, n_kv_heads, head_dim, scratch_out, gate_t, y_t,
+nullptr, stream)` 逐位相同（紧邻布局 `kv_stride = n_kv_heads*head_dim` 时与真实模型调用逐位一致）。
+只写 `y`；旧 API 的 `out` 瞬态 scratch 不暴露。仅支持稠密（`pos_mask=nullptr`）；QSA 稀疏 token
+仍由调用方逐 token 带 mask 调旧 API。输入校验（`InvalidArgument`）：几何同旧 API（`n_heads%n_kv_heads==0`、
+`head_dim<=256`），各 stride ≥ 对应行长，`ntok<0` 报错，`ntok==0` 空操作，grid 溢出（`ntok*n_heads>2^31-1`）
+报错，空指针报错。
+
+### 11.2 实现要点
+
+- **grid 展开**：`grid.x = ntok * n_heads`（`blockIdx.x = t*n_heads + h`），`block=512`（16 warp，与旧 fast
+  核一致），`shared=16,512 B`（`sh_m[16] sh_l[16] sh_acc[16*256]`）。旧路径每 token 仅 `n_heads` 个 block
+  （16/2/256 时 16/56 SM 活跃），批量后 112 个驻留 block（2 block/SM × 56 SM）在全部 SM 并发。
+- **逐位一致路径选择**（每 block 逐 token 与旧 host 判定一致）：`fast_ok = head_dim%4==0 && n_pos>8 &&
+  q_t/keys/values 16B 对齐 && kv_stride%4==0`。`fast` 块进入 `full_attn_batch_fast_kernel<VEC,FULL>`
+  （`head_dim<=128` → VEC=1；`129..256` → VEC=2；`head_dim==128/256` → FULL=true），其 q 寄存器装载、
+  float4 K/V 读取、点积累加与 `__shfl_xor_sync` 归约、在线 softmax \((m,l,acc)\) 更新、shared 合并
+  `w=0..15` 顺序与 `res=numer/denom; y=res/(1+expf(-gate))` 表达式与 `gpu_ops.cu` 旧核完全同序；
+  仅将 `q/gate/y` 基址换成 token 行、`n_pos` 加上 `pos_base+t+1`、`row_stride` 参数化为 `kv_stride`。
+- **通用回退**：`n_pos<=8`、`head_dim%4!=0`、未对齐（q 行或 keys/values/kv_stride）的 token 在同一 kernel
+  内调用 `__noinline__ full_attn_batch_generic_token`——与 `full_attn_generic_kernel`（`dm=nullptr`）
+  同序的逐线程一维点积/三遍遍历算法（含 any_masked 稠密回退分支以保持极端输入行为），`__noinline__`
+  避免抬高快路径寄存器。
+- **ptxas（独立 clean 构建，`/usr/local/cuda/bin/cuobjdump --dump-resource-usage`）**：批量快核 4 个实例
+  `<1,true>/<1,false>/<2,true>/<2,false>` 均为 **REG 64 / STACK 0 / LOCAL 0 / SHARED 16512**，0 spill；
+  旧 `full_attn_fast_kernel` 同 4 实例为 42/40/48/47 regs、同 16512 B。SM75 每 SM 1024 线程上限下
+  512 线程/block 最多 2 block/SM，64 regs 恰满足 2 block/SM（64×512×2=65,536），驻留度与旧核相同。
+
+### 11.3 逐位验证（`pt10_test_full_attn_batch`，独占 GPU0，前后四卡 0 MiB）
+
+23 组（含 ntok=0 空操作）：`ntok=0/1/2/3/6/7/8/9/10/12/16/24/32/64`，`pos_base=0/20/30/40/50/100/2040`；
+几何 `16/2/256`（真实）、`8/2/128`、`4/2/128`、`4/4/64`、`12/3/100`（VEC1 nonfull）、`2/1/132`
+（VEC2 nonfull）、`4/2/6`（hd%4!=0 全 generic）、`2/1/8`；混合段（n_pos 1..8 generic 前缀 + 快速尾部）、
+全部 fast、n_pos 2041..2048；gate amp=12；非默认 stride（q/gate/y/kv padding 分别 16/8/20/4、12/4/8/4、
+4/0/0/0）；q 基址 +4B 未对齐（全 generic）；`kv_stride=257`（非 4 倍数 → 全 generic）；自定义非默认
+CUDA stream。全部 `bit_diff=0 max_abs=0.000e+00 nonfinite=0 pad_bad=0`；y 行 padding 哨兵未被越界写。
+错误行为：旧 API 3 项（hd=512、heads%kv!=0、n_pos=0）与新 API 10 项（n_heads=0、heads%kv!=0、hd=300、
+hd=512、ntok=-1、q/gate/y/kv_stride 过小、null q）均抛 `Error::InvalidArgument`；`ntok=0` 合法调用不写内存。
+回归：`pt10_test_kernels` rc=0 PASS 0 failures；不变量快照 `/public/src/pt10-m10attn-base`（= T-54 基线
+快照 + 本任务 7 文件）clean 构建 58/58 ALL OK，`pt10_test_gpu_ops` 合成 rc=77（ctest Skipped，0 failures）、
+`pt10_test_full_attn_batch` Passed、`pt10_test_kernels` Passed。
+
+### 11.4 实测性能（`pt10_probe` 3 轮 `--iters 20`，独占 GPU0，前/后四卡 0 MiB）
+
+几何 16/2/256、`pos_base=0`、keys/values 预填 `ntok` 行；`loop_ms` = 逐 token `gpu_full_attn(t+1)` 整段，
+`batch_ms` = 单次 `gpu_full_attn_batch_dense`；每轮计时后设备输出逐位比较 `bit_diff=0`。
+逻辑 bytes = `4*n_heads*head_dim*ntok*(ntok+1)`（每 q head 重复读 K+V 的 GQA 逻辑口径，同 §4.2，
+故 GB/s 可高于实测峰值，仅作同口径对照）。
+
+| ntok | loop_ms（r1/r2/r3，中位） | batch_ms（r1/r2/r3，中位） | 加速比（每轮 / 中位） |
+|---|---|---|---|
+| 256 | 3.3314 / 3.3846 / 3.3914（3.3846） | 0.9387 / 0.9543 / 0.9496（0.9496） | 3.549 / 3.547 / 3.571×（中位 3.549×） |
+| 512 | 9.1680 / 9.2338 / 9.2371（9.2338） | 3.1432 / 3.1227 / 3.1257（3.1257） | 2.917 / 2.957 / 2.955×（中位 2.955×） |
+| 1024 | 30.2737 / 30.2574 / 30.2895（30.2737） | 12.3641 / 12.3952 / 12.3472（12.3641） | 2.449 / 2.441 / 2.453×（中位 2.449×） |
+| 2048 | 130.8448 / 130.7959 / 130.8901（130.8448） | 51.2471 / 51.7864 / 52.1495（51.7864） | 2.553 / 2.526 / 2.510×（中位 2.526×） |
+
+3 轮 probe 墙钟 15.35/15.32/15.34 s（`/usr/bin/time`，RSS ≈ 275 MiB），peak_read 384.78/392.46/392.81 GB/s；
+每轮 4 个 N 的 `bit_diff=0`。结论：N=256/512/1024/2048 全部 ≥1.8× 目标；N=512 2.96×、N=2048 2.53× 达
+2.5× 理想值，N=1024 2.45× 略低于 2.5×（−2%）。未达理论 7×（16→112 驻留 block）的原因是每 block 计算
+受 expf/共享读带宽/延迟限制且随 n_pos 线性增长，batch 内长短块调度仍有尾效应；未再做 block 映射反转等
+微调（先交付简单 (t,h) grid 与实测）。
+
+### 11.5 限制与后续集成点（T-61 / 模型侧，不在本任务范围）
+
+- 仅 dense；QSA 稀疏尾 token 保持逐 token `gpu_full_attn(dmask)`，模型侧应对 `dmask==nullptr` 的前缀
+  token 批量调用、稀疏 token 逐 token（见 `gpu_forward_fast.cu:1674 full_attn_batch_step` 的循环）。
+- 模型集成调用示例：`gpu_full_attn_batch_dense(pre_.q_buf, q_dim, sd_.keys, sd_.values, kv_dim, n_heads,
+  n_kv_heads, hd, pre_.gate_buf, q_dim, pre_.y, q_dim, n_dense_tok, pos_base + t_begin, nullptr)`，
+  其中 `pre_.q_buf/gate_buf/y` 行距 q_dim、`sd_.keys/values` 行距 `n_kv_heads*hd`，故 `y` 逐位不变。
+  预期省去逐 token 注意力循环 (loop−batch)×10 层 ≈ N=2048 时约 0.8 s（10×79.1 ms，probe 几何外推，
+  模型真实收益由 M10-0 profiling/T-57 与集成后实测确认）。
+- `kv_stride` 非 4 的倍数时整批走通用标量路径（float4 需 16B 对齐），此时不与旧 fast 路径同舍入；
+  真实模型紧邻布局不受影响（hd%4==0 时 `kv_dim=n_kv_heads*hd` 必为 4 的倍数）。
+- 未在 T-56 中修改模型/TP/Engine；TP 路径 FullAttn 批量集成另案。

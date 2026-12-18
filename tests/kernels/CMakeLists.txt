@@ -20,3 +20,13 @@ add_test(NAME pt10_test_gpu_ops COMMAND pt10_test_gpu_ops)
 # bundle 缺失或 PT10_REAL_WEIGHTS 未设置时测试退出 77，ctest 记为 Skipped 而非 Failed。
 set_tests_properties(pt10_test_gpu_ops PROPERTIES SKIP_RETURN_CODE 77)
 set_tests_properties(pt10_test_gpu_ops PROPERTIES LABELS "gpu-ops;real-weights")
+
+# pt10_test_full_attn_batch — M10-2（T-56）批量稠密 FullAttention vs 逐 token gpu_full_attn
+# 逐位对拍（y bit 相同）+ 非默认 stride/对齐回退/错误行为/越界哨兵。
+add_executable(pt10_test_full_attn_batch test_full_attn_batch.cu)
+target_link_libraries(pt10_test_full_attn_batch PRIVATE pt10_kernels)
+target_compile_options(pt10_test_full_attn_batch PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>
+  $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffp-contract=off;-Xptxas=-v>)
+add_test(NAME pt10_test_full_attn_batch COMMAND pt10_test_full_attn_batch)
+set_tests_properties(pt10_test_full_attn_batch PROPERTIES LABELS "gpu-ops;kernels;full-attn")

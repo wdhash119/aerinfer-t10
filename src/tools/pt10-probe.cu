@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "full_attn_batch.hpp"
 #include "gpu_ops.hpp"
 #include "kernels.hpp"
 #include "probe_support.hpp"
@@ -442,10 +443,99 @@ int main(int argc, char** argv) {
     }
   }
 
+  // ---- 8b) M10-2（T-56）批量稠密 FullAttention：逐 token loop vs 单次 batch ----
+  // 真实几何：n_heads=16, n_kv_heads=2, head_dim=256（GQA group=8）, pos_base=0，
+  // keys/values 预填到 pos_base+ntok（分配 ntok_max=2048 行，各 ntok 用其前缀）。
+  //   loop_ms  ：逐 token 调 gpu_full_attn（t=0..ntok-1，n_pos=t+1）整段总耗时；
+  //   batch_ms ：单次 gpu_full_attn_batch_dense（pos_base=0, ntok）总耗时；
+  //   bytes    ：逻辑 K+V 流量（每个 q head 读一遍 K/V，GQA 口径同 §4.2）
+  //              = sum_t 2*n_heads*(t+1)*head_dim*4
+  //              = 4*n_heads*head_dim*ntok*(ntok+1)。
+  // 计时后校验两路 y 输出逐位一致（memcmp float），打印 bit_diff。
+  {
+    const int ntok_max = 2048;
+    const std::int64_t n_heads = 16, n_kv_heads = 2, hd = 256;
+    const std::int64_t q_dim = n_heads * hd;
+    const std::int64_t kv_dim = n_kv_heads * hd;
+    auto fill_prob = [](std::vector<float>& v, std::uint32_t seed, float amp) {
+      std::uint32_t x = seed ? seed : 1u;
+      for (float& f : v) {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        f = (((float)(x & 0xffffffu) / 8388608.0f) - 1.0f) * amp;
+      }
+    };
+    std::vector<float> hq((std::size_t)ntok_max * q_dim);
+    std::vector<float> hg((std::size_t)ntok_max * q_dim);
+    std::vector<float> hk((std::size_t)ntok_max * kv_dim);
+    std::vector<float> hv((std::size_t)ntok_max * kv_dim);
+    fill_prob(hq, 0x2468ace1u, 1.0f);
+    fill_prob(hg, 0x13572468u, 2.0f);
+    fill_prob(hk, 0x9e3779b9u, 1.0f);
+    fill_prob(hv, 0x7f4a7c15u, 1.0f);
+    float *dq = nullptr, *dg = nullptr, *dkeys = nullptr, *dvalues = nullptr;
+    float *dy_loop = nullptr, *dy_batch = nullptr, *dout = nullptr;
+    ck(cudaMalloc(&dq, hq.size() * sizeof(float)), "fa batch q");
+    ck(cudaMalloc(&dg, hg.size() * sizeof(float)), "fa batch g");
+    ck(cudaMalloc(&dkeys, hk.size() * sizeof(float)), "fa batch k");
+    ck(cudaMalloc(&dvalues, hv.size() * sizeof(float)), "fa batch v");
+    ck(cudaMalloc(&dy_loop, hq.size() * sizeof(float)), "fa batch yl");
+    ck(cudaMalloc(&dy_batch, hq.size() * sizeof(float)), "fa batch yb");
+    ck(cudaMalloc(&dout, (std::size_t)q_dim * sizeof(float)), "fa batch out");
+    ck(cudaMemcpy(dq, hq.data(), hq.size() * sizeof(float), cudaMemcpyHostToDevice), "fa bq");
+    ck(cudaMemcpy(dg, hg.data(), hg.size() * sizeof(float), cudaMemcpyHostToDevice), "fa bg");
+    ck(cudaMemcpy(dkeys, hk.data(), hk.size() * sizeof(float), cudaMemcpyHostToDevice), "fa bk");
+    ck(cudaMemcpy(dvalues, hv.data(), hv.size() * sizeof(float), cudaMemcpyHostToDevice),
+       "fa bv");
+    ck(cudaMemset(dy_loop, 0, hq.size() * sizeof(float)), "fa yl z");
+    ck(cudaMemset(dy_batch, 0, hq.size() * sizeof(float)), "fa yb z");
+    for (int ntok : {256, 512, 1024, 2048}) {
+      const double bytes = 4.0 * (double)n_heads * (double)hd * (double)ntok * ((double)ntok + 1.0);
+      const double loop_ms = time_ms(
+          [&] {
+            for (long long t = 0; t < (long long)ntok; ++t) {
+              gpu_full_attn(dq + t * q_dim, dkeys, dvalues, t + 1, n_heads, n_kv_heads, hd, dout,
+                            dg + t * q_dim, dy_loop + t * q_dim, nullptr, nullptr);
+            }
+          },
+          2, iters);
+      const double batch_ms = time_ms(
+          [&] {
+            gpu_full_attn_batch_dense(dq, q_dim, dkeys, dvalues, kv_dim, n_heads, n_kv_heads, hd,
+                                      dg, q_dim, dy_batch, q_dim, (std::int64_t)ntok, 0,
+                                      nullptr);
+          },
+          2, iters);
+      // 逐位一致性：计时循环结束后设备缓冲已是最新输出，D2H 比较一次。
+      ck(cudaDeviceSynchronize(), "fa batch sync");
+      const std::size_t ny = (std::size_t)ntok * (std::size_t)q_dim;
+      std::vector<float> yl(ny), yb(ny);
+      ck(cudaMemcpy(yl.data(), dy_loop, ny * sizeof(float), cudaMemcpyDeviceToHost), "fa yl d2h");
+      ck(cudaMemcpy(yb.data(), dy_batch, ny * sizeof(float), cudaMemcpyDeviceToHost),
+         "fa yb d2h");
+      long long bit_diff = 0;
+      for (std::size_t i = 0; i < ny; ++i) {
+        if (std::memcmp(&yl[i], &yb[i], sizeof(float)) != 0) ++bit_diff;
+      }
+      const std::string tag = std::to_string(ntok);
+      add_entry("full_attn_loop_n" + tag, "F32", bytes, loop_ms);
+      add_entry("full_attn_batch_n" + tag, "F32", bytes, batch_ms);
+      std::printf("full_attn_batch ntok=%d loop_ms=%.4f batch_ms=%.4f speedup=%.3fx bit_diff=%lld\n",
+                  ntok, loop_ms, batch_ms, loop_ms / batch_ms, bit_diff);
+    }
+    ck(cudaFree(dq), "f");
+    ck(cudaFree(dg), "f");
+    ck(cudaFree(dkeys), "f");
+    ck(cudaFree(dvalues), "f");
+    ck(cudaFree(dy_loop), "f");
+    ck(cudaFree(dy_batch), "f");
+    ck(cudaFree(dout), "f");
+  }
+
   size_t free_after = 0, total_after = 0;
   ck(cudaMemGetInfo(&free_after, &total_after), "meminfo");
   const std::string load_after = gpu_mem_csv();
-
   // ---- JSON ----
   std::string json = "{\n";
   json += "  \"tool\": \"pt10-probe\",\n";
