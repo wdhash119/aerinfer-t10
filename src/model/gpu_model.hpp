@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: Apache-2.0
+// src/model/gpu_model.hpp — M2-2b GPU 全模型前向编排（单卡、逐层流式、正确性优先）。
+// owner: w-model。
+//
+// 设计（看板 T-8 / M-33 裁决）：
+//   * 单卡 T4（sm_75，16 GB）放不下 23 GB 量化权重 → 逐层 host→device 流式：
+//     每层用 WeightTable::find 取该层 F32 权重，H2D 后跑该层，层结束即释放 device 缓冲。
+//     主机侧只常驻「当前层窗口」+ 残差栈 + 状态，主机 Anonymous 峰值受控（≤8 GB）。
+//   * 编排语义与 CpuReferenceModel::forward 的 HC 分支逐算子对齐（model.cpp:776-846）：
+//     embedding 展开 → 逐层 [HC read(attn,inject) → GDN/FullAttn+QSA → HC write →
+//     HC read(ffn,inject) → MoE/dense → HC write] → final HC 混合 → lm_head。
+//   * GPU 算子复用 src/kernels 的 gpu_ops.hpp 公开 API（gpu_hc_read/gpu_hc_write/
+//     gpu_lm_head 等）与 fused mixer（gdn/full_attn/moe_ffn，从 tests/kernels 复制语义）。
+//   * 正确性优先：每个 GPU kernel 调用都 H2D→launch→sync→D2H（gemv_host 同模式），
+//     不做异步流水；这是参考实现，不是性能实现（性能调优推后走 engine-tuning-kit）。
+//
+// 边界：不改 src/kernels/**（算子 API 缺口写报告另派 w-kernel2）；不改冻结头 include/pt10/**
+// 与 docs/CONTRACTS.md。GPU 代码在 .cu（本库经顶层 project(... CUDA) 启用 CUDA 语言）。
+
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "pt10/arch.hpp"
+#include "pt10/types.hpp"
+
+#include "model.hpp"
+
+namespace pt10::parallel {
+class RankRuntime;
+class TpWeightProvider;
+}  // namespace pt10::parallel
+
+namespace pt10::model {
+
+/// 整模型几何（从 Profile 提取，与 CpuReferenceModel 的 Geometry 同构的子集）。
+/// 与 model.cpp 的 Geometry 字段对齐，只保留 GPU 编排需要的部分。
+struct GpuModelGeom {
+  std::uint32_t n_layers = 0, hidden = 0, vocab = 0;
+  std::uint32_t hc_streams = 0, hc_lowrank = 0, hc_width = 0;
+  bool hc = false;
+  float eps = 1.0e-6f;
+  // FullAttn
+  std::uint32_t n_heads = 0, n_kv_heads = 0, head_dim = 0, q_dim = 0, kv_dim = 0;
+  std::uint32_t rotary_dim = 0;
+  float rope_theta = 0.0f;
+  std::uint32_t gqa_ratio = 1;
+  bool indexer = false;
+  std::uint32_t idx_heads = 0, idx_dim = 0, idx_compress = 4, idx_budget_blocks = 1;
+  std::uint32_t qsa_topk = 0;
+  // GDN
+  std::uint32_t gdn_k_heads = 0, gdn_v_heads = 0, gdn_hd_k = 0, gdn_hd_v = 0;
+  std::uint32_t kd = 0, vd = 0, conv_ch = 0, conv_k = 4, gdn_group = 1;
+  // per-layer
+  std::vector<arch::LayerKind> layer_kinds;
+  std::vector<bool> layer_full;  ///< 该层是否 FullAttn（false=GDN）
+  std::vector<bool> layer_moe;   ///< 该层是否 MoE FFN
+  std::vector<bool> layer_has_ple;
+};
+
+/// 从 Profile 提取 GpuModelGeom。
+GpuModelGeom gpu_model_geom(const arch::Profile& p);
+
+/// 整模型 GPU 前向状态（与 CpuReferenceModel::Session 同构，主机侧持久）。
+/// 逐 token 流式：GDN 的 conv_hist/ssm 与 FullAttn 的 KV/indexer_keys 跨 token 保留。
+struct GpuModelState {
+  std::uint32_t position = 0;
+  struct GdnSlot {
+    std::vector<float> conv_hist;  ///< [(conv_k-1)*conv_ch]，最旧在前
+    std::vector<float> ssm;        ///< [gdn_v_heads, gdn_hd_v, gdn_hd_k]
+  };
+  struct FullSlot {
+    std::vector<float> keys;          ///< [seq, kv_dim]
+    std::vector<float> values;        ///< [seq, kv_dim]
+    std::vector<float> indexer_keys;  ///< [seq, idx_dim]
+  };
+  std::vector<GdnSlot> gdn;
+  std::vector<FullSlot> full;
+
+  /// 按层数重置状态（清零 conv_hist/ssm/KV；position 归零）。
+  void reset(std::uint32_t n_layers);
+};
+
+/// GPU 整模型前向（HC 路径；与 CpuReferenceModel::forward 的 HC 分支逐算子对齐）。
+///
+/// @param g        几何（gpu_model_geom(p) 的结果）。
+/// @param p        Profile（fused mixer 与张量名解析需要）。
+/// @param w        权重表（GgufWeightTable / SyntheticWeights；逐层 find 取 F32）。
+/// @param tokens   本步要处理的 token id 序列（batch=1，逐个处理）。
+/// @param st       整模型状态（跨 token 保留；调用方负责 reset 与复用）。
+/// @param last_hidden 非空时写出最后 token 的 final hidden（lm_head 输入，hidden 宽）。
+/// @param logits   非空时写出最后 token 的 logits（vocab 宽）。
+///
+/// 逐层流式：每层 find 取权重 → H2D → 跑层 → 释放 device 缓冲。主机 Anonymous 峰值
+/// 受控（只常驻当前层窗口 + 残差栈 + 状态）。
+///
+/// 循环序为「层在外、token 在内」（prefill 等价重排）：同一层权重窗口跨本步所有 token
+/// 复用（decode 只做一次），每层状态（KV/GDN）仍按 token 顺序推进，逐 (layer, token)
+/// 的算子输入与逐 token 串行完全一致。输出 last_hidden/logits 取最后一个 token。
+void gpu_forward_hc(const GpuModelGeom& g, const arch::Profile& p, const WeightTable& w,
+                    const std::vector<int>& tokens, GpuModelState& st,
+                    std::vector<float>* last_hidden, std::vector<float>* logits);
+
+
+/// GPU 整模型前向的 TP 路径（M2-3 Phase B / T-9）：与 gpu_forward_hc 同语义，但按
+/// TpWeightProvider 的分片视图取本地权重/本地 head、在 hook 点调 tp_allreduce_sum。
+/// 覆盖的 hook 点（见 src/parallel/TP_FORWARD_INTEGRATION.md §3）：
+///   * embedding VocabSplit → allreduce(hidden)；
+///   * FullAttn：attn_q RowSplit（本地 head）/ attn_k/v 按 view（TP4 Replicated，TP2 RowSplit）
+///     → 本地 attention → attn_output ColSplit → allreduce(hidden)；稀疏 QSA 路径未接（dense only）；
+///   * GDN：Phase A 全 Replicated，不插 allreduce（沿用 fused::gdn_mixer）；
+///   * MoE：router Replicated + 仅算本 rank 持有的专家（owns_expert）+ shared expert 分片
+///     → routed+shared 合并 1 次 allreduce(hidden)；
+///   * final HC：Replicated 无通信；lm_head RowSplit → 本地行 gemv + tp_allgather_rows 拼回。
+/// 权重仍从 WeightTable::find 取全量 F32（正确性优先；只按 view 的区间参与计算，不实际省内存）。
+/// 所有 TP rank 必须同序进入本函数（集合通信顺序一致）。
+void gpu_forward_hc_tp(const GpuModelGeom& g, const arch::Profile& p, const WeightTable& w,
+                       const std::vector<int>& tokens, GpuModelState& st,
+                       std::vector<float>* last_hidden, std::vector<float>* logits,
+                       const parallel::TpWeightProvider& tp, const parallel::RankRuntime& rt);
+
+}  // namespace pt10::model

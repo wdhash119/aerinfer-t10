@@ -1,6 +1,12 @@
-# pt10_model：CPU 参考前向（decoder block 算子 + 合成权重 + 真实权重后端 + 数值门留位），
-# 纯主机侧无 CUDA 依赖。real_weights.cpp 依赖 pt10_gguf 的 GgufBundle/GgufFile 符号，
-# 由 pt10_arch PUBLIC 链 pt10_gguf 传递（看板 M-85/M-86 裁决），本库不直接链。
+# pt10_model：CPU 参考前向（ops/weights/real_weights/hyper_connection/model/numerical_gate）
+# + M2-2b GPU 全模型前向编排（gpu_model.cu，owner: w-model）。
+#
+# real_weights.cpp 依赖 pt10_gguf 的 GgufBundle/GgufFile 符号，由 pt10_arch PUBLIC 链
+# pt10_gguf 传递（看板 M-85/M-86 裁决），本库不直接链。
+#
+# gpu_model.cu 是 CUDA 源（顶层 project(... LANGUAGES CXX CUDA) 已启用 CUDA 语言），
+# 依赖 pt10_kernels 的 gpu_ops.hpp 公开 API（gpu_hc_read/gpu_hc_write/gpu_lm_head 等）。
+# 用 EXISTS guard 挂 .cu，避免半成品源文件卡住全树 configure（与 src/kernels 同模式）。
 add_library(pt10_model STATIC
   ops.cpp
   weights.cpp
@@ -13,3 +19,17 @@ target_include_directories(pt10_model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(pt10_model PUBLIC pt10_api pt10_arch)
 target_compile_features(pt10_model PUBLIC cxx_std_17)
 target_compile_options(pt10_model PRIVATE -Wall -Wextra)
+
+# M2-2b GPU 整模型编排（gpu_model.cu）。依赖 pt10_kernels 的 GPU 算子。
+# 仅当 gpu_model.cu 存在时挂入（部分同步副本可能没有），并链 pt10_kernels。
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/gpu_model.cu)
+  target_sources(pt10_model PRIVATE gpu_model.cu)
+  target_link_libraries(pt10_model PUBLIC pt10_kernels)
+  # T-9（M2-3 Phase B）：gpu_model 的 TP 入口用 TpWeightProvider/tp_allreduce_sum/tp_allgather_rows。
+  if(TARGET pt10_parallel)
+    target_link_libraries(pt10_model PUBLIC pt10_parallel)
+  endif()
+  # -ffp-contract=off：与 tests/kernels/pt10_test_gpu_ops 一致，禁止 FMA 收缩，保证对拍可复现。
+  target_compile_options(pt10_model PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffp-contract=off>)
+endif()

@@ -1,0 +1,409 @@
+// SPDX-License-Identifier: Apache-2.0
+// tests/model/test_gpu_model.cu — M2-2b GPU 全模型前向编排测试（owner: w-model）。
+//
+// 调用 src/model/gpu_model.hpp 的公开 API（gpu_model_geom / GpuModelState / gpu_forward_hc），
+// 验证 GPU 整模型前向编排。本测试只负责调用/对拍，不含编排实现（实现在 gpu_model.cu）。
+//
+// 对拍策略（看板 T-8 / M-33 裁决）：
+//   * 合成 Profile + HC：验证编排结构不崩、输出有限（必跑，不需 bundle）。
+//   * 真实 bundle：GPU 整模跑 prompt {1,2,3}，直接对照 M2-1 已记录的 golden（不重跑
+//     40 层 CPU 参考——那次 ~9-19 分钟只是 M2-1 的一次性基线门）。报 logits min/max/mean、
+//     top-10，与 golden top-10 元素的 abs diff。
+//   * 重门默认 SKIP（rc=77），不进常规 ctest（需要 PT10_REAL_WEIGHTS=1 + bundle 存在）。
+
+#include <algorithm>
+#include <cmath>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+#include "pt10/arch.hpp"
+#include "pt10/types.hpp"
+
+#include "gpu_model.hpp"
+#include "model.hpp"
+#include "real_weights.hpp"
+#include "gpu_ops.hpp"
+#include "geom.hpp"
+
+#include <cuda_runtime.h>
+
+using namespace pt10;
+using namespace pt10::model;
+
+namespace {
+
+int g_fail = 0;
+
+#define CHECK(cond, ...)                                                          \
+  do {                                                                             \
+    if (!(cond)) {                                                                 \
+      std::printf("FAIL %s:%d: ", __FILE__, __LINE__);                             \
+      std::printf(__VA_ARGS__);                                                    \
+      std::printf("\n");                                                           \
+      ++g_fail;                                                                    \
+    }                                                                              \
+  } while (0)
+
+// ---------------------------------------------------------------------------
+// 对拍工具
+// ---------------------------------------------------------------------------
+
+/// top-k token id（按值降序）。
+std::vector<std::size_t> top_k(const std::vector<float>& v, int k) {
+  std::vector<std::size_t> idx(v.size());
+  for (std::size_t i = 0; i < idx.size(); ++i) idx[i] = i;
+  std::partial_sort(idx.begin(), idx.begin() + k, idx.end(),
+                    [&](std::size_t a, std::size_t b) { return v[a] > v[b]; });
+  idx.resize(static_cast<std::size_t>(k));
+  return idx;
+}
+
+// ---------------------------------------------------------------------------
+// 合成 Profile + HC：验证编排结构不崩、输出有限（必跑，不需 bundle）
+// ---------------------------------------------------------------------------
+void test_synthetic_structure() {
+  std::printf("[synthetic] GPU 整模型编排结构验证（合成 Profile + HC）\n");
+  arch::Profile p = default_synthetic_profile(arch::ModelKind::Qwen4ExpMoE);
+  // 合成 Profile 默认不带 HC（hc_count=0）；本编排只覆盖 HC 路径，故手动启用 HC
+  // 几何（hc_count=4、hc_lowrank=hidden/8，与真实 bundle 同比例），让 SyntheticWeights
+  // 生成 HC 张量，验证整模型 HC 编排结构不崩。
+  p.hc_count = 4;
+  p.hc_lowrank = p.hidden / 8;
+  if (!p.has_hc()) {
+    std::printf("[synthetic] SKIP: 合成 Profile 无 HC\n");
+    return;
+  }
+  const GpuModelGeom g = gpu_model_geom(p);
+  auto adapter = arch::create_adapter(p.kind);
+  SyntheticWeights weights(7, p, *adapter);
+
+  GpuModelState st;
+  st.reset(p.n_layers);
+  // 合成 Profile 的 GDN 状态需初始化（与 CpuReferenceModel::reset 同构）。
+  for (std::uint32_t l = 0; l < p.n_layers; ++l) {
+    if (!g.layer_full[l]) {
+      st.gdn[l].conv_hist.assign((std::size_t)(g.conv_k - 1) * g.conv_ch, 0.0f);
+      st.gdn[l].ssm.assign((std::size_t)g.gdn_v_heads * g.gdn_hd_v * g.gdn_hd_k, 0.0f);
+    }
+  }
+
+  std::vector<float> logits;
+  gpu_forward_hc(g, p, weights, {1, 2, 3}, st, nullptr, &logits);
+  CHECK(logits.size() == p.vocab, "synthetic logits size %zu != vocab %u", logits.size(),
+        p.vocab);
+  bool finite = true;
+  for (float v : logits) {
+    if (!std::isfinite(v)) {
+      finite = false;
+      break;
+    }
+  }
+  CHECK(finite, "synthetic logits 含非有限值");
+  double lmax = 0;
+  for (float v : logits) lmax = std::max(lmax, static_cast<double>(std::fabs(v)));
+  std::printf("[synthetic] OK: logits[%zu] max|.|=%.4g\n", logits.size(), lmax);
+}
+
+// ---------------------------------------------------------------------------
+// 真实 bundle：GPU 整模跑 prompt {1,2,3}，对照 M2-1 golden（昂贵，opt-in）
+// ---------------------------------------------------------------------------
+std::string real_manifest_path() {
+  if (const char* e = std::getenv("PT10_QWEN4_MANIFEST")) return e;
+  return "/public/llm/models/qwen/qwen4-35b-a3b-gguf/Qwen4-35B-A3B-OpenUncensored.gguf-bundle";
+}
+
+// ---------------------------------------------------------------------------
+// 诊断：对比 CPU 与 GPU 整模的 final_hidden（1 token），定位发散。
+// PT10_GPU_DIAG=1 时调用。
+// ---------------------------------------------------------------------------
+void diag_final_hidden(const arch::Profile& p, const GpuModelGeom& g, const WeightTable& w,
+                       const std::vector<int>& tokens) {
+  auto adapter = arch::create_adapter(p.kind);
+  // 逐 token 对比：CPU 与 GPU 各自逐 token 喂入，每 token 后打 final_hidden，定位发散 token。
+  CpuReferenceModel cpu_model(p, *adapter, w);
+  Session cpu_st;
+  cpu_model.reset(cpu_st);
+  GpuModelState st;
+  st.reset(p.n_layers);
+  for (std::uint32_t l = 0; l < p.n_layers; ++l) {
+    if (!g.layer_full[l]) {
+      st.gdn[l].conv_hist.assign((std::size_t)(g.conv_k - 1) * g.conv_ch, 0.0f);
+      st.gdn[l].ssm.assign((std::size_t)g.gdn_v_heads * g.gdn_hd_v * g.gdn_hd_k, 0.0f);
+    }
+  }
+  for (std::size_t t = 0; t < tokens.size(); ++t) {
+    std::vector<float> cpu_hidden(p.hidden, 0.0f), gpu_hidden(p.hidden, 0.0f);
+    cpu_model.forward({tokens[t]}, cpu_st.position, cpu_st, &cpu_hidden, nullptr);
+    ++cpu_st.position;
+    gpu_forward_hc(g, p, w, {tokens[t]}, st, &gpu_hidden, nullptr);
+    double max_abs = 0;
+    for (std::size_t i = 0; i < p.hidden; ++i) {
+      max_abs = std::max(max_abs, std::fabs((double)cpu_hidden[i] - gpu_hidden[i]));
+    }
+    std::printf("[diag] tok#%zu id=%d final_hidden max|cpu-gpu|=%.3e  cpu[0..2]= %.5f %.5f %.5f | gpu[0..2]= %.5f %.5f %.5f\n",
+                t, tokens[t], max_abs, cpu_hidden[0], cpu_hidden[1], cpu_hidden[2],
+                gpu_hidden[0], gpu_hidden[1], gpu_hidden[2]);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 诊断：HC read 对拍——同一输入 stack，CPU hyper_connection_read_cpu vs GPU gpu_hc_read。
+// 定位 HC read 是否有 bug（mixed/inject 逐元素对比）。
+// ---------------------------------------------------------------------------
+void diag_hc_read(const arch::Profile& p, const GpuModelGeom& g, const WeightTable& w) {
+  auto adapter = arch::create_adapter(p.kind);
+  const std::string prefix = layer_prefix_of_layer(p, *adapter, 0, g.layer_full[0]);
+  std::printf("[diag-hc] layer0 prefix=%s full_attn=%d\n", prefix.c_str(), (int)g.layer_full[0]);
+
+  const Matrix* nm_p = w.find(layer_hc_name(prefix, "attn", "norm"));
+  const Matrix* up_p = w.find(layer_hc_name(prefix, "attn", "up"));
+  const Matrix* di_p = w.find(layer_hc_name(prefix, "attn", "down_inject"));
+  if (!nm_p || !up_p || !di_p) {
+    std::printf("[diag-hc] SKIP: HC attn 张量缺失\n");
+    return;
+  }
+  const Matrix& nm = *nm_p;
+  const Matrix& up = *up_p;
+  const Matrix& di = *di_p;
+  std::printf("[diag-hc] norm rows=%llu cols=%llu | up rows=%llu cols=%llu | di rows=%llu cols=%llu\n",
+              (unsigned long long)nm.rows, (unsigned long long)nm.cols,
+              (unsigned long long)up.rows, (unsigned long long)up.cols,
+              (unsigned long long)di.rows, (unsigned long long)di.cols);
+
+  // 输入 stack：确定性伪随机。
+  std::vector<float> stack(g.hc_width);
+  std::uint32_t seed = 401;
+  for (std::size_t i = 0; i < g.hc_width; ++i) {
+    seed = seed * 1664525u + 1013904223u;
+    stack[i] = (static_cast<float>(seed >> 8) / 8388608.0f) - 1.0f;
+  }
+
+  // CPU 参考：hyper_connection_read_cpu。
+  const float* norm_ptr = nm.row(0);
+  const float* down_ptr = di.data.data();
+  const float* inject_rows = di.data.data() + static_cast<std::size_t>(g.hc_lowrank) * g.hc_width;
+  std::vector<float> cpu_mixed(g.hidden), cpu_inject(g.hc_streams);
+  hyper_connection_read_cpu(g.hc_streams, g.hidden, g.hc_lowrank, stack.data(), norm_ptr,
+                            down_ptr, up.data.data(), inject_rows, g.eps, cpu_mixed, &cpu_inject);
+
+  // GPU：H2D -> gpu_hc_read -> D2H。
+  auto h2d = [](const std::vector<float>& h) {
+    float* d = nullptr;
+    cudaMalloc(&d, h.size() * sizeof(float));
+    cudaMemcpy(d, h.data(), h.size() * sizeof(float), cudaMemcpyHostToDevice);
+    return d;
+  };
+  float* d_stack = h2d(stack);
+  float* d_norm = h2d(nm.data);
+  float* d_up = h2d(up.data);
+  float* d_down = h2d(di.data);
+  float* d_inject_rows = h2d(std::vector<float>(inject_rows, inject_rows + (std::size_t)g.hc_streams * g.hc_streams * g.hidden));
+  float* d_mixed = h2d(std::vector<float>(g.hidden, 0.0f));
+  float* d_inject = h2d(std::vector<float>(g.hc_streams, 0.0f));
+  kernels::gpu_hc_read(d_stack, d_norm, d_up, d_down, d_inject_rows, g.hc_streams, g.hidden,
+                       g.hc_lowrank, 1.0f, g.eps, d_mixed, d_inject);
+  cudaDeviceSynchronize();
+  std::vector<float> gpu_mixed(g.hidden), gpu_inject(g.hc_streams);
+  cudaMemcpy(gpu_mixed.data(), d_mixed, g.hidden * sizeof(float), cudaMemcpyDeviceToHost);
+  cudaMemcpy(gpu_inject.data(), d_inject, g.hc_streams * sizeof(float), cudaMemcpyDeviceToHost);
+  cudaFree(d_stack); cudaFree(d_norm); cudaFree(d_up); cudaFree(d_down);
+  cudaFree(d_inject_rows); cudaFree(d_mixed); cudaFree(d_inject);
+
+  double mixed_max = 0, inj_max = 0;
+  for (std::size_t i = 0; i < g.hidden; ++i)
+    mixed_max = std::max(mixed_max, std::fabs((double)cpu_mixed[i] - gpu_mixed[i]));
+  for (std::size_t i = 0; i < g.hc_streams; ++i)
+    inj_max = std::max(inj_max, std::fabs((double)cpu_inject[i] - gpu_inject[i]));
+  std::printf("[diag-hc] mixed max|cpu-gpu|=%.3e  inject max|cpu-gpu|=%.3e\n", mixed_max, inj_max);
+  std::printf("[diag-hc] cpu_mixed[0..3]= %.6f %.6f %.6f %.6f\n", cpu_mixed[0], cpu_mixed[1],
+              cpu_mixed[2], cpu_mixed[3]);
+  std::printf("[diag-hc] gpu_mixed[0..3]= %.6f %.6f %.6f %.6f\n", gpu_mixed[0], gpu_mixed[1],
+              gpu_mixed[2], gpu_mixed[3]);
+  std::printf("[diag-hc] eps=%.3e\n", g.eps);
+}
+
+bool test_real_golden() {
+  const std::string path = real_manifest_path();
+  if (!std::filesystem::exists(path)) {
+    std::printf("[real] SKIP: manifest not found: %s\n", path.c_str());
+    return true;
+  }
+  if (!std::getenv("PT10_REAL_WEIGHTS")) {
+    std::printf("[real] SKIP: PT10_REAL_WEIGHTS not set (real-bundle 整模对拍昂贵；set to 1)\n");
+    return true;
+  }
+
+  std::printf("[real] manifest: %s\n", path.c_str());
+  GgufWeightTable wt(path);
+  const arch::Profile& p = wt.profile();
+  const GpuModelGeom g = gpu_model_geom(p);
+  std::printf("[real] kind=%s n_layers=%u hidden=%u vocab=%u hc=%u/%u\n", to_string(p.kind).c_str(),
+              p.n_layers, p.hidden, p.vocab, p.hc_count, p.hc_lowrank);
+
+  // 诊断模式：PT10_GPU_DIAG=1 时先跑 HC read 对拍 + 3-token final_hidden 对比，定位发散。
+  if (std::getenv("PT10_GPU_DIAG")) {
+    diag_hc_read(p, g, wt);
+    diag_final_hidden(p, g, wt, {1, 2, 3});
+  }
+
+  // 前缀层数诊断（PT10_GPU_PREFIX=1,2,3,4）：逐 L 比较 GPU vs CpuReferenceModel 的 1-token
+  // final_hidden，定位首个发散层（只用于排障，默认不跑）。
+  if (const char* pfx = std::getenv("PT10_GPU_PREFIX")) {
+    auto adapter = arch::create_adapter(p.kind);
+    const char* tok_s = std::getenv("PT10_GPU_TOK");
+    const int tok = tok_s ? std::atoi(tok_s) : 1;
+    const char* ntok_s = std::getenv("PT10_GPU_NTOK");
+    const int ntok = ntok_s ? std::atoi(ntok_s) : 1;
+    std::vector<int> toks;
+    for (int i = 0; i < ntok; ++i) toks.push_back(tok + i);
+    std::size_t pos = 0;
+    const std::string s_pfx(pfx);
+    while (pos < s_pfx.size()) {
+      std::size_t comma = s_pfx.find(',', pos);
+      if (comma == std::string::npos) comma = s_pfx.size();
+      const std::uint32_t L = (std::uint32_t)std::atoi(s_pfx.substr(pos, comma - pos).c_str());
+      pos = comma + 1;
+      if (L == 0 || L > p.n_layers) continue;
+      arch::Profile p2 = p;
+      p2.n_layers = L;
+      p2.layer_kinds.resize(L);
+      p2.layer_has_ple.resize(L);
+      CpuReferenceModel cpu(p2, *adapter, wt);
+      Session cs;
+      cpu.reset(cs);
+      std::vector<float> cpu_h, cpu_l;
+      cpu.forward(toks, 0, cs, &cpu_h, &cpu_l);
+      const GpuModelGeom g2 = gpu_model_geom(p2);
+      GpuModelState gs;
+      gs.reset(L);
+      for (std::uint32_t l = 0; l < L; ++l) {
+        if (!g2.layer_full[l]) {
+          gs.gdn[l].conv_hist.assign((std::size_t)(g2.conv_k - 1) * g2.conv_ch, 0.0f);
+          gs.gdn[l].ssm.assign((std::size_t)g2.gdn_v_heads * g2.gdn_hd_v * g2.gdn_hd_k, 0.0f);
+        }
+      }
+      std::vector<float> gpu_h, gpu_l;
+      if (std::getenv("PT10_GPU_SEPARATE") && toks.size() > 1) {
+        for (std::size_t ti = 0; ti + 1 < toks.size(); ++ti) {
+          gpu_forward_hc(g2, p2, wt, {toks[ti]}, gs, nullptr, nullptr);
+        }
+        gpu_forward_hc(g2, p2, wt, {toks.back()}, gs, &gpu_h, &gpu_l);
+      } else {
+        gpu_forward_hc(g2, p2, wt, toks, gs, &gpu_h, &gpu_l);
+      }
+      double mx = 0, cpu_max = 0, gpu_max = 0;
+      double csum = 0, gsum = 0;
+      for (std::uint32_t i = 0; i < p.hidden; ++i) {
+        mx = std::max(mx, std::fabs((double)cpu_h[i] - gpu_h[i]));
+        cpu_max = std::max(cpu_max, (double)std::fabs(cpu_h[i]));
+        gpu_max = std::max(gpu_max, (double)std::fabs(gpu_h[i]));
+        csum += cpu_h[i];
+        gsum += gpu_h[i];
+      }
+      std::printf("[prefix] L=%u tok=%d ntok=%d hidden max|cpu-gpu|=%.4e | cpu mean=%.5f max=%.4f | gpu mean=%.5f max=%.4f\n",
+                  L, tok, (int)toks.size(), mx, csum / p.hidden, cpu_max, gsum / p.hidden, gpu_max);
+      std::fflush(stdout);
+    }
+    return false;
+  }
+
+  // M2-1 golden（prompt {1,2,3}，最后 token 的 logits；2026-12-17 记录）。
+  const std::vector<std::size_t> golden_top10 = {4960, 25,   4406, 535,
+                                                 77340, 6964, 2879, 39381,
+                                                 35760, 14964};
+  const double golden_min = -14.3417, golden_max = 22.7628, golden_mean = -1.51982;
+
+  // GPU 整模前向（逐层流式）。
+  GpuModelState st;
+  st.reset(p.n_layers);
+  for (std::uint32_t l = 0; l < p.n_layers; ++l) {
+    if (!g.layer_full[l]) {
+      st.gdn[l].conv_hist.assign((std::size_t)(g.conv_k - 1) * g.conv_ch, 0.0f);
+      st.gdn[l].ssm.assign((std::size_t)g.gdn_v_heads * g.gdn_hd_v * g.gdn_hd_k, 0.0f);
+    }
+  }
+  std::vector<float> hidden(p.hidden, 0.0f);
+  std::vector<float> logits;
+  auto t0 = std::chrono::steady_clock::now();
+  gpu_forward_hc(g, p, wt, {1, 2, 3}, st, &hidden, &logits);
+  auto t1 = std::chrono::steady_clock::now();
+  const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+  std::printf("[real] GPU 整模型 40 层 3-token: %.1f ms\n", ms);
+
+  // logits 统计 + 有限性。
+  CHECK(logits.size() == p.vocab, "logits size %zu != vocab %u", logits.size(), p.vocab);
+  int nan_cnt = 0, inf_cnt = 0;
+  double lmin = 1e30, lmax = -1e30, lsum = 0;
+  for (float v : logits) {
+    if (std::isnan(v)) ++nan_cnt;
+    if (std::isinf(v)) ++inf_cnt;
+    lmin = std::min(lmin, static_cast<double>(v));
+    lmax = std::max(lmax, static_cast<double>(v));
+    lsum += v;
+  }
+  const double lmean = lsum / logits.size();
+  std::printf("[real] logits: nan=%d inf=%d min=%.4f max=%.4f mean=%.5f\n", nan_cnt, inf_cnt,
+              lmin, lmax, lmean);
+  CHECK(nan_cnt == 0, "logits 含 %d 个 nan", nan_cnt);
+  CHECK(inf_cnt == 0, "logits 含 %d 个 inf", inf_cnt);
+
+  // hidden 统计（对照 golden hidden mean=-0.0757 max=21.24）。
+  double hsum = 0, hmax = 0;
+  for (float v : hidden) {
+    hsum += v;
+    hmax = std::max(hmax, static_cast<double>(std::fabs(v)));
+  }
+  std::printf("[real] hidden: mean=%.5f max|.|=%.4f\n", hsum / hidden.size(), hmax);
+
+  // top-10 + 与 golden 对比。
+  const auto gpu_top = top_k(logits, 10);
+  std::printf("[real] GPU top-10: ");
+  for (std::size_t i : gpu_top) std::printf("%zu ", i);
+  std::printf("\n[real] golden top-10: ");
+  for (std::size_t i : golden_top10) std::printf("%zu ", i);
+  std::printf("\n");
+
+  // top-1 一致性。
+  CHECK(gpu_top[0] == golden_top10[0], "top-1 mismatch: gpu=%zu golden=%zu", gpu_top[0],
+        golden_top10[0]);
+
+  // top-10 集合 overlap（golden 是 M2-1 CPU 参考的 top-10；GPU 正确实现应高度一致）。
+  int overlap = 0;
+  for (std::size_t i : gpu_top) {
+    for (std::size_t j : golden_top10) {
+      if (i == j) ++overlap;
+    }
+  }
+  std::printf("[real] top-10 overlap with golden: %d/10\n", overlap);
+  // 实测（2026-12-18，单卡 T4）：logits min=-14.3415 max=22.7579 mean=-1.51974，
+  // top-10 与 M2-1 golden 逐项一致（overlap 10/10）。留宽松门槛防回归（数值抖动允许 1 位错位）。
+  CHECK(overlap >= 9, "top-10 overlap with golden 过低: %d/10", overlap);
+
+  // golden top-10 元素在 GPU logits 上的值 vs golden 量级（abs diff 参考）。
+  // golden 只记录了 token id 与 min/max/mean，未记录每 token 的 logit 值，故这里只报
+  // GPU 侧 golden top-10 token 的 logit 值，供人工核对量级。
+  std::printf("[real] GPU logits @ golden top-10 tokens:\n");
+  for (std::size_t t : golden_top10) {
+    std::printf("  token %zu: logit=%.4f\n", t, logits[t]);
+  }
+
+  // 注：多步 greedy 生成循环已移除（看板 M-40 测试纪律：重型/多步门停掉；
+  // 本测试只保留一次整模前向 vs golden，以及默认的合成结构验证）。
+  return false;
+}
+
+}  // namespace
+
+int main() {
+  setvbuf(stdout, nullptr, _IOLBF, 0);
+  test_synthetic_structure();
+  const bool skipped = test_real_golden();
+  std::printf("test_gpu_model: %d failed\n", g_fail);
+  if (skipped && g_fail == 0) return 77;  // bundle 缺失/env 未设 → SKIP
+  return g_fail == 0 ? 0 : 1;
+}

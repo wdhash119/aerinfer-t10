@@ -25,3 +25,30 @@ target_compile_options(pt10_test_real_weights PRIVATE -Wall -Wextra)
 add_test(NAME model_real_weights COMMAND pt10_test_real_weights)
 set_tests_properties(model_real_weights PROPERTIES SKIP_RETURN_CODE 77)
 set_tests_properties(model_real_weights PROPERTIES LABELS "real-weights")
+
+# pt10_test_gpu_model — M2-2b GPU 全模型前向编排测试。
+# 编排实现在 src/model/gpu_model.cu（pt10_model 已链 pt10_kernels 拿 GPU 算子），
+# 本测试只调用 gpu_model.hpp 公开 API + 对照 M2-1 golden。pt10_model PUBLIC 链
+# pt10_kernels/pt10_arch，pt10_gguf 由 pt10_arch 传递（GgufWeightTable 需要）。
+# 合成 Profile 结构验证必跑；真实 bundle 整模对拍需要 PT10_REAL_WEIGHTS=1（昂贵），
+# bundle 缺失或 env 未设时退出 77（SKIP）。标签 real-weights 从常规 ctest 隔离。
+add_executable(pt10_test_gpu_model test_gpu_model.cu)
+target_link_libraries(pt10_test_gpu_model PRIVATE pt10_model pt10_arch pt10_gguf)
+target_compile_options(pt10_test_gpu_model PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>
+  $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffp-contract=off;-Xptxas=-v>)
+add_test(NAME model_gpu_model COMMAND pt10_test_gpu_model)
+set_tests_properties(model_gpu_model PROPERTIES SKIP_RETURN_CODE 77)
+set_tests_properties(model_gpu_model PROPERTIES LABELS "real-weights;gpu-model")
+# pt10_test_gpu_model_tp — M2-3 Phase B（T-9）：gpu_model TP 入口（分片 + allreduce）数值门。
+# 合成小几何 + fork nranks（默认 2，CUDA_VISIBLE_DEVICES=1,2）；4-rank 需 PT10_TEST_NRANKS=4
+# 与四卡空闲。可见设备不足时 SKIP rc=77。秒级。
+add_executable(pt10_test_gpu_model_tp test_gpu_model_tp.cu)
+target_link_libraries(pt10_test_gpu_model_tp PRIVATE pt10_model pt10_parallel pt10_arch pt10_gguf)
+target_compile_options(pt10_test_gpu_model_tp PRIVATE -Wall -Wextra)
+add_test(NAME model_gpu_model_tp COMMAND pt10_test_gpu_model_tp)
+set_tests_properties(model_gpu_model_tp PROPERTIES
+  ENVIRONMENT "CUDA_VISIBLE_DEVICES=1,2"
+  SKIP_RETURN_CODE 77
+  LABELS "gpu-model;tp"
+  TIMEOUT 300)
