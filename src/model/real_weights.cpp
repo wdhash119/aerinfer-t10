@@ -241,6 +241,80 @@ bool GgufWeightTable::raw_view(std::string_view tensor_name, RawWeightView& out)
   return true;
 }
 
+void GgufWeightTable::RawSliceView::pack_rows(std::uint8_t* dst) const {
+  if (dst == nullptr) {
+    throw Error(Error::Code::InvalidArgument, "real-weights: pack_rows null dst",
+                "local_rows=" + std::to_string(local_rows));
+  }
+  if (!valid()) {
+    throw Error(Error::Code::Contract, "real-weights: pack_rows invalid slice");
+  }
+  for (std::uint64_t r = 0; r < local_rows; ++r) {
+    const std::uint8_t* src = base + (rows_begin + r) * src_row_bytes + col_byte_offset;
+    std::memcpy(dst + r * row_bytes, src, static_cast<std::size_t>(row_bytes));
+  }
+}
+
+bool GgufWeightTable::raw_slice_view(std::string_view tensor_name, std::uint64_t rows_begin,
+                                     std::uint64_t rows_end, std::uint64_t cols_begin,
+                                     std::uint64_t cols_end, RawSliceView& out) const {
+  RawWeightView rv;
+  if (!raw_view(tensor_name, rv)) return false;
+  const std::uint64_t rows = rv.rows;
+  const std::uint64_t cols = rv.cols;
+  const std::string detail = std::string(tensor_name) + " rows=[" +
+                             std::to_string(rows_begin) + "," + std::to_string(rows_end) +
+                             ")/" + std::to_string(rows) + " cols=[" +
+                             std::to_string(cols_begin) + "," + std::to_string(cols_end) +
+                             ")/" + std::to_string(cols);
+  if (rows_begin >= rows_end || rows_end > rows || cols_begin >= cols_end || cols_end > cols) {
+    throw Error(Error::Code::Contract, "real-weights: TP raw slice range out of bounds", detail);
+  }
+  const std::size_t block_elems = dtype_block_elements(rv.dtype);
+  const std::size_t block_bytes = dtype_block_bytes(rv.dtype);
+  const std::size_t src_row_bytes = dtype_row_bytes(rv.dtype, cols);
+  if (src_row_bytes == 0 || block_elems == 0 || block_bytes == 0) {
+    throw Error(Error::Code::Unsupported, "real-weights: TP raw slice dtype unsupported",
+                detail + " dtype=" + to_string(rv.dtype));
+  }
+  if (static_cast<std::size_t>(rv.n_bytes) != src_row_bytes * rows) {
+    throw Error(Error::Code::Contract, "real-weights: TP raw slice tensor byte mismatch", detail);
+  }
+  // 量化列切片必须落在 block 边界（不能把 block 从中间劈开）。
+  if (dtype_is_block_quantized(rv.dtype) &&
+      (cols_begin % block_elems != 0 || cols_end % block_elems != 0)) {
+    throw Error(Error::Code::Contract,
+                "real-weights: quantized TP col slice not block aligned",
+                detail + " block_elems=" + std::to_string(block_elems));
+  }
+  const std::uint64_t local_cols = cols_end - cols_begin;
+  const std::uint64_t local_rows = rows_end - rows_begin;
+  if (local_cols % block_elems != 0) {
+    throw Error(Error::Code::Contract, "real-weights: TP slice cols not block aligned", detail);
+  }
+  const std::size_t row_bytes = dtype_row_bytes(rv.dtype, local_cols);
+  if (row_bytes != (local_cols / block_elems) * block_bytes) {
+    throw Error(Error::Code::Contract, "real-weights: TP slice row bytes mismatch", detail);
+  }
+  out = RawSliceView{};
+  out.base = static_cast<const std::uint8_t*>(rv.data);
+  out.n_bytes = rv.n_bytes;
+  out.dtype = rv.dtype;
+  out.total_rows = rows;
+  out.total_cols = cols;
+  out.rows_begin = rows_begin;
+  out.rows_end = rows_end;
+  out.cols_begin = cols_begin;
+  out.cols_end = cols_end;
+  out.src_row_bytes = src_row_bytes;
+  out.row_bytes = row_bytes;
+  out.local_rows = local_rows;
+  out.local_cols = local_cols;
+  out.col_byte_offset = (cols_begin / block_elems) * block_bytes;
+  out.contiguous = (cols_begin == 0 && cols_end == cols);
+  return true;
+}
+
 std::vector<std::string> GgufWeightTable::cached_names() const {
   std::vector<std::string> out;
   out.reserve(cache_.size());

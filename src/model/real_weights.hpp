@@ -90,6 +90,35 @@ class GgufWeightTable final : public WeightTable {
   /// 按张量名取 raw 字节视图；不在 bundle 里返回 false（可选张量语义）。
   bool raw_view(std::string_view tensor_name, RawWeightView& out) const;
 
+  /// M4-1 additive：TP raw 切片视图（字节几何，不复制权重；不改 raw_view 现有语义）。
+  /// 切片 = 行 [rows_begin,rows_end) × 列 [cols_begin,cols_end)，基于 raw_view 的
+  /// mmap 字节。行切片（cols 全域）连续；列切片在量化 dtype 下要求 cols_begin 与
+  /// cols_end 均为 block 元素整数倍（否则抛 Error{Contract}），本地布局为
+  /// [local_rows, row_bytes]（每行只保留本 rank 列区间，压紧后喂 gemv_quant）。
+  struct RawSliceView {
+    const std::uint8_t* base = nullptr;  ///< full tensor mmap 起点（第 0 行第 0 列）
+    std::size_t n_bytes = 0;             ///< full tensor 字节数
+    DType dtype = DType::Unknown;
+    std::uint64_t total_rows = 0, total_cols = 0;
+    std::uint64_t rows_begin = 0, rows_end = 0;
+    std::uint64_t cols_begin = 0, cols_end = 0;
+    std::uint64_t src_row_bytes = 0;     ///< full 行跨距
+    std::uint64_t row_bytes = 0;         ///< 本地行字节（cols_begin..cols_end）
+    std::uint64_t local_rows = 0, local_cols = 0;
+    std::uint64_t col_byte_offset = 0;   ///< 每行列切片起始字节偏移
+    bool contiguous = false;             ///< true: 切片在 base + rows_begin*src_row_bytes 连续
+    bool valid() const noexcept {
+      return base != nullptr && n_bytes != 0 && local_rows != 0 && local_cols != 0 &&
+             row_bytes != 0;
+    }
+    /// 把本地布局压紧写到 dst（大小 local_rows*row_bytes）；行主、每行 row_bytes。
+    void pack_rows(std::uint8_t* dst) const;
+  };
+  /// 按行/列区间取 raw 切片描述；张量不存在返回 false。
+  bool raw_slice_view(std::string_view tensor_name, std::uint64_t rows_begin,
+                      std::uint64_t rows_end, std::uint64_t cols_begin,
+                      std::uint64_t cols_end, RawSliceView& out) const;
+
   /// required_cpu_tensors 里的张量规格（rows/cols）；不存在返回 nullptr。
   const TensorSpec* spec(std::string_view tensor_name) const;
 

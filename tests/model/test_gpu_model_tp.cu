@@ -190,6 +190,9 @@ int run_worker_real(int rank, int nranks, const std::string& key) {
     std::printf("[real-tp]  GPU top-10: ");
     for (std::size_t i : top10) std::printf("%zu ", i);
     std::printf("\n[real-tp]  golden top-10: 4960 25 4406 535 77340 6964 2879 39381 35760 14964\n");
+    std::printf("[real-tp]  top-10 logits: ");
+    for (std::size_t i : top10) std::printf("%zu=%.4f ", i, static_cast<double>(logits[i]));
+    std::printf("\n");
     std::printf("[real-tp]  top-10 overlap=%d/10  greedy top-1 token=%zu (golden 4960)\n", overlap,
                 top10[0]);
   }
@@ -260,11 +263,44 @@ int run_worker(int rank, int nranks, const std::string& key) {
   const double hrel = hscale > 0 ? hmax / hscale : hmax;
   CHECK(lmax <= 2e-3 || lrel <= 2e-3);
   CHECK(hmax <= 2e-3 || hrel <= 2e-3);
+
+  // 3) 多步状态（pos_base 0 -> 2）：{1,2}（无输出）+ {3} 两次调用，与单次 {1,2,3} 参考对照。
+  // 覆盖 TP 路径的 KV/GDN 状态写回与下次调用的 H2D/展开（pos_base > 0）。
+  std::vector<float> ms_h, ms_l;
+  const std::uint64_t rounds_before_ms = rt->exchange_rounds();
+  {
+    const std::vector<int> toks12 = {1, 2};
+    const std::vector<int> toks3 = {3};
+    GpuModelState st = make_state(p, g);
+    gpu_forward_hc_tp(g, p, weights, toks12, st, nullptr, nullptr, pv, *rt);
+    gpu_forward_hc_tp(g, p, weights, toks3, st, &ms_h, &ms_l, pv, *rt);
+  }
+  const std::uint64_t rounds_ms = rt->exchange_rounds() - rounds_before_ms;
+  CHECK(rounds_ms == (nranks > 1 ? 22u : 0u));
+  CHECK(ms_l.size() == ref_l.size());
+  CHECK(ms_h.size() == ref_h.size());
+  double mslmax = 0, ms_lscale = 0, mshmax = 0, ms_hscale = 0;
+  for (std::size_t i = 0; i < ms_l.size() && i < ref_l.size(); ++i) {
+    mslmax = std::max(mslmax, (double)std::fabs(ms_l[i] - ref_l[i]));
+    ms_lscale = std::max(ms_lscale, (double)std::fabs(ref_l[i]));
+  }
+  for (std::size_t i = 0; i < ms_h.size() && i < ref_h.size(); ++i) {
+    mshmax = std::max(mshmax, (double)std::fabs(ms_h[i] - ref_h[i]));
+    ms_hscale = std::max(ms_hscale, (double)std::fabs(ref_h[i]));
+  }
+  const double mslrel = ms_lscale > 0 ? mslmax / ms_lscale : mslmax;
+  const double mshrel = ms_hscale > 0 ? mshmax / ms_hscale : mshmax;
+  CHECK(mslmax <= 2e-3 || mslrel <= 2e-3);
+  CHECK(mshmax <= 2e-3 || mshrel <= 2e-3);
+
   rt->barrier();
   cudaDeviceSynchronize();
 
   std::printf("[rank %d] nranks=%d allreduce_rounds=%llu | logits max|tp-ref|=%.3e rel=%.3e | hidden max|tp-ref|=%.3e rel=%.3e\n",
               rank, nranks, static_cast<unsigned long long>(rounds_delta), lmax, lrel, hmax, hrel);
+  std::printf("[rank %d] nranks=%d multistep rounds=%llu | logits max|ms-ref|=%.3e rel=%.3e | hidden max|ms-ref|=%.3e rel=%.3e\n",
+              rank, nranks, static_cast<unsigned long long>(rounds_ms), mslmax, mslrel, mshmax,
+              mshrel);
   std::fflush(stdout);
   return g_fail == 0 ? 0 : 1;
 }
