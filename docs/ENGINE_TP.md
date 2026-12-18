@@ -1,6 +1,6 @@
 # Engine 多 rank TP 实现与用法（`docs/ENGINE_TP.md`）
 
-更新时间：2026-12-18（GMT+8）。owner：w-engine（看板 T-4 设计 / T-10 M4-4 落地 / T-17 M5-2 TP 补全）。
+更新时间：2026-12-18（GMT+8）。owner：w-engine（看板 T-4 设计 / T-10 M4-4 落地 / T-17 M5-2 TP 补全 / T-22 M6-1 Engine PLE e2e 与文档同步）。
 本文描述已实现的方案 A：`pt10-serve` / `Engine::create` 的多 rank TP 进程编排、控制协议、
 权重/状态归属、用法、测试与已知边界。
 
@@ -18,9 +18,11 @@
 | `pt10-serve --topology SPEC` CLI 透传 | **已实现** | `src/serve/main.cpp` |
 | `info().topology` / `info().devices`、`Usage`/`Telemetry.tp_exchange_bytes` | **已实现** | TP 路径填 `parallel::to_string(topo)`、各 rank 的 `DeviceInfo`、`generate` 前后 `RankRuntime::exchange_bytes()` 差值 |
 | 无 GPU 协议/启动器/清理单测 | **已实现** | `tests/engine/test_engine_tp.cpp`（`pt10_test_engine_tp`，192 断言：新增 OK peak 负载、worker 早退/EOF/STEP 后退出健康检查、pre-fork 设备预检） |
-| 真实多 rank 端到端（opt-in） | **已实现** | `tests/engine/test_engine_tp_real.cpp`（`PT10_REAL_ENGINE_TP=1`，`PT10_ENGINE_TP_SPEC` 支持 tp2/tp4；核对 topology/devices/输出/tp_exchange_bytes 公式/peak_device_bytes） |
+| 真实多 rank 端到端（opt-in） | **已实现** | `tests/engine/test_engine_tp_real.cpp`（`PT10_REAL_ENGINE_TP=1`，`PT10_ENGINE_TP_SPEC` 支持 tp2/tp4；核对 topology/devices/输出/tp_exchange_bytes 公式/peak_device_bytes；golden 默认 top-1=4960，`PT10_GPU_PLE=1` 时 top-1=96021） |
 | HTTP/TP2 真实端到端脚本 | **已实现** | `tests/engine/serve_tp2_e2e.py`（后台起 `pt10-serve --topology tp2`，两轮真实请求 + 可选单卡配对，SIGTERM 清理/GPU 回 0） |
 | 设备显存峰值遥测 `peak_device_bytes` | **已实现** | `DeviceMemoryMonitor`（engine.cpp，cudaMemGetInfo 10ms 采样）＋ worker OK 帧上报；TP 口径为各 rank 峰值之和（见 §4） |
+| PLE opt-in（`PT10_GPU_PLE=1`）在 Engine 单卡/TP 生效 | **已实现**（单卡 M4-5/T-14；TP M5-1/T-16；Engine e2e M6-1/T-22） | 各 rank 继承 env、replicated 计算、无新增集合通信；真实 Engine 单卡与 TP2 输出 PLE golden top-1=96021（见 §4/§6/§7） |
+| Engine PLE 真实 e2e（opt-in） | **已实现** | `tests/engine/test_engine_ple_real.cpp`（`PT10_REAL_ENGINE_PLE=1`；`PT10_ENGINE_TP_SPEC` 空=单卡、`tp2`/`tp4`=多 rank TP；核对输出/公式/peak_device_bytes） |
 | worker 健康检查 / 早退错误路径 | **已实现** | `TpWorkerGroup::check_workers_alive`（RESET/STEP 前 + STEP 回复后 waitpid WNOHANG）；EOF/ERR 错误 detail 带 exit code/signal |
 | 未设 `CUDA_VISIBLE_DEVICES` 的 fork 前设备预检 | **已实现（尽力而为）** | `count_nvidia_device_nodes()` 扫描 `/dev/nvidiaN`（`PT10_ENGINE_DEV_DIR` 可覆盖，仅测试）；读不到节点时保持 fork 后探测 |
 | 并发 `generate` 串行化 | **已实现** | `ReferenceEngine` 内 `std::mutex`（即使 `max_concurrency>1` 也只有一个 forward 在飞） |
@@ -114,6 +116,14 @@ worker rank r（子进程）：
   权重并调用集合通信，Engine 不自己切权重。
 - **状态**：每个 rank 持自己的 `GpuModelState`（GDN 全复制，FullAttn KV/indexer 按本地头）；
   rank0 的 `position` 与所有 worker 在每步后校验一致。`reset()` 本地清零 + 广播 `RESET`。
+- **PLE（opt-in，`PT10_GPU_PLE=1`）**：调用方必须在 `Engine::create`（TP 时 fork）前设置环境变量；
+  worker 由 fork 继承同一进程环境（`gpu_worker_main` 只覆盖 `PT10_RDZV_KEY`/`PT10_TP_TIMING` 并清
+  `PT10_FORCE_HOST_STAGING`，不动 `PT10_GPU_PLE`）。各 rank 用自己的 `GgufWeightTable`（mmap 共享文件页）
+  在 `blk.1` 的 attention HC read 前按单卡一致语义注入 PLE，**replicated 计算、无新增集合通信**
+  （TP4 3-token `rounds=154`、`exchange_bytes=4,505,088` 与无 PLE 不变）；各 rank 的 PLE 权重缓存
+  （每进程 256 MiB 预算）与常驻 staging 各自独立，状态在 `GpuModelState::ple`（`reset()` 连同
+  `reset_gpu_state` 清零，成功提交阶段写回，各 rank ngram/history 一致）。Engine 单卡/TP 实测输出
+  PLE 基线 top-1=96021；未设 `PT10_GPU_PLE` 时仍为无 PLE golden top-1=4960。CPU 参考后端未接 PLE。
 - **集合通信**：`RankRuntime`（ipc rendezvous，`PT10_RDZV_KEY` 由 Engine 每次创建生成唯一
   字符串；`exchange_pool_bytes=32 MiB`，`DeviceArena` 96 MiB 首块）。所有 rank 对同一
   `STEP` 走完全相同的 `gpu_forward_hc_tp` 路径（输出指针都非空），集合调用顺序一致。
@@ -163,9 +173,14 @@ CUDA_VISIBLE_DEVICES=0,1 PT10_ENGINE_BACKEND=gpu ./build/src/serve/pt10-serve \
 CUDA_VISIBLE_DEVICES=0,1,2,3 ./build/src/serve/pt10-serve \
     --gguf /path/to/Qwen4-35B-A3B-OpenUncensored.gguf-bundle \
     --topology tp4:dev=0,1,2,3 --model-id pt10-real --port 8080
+
+# PLE opt-in（单卡或 TP2/TP4；必须在启动/Engine::create（fork）之前设置，worker 继承）
+CUDA_VISIBLE_DEVICES=0,1 PT10_GPU_PLE=1 ./build/src/serve/pt10-serve \
+    --gguf /path/to/Qwen4-35B-A3B-OpenUncensored.gguf-bundle \
+    --topology tp2 --model-id pt10-real --port 8080
 ```
 
-启动日得会打印 `topology=tp2 devices=2` 等字段。HTTP 路由/请求格式与单卡完全一致
+启动时会打印 `topology=tp2 devices=2` 等字段。HTTP 路由/请求格式与单卡完全一致
 （`docs/API.md`）。
 
 设备预检（M5-2）：在 `parse_engine_topology` 阶段，若 `CUDA_VISIBLE_DEVICES` 已设非空则按其中的
@@ -218,7 +233,8 @@ auto engine = pt10::Engine::create(cfg, topo, tokenizer);  // 调用前进程不
 | 测试 | 类型 | 覆盖 | 默认行为 |
 |---|---|---|---|
 | `pt10_test_engine_tp` | 无 GPU | 帧编解码/损坏拒绝（含 OK 12 字节 peak 与旧 4 字节兼容）、socketpair I/O（EOF/截断/超时）、`run_worker_loop`（RESET/STEP/SHUTDOWN、OK peak、OK/ERR、坏帧、EOF）、`TpWorkerGroup` fork/握手/广播/错误传播/启动失败/异常退出/析构清理（无僵尸）、worker 早退/不回包/回包后退出健康检查、`Engine::create` 拓扑拒绝（pp!=1、tp1/tp3/tp8、可见设备不足、合成 TP）、未设 `CUDA_VISIBLE_DEVICES` 时 `/dev/nvidiaN` 预检（测试目录覆盖）与空 spec 单进程保持 | 必跑 |
-| `pt10_test_engine_tp_real` | 真实 bundle，opt-in | 分词器 + topology `dry_run`/`pp!=1` 拒绝；`PT10_REAL_ENGINE_TP=1` 时 `Engine::create` 多 rank（`PT10_ENGINE_TP_SPEC=tp2|tp4`）+ prompt `{1,2,3}` 贪心生成，检查 `topology==to_string(parsed)`、`devices==n_ranks` 且 id 匹配、精确 `tp_exchange_bytes` 公式与 `peak_device_bytes>0` 且 `<= n_ranks*2GiB`、kv 字段、golden top-1=4960 解码一致、主动销毁 Engine 后 worker 回收 | 未设 env 或 bundle 缺失返回 77（SKIP） |
+| `pt10_test_engine_tp_real` | 真实 bundle，opt-in | 分词器 + topology `dry_run`/`pp!=1` 拒绝；`PT10_REAL_ENGINE_TP=1` 时 `Engine::create` 多 rank（`PT10_ENGINE_TP_SPEC=tp2|tp4`）+ prompt `{1,2,3}` 贪心生成，检查 `topology==to_string(parsed)`、`devices==n_ranks` 且 id 匹配、精确 `tp_exchange_bytes` 公式与 `peak_device_bytes>0` 且 `<= n_ranks*2GiB`、kv 字段、golden 解码一致（默认无 PLE top-1=4960；`PT10_GPU_PLE=1` 时 top-1=96021）、主动销毁 Engine 后 worker 回收 | 未设 env 或 bundle 缺失返回 77（SKIP） |
+| `pt10_test_engine_ple_real` | 真实 bundle，opt-in（单卡/TP） | `PT10_REAL_ENGINE_PLE=1` 时启用 `PT10_GPU_PLE=1`（测试在 fork 前 setenv 或沿用已设值）；`PT10_ENGINE_TP_SPEC` 空=单卡、`tp2`/`tp4`=多 rank TP；prompt `{1,2,3}` 贪心 1 token 生成并断言文本 == `decode_incremental({96021})`（PLE 基线，区别于无 PLE 4960 的 `decode_incremental({4960})`），检查 topology/devices、`tp_exchange_bytes` 精确公式（单卡 0）、`peak_device_bytes>0` 且 `<= n_ranks×2GiB`、kv 字段、Usage/Telemetry 一致、Engine 销毁回收 | 未设 env 或 bundle 缺失返回 77（SKIP） |
 | `tests/engine/serve_tp2_e2e.py` | 真实 HTTP/TP，脚本 | 后台起 `pt10-serve --topology tp2`；校验启动日志/子进程/`/health`/`/v1/models`；两轮真实生成（`/v1/completions` + 多轮 `/v1/chat/completions`）；`/health` 计数与错误；SIGTERM 清理与 GPU 回 0；可选 `--compare-single-card` 与单卡输出逐字节比对 | 需独占 GPU 窗口与锁，手动运行 |
 | `pt10_test_engine` / `pt10_test_engine_real` / `pt10_test_server` | 回归 | 现有合成 decode/多步/多轮与并发串行（新增 `concurrent_generate_serialized`）、真实引擎 dry_run/构造、HTTP/SSE 全链路 | 全过 |
 
@@ -280,6 +296,18 @@ auto engine = pt10::Engine::create(cfg, topo, tokenizer);  // 调用前进程不
   `last_usage()/last_telemetry()` 提供，HTTP 层只序列化 token 计数）；本轮 Engine 层 TP4/单卡已分别
   断言 `peak_device_bytes>0` 与公式。
 
+**M6-1 Engine PLE 真实 e2e（2026-12-18 15:17–15:18，独占 GPU 锁，`/public/src/pt10-engine`，`--cuda yes` 构建 76/76 ALL OK）**：
+- 命令（锁内；`PT10_GPU_STATS=1` 只打印统计）：
+  - 单卡：`env -u PT10_ENGINE_TP_SPEC PT10_REAL_ENGINE_PLE=1 PT10_GPU_STATS=1 CUDA_VISIBLE_DEVICES=0 ./tests/engine/pt10_test_engine_ple_real`
+  - TP2：`env PT10_REAL_ENGINE_PLE=1 PT10_ENGINE_TP_SPEC=tp2 PT10_GPU_STATS=1 CUDA_VISIBLE_DEVICES=0,1 ./tests/engine/pt10_test_engine_ple_real`
+- 单卡结果：**23 passed, 0 failed**（rc=0）；`topology=gpu-model devices=0 create_ms=50.4`；`generate wall=1404.4 ms`（prefill 1403.1 / decode 1.2 / ttft 1404.3）、`completion=1 finish=length`、`kv_tokens=3 kv_bytes=66,001,920`、`tp_exchange_bytes=0`、`peak_device_bytes=865,009,664`（≈824.9 MiB）；输出 `E9 87 8F`（“量”）与 `decode_incremental({96021})` 一致（无 PLE golden=4960 解码为 `EF BC 9A`“：”）；`[gpu-ple] layers=1 weights_device=40.2 MB table_read=6.4 KB history=288.0 KB weight_hits=0 bytes_saved=0.0 MB ple_cache=40.2 MB stage_bytes=6656 stage_grows=1 stage_async=1 stage_sync=0 stage_waits=0`；外层 `/usr/bin/time -v` elapsed 1.96 s、Max RSS 4,663,520 KB（≈4.45 GiB）。
+- TP2 结果：**28 passed, 0 failed**（rc=0）；`topology=tp2 devices=2 create_ms=748.9`；`generate wall=1032.2 ms`（prefill 1031.6 / decode 0.6 / ttft 1032.2）、`kv_tokens=3 kv_bytes=65,925,120`、`tp_exchange_bytes=1,750,016`（=`153×8192 + 496,640` 断言通过）、`peak_device_bytes=1,331,560,448`（≈1269.9 MiB）；输出同单卡 `E9 87 8F`（top-1=96021）；两 rank 均 `rounds=154`、`bytes_uploaded=2728.3/2781.0 MB`、`expert_slices=1218/1290`、`route_syncs=120`，`[gpu-ple]` 各 rank `weights_device=40.2 MB/table_read=6.4 KB/history=288.0 KB/weight_hits=0/ple_cache=40.2 MB/stage_bytes=6656/stage_grows=1/stage_async=1/stage_sync=0`；外层 elapsed 2.53 s、Max RSS 3,317,956 KB（≈3.16 GiB）。
+- 默认无 PLE 对照（单次复跑，`pt10_test_engine_tp_real`）：`PT10_REAL_ENGINE_TP=1 PT10_ENGINE_TP_SPEC=tp2 PT10_ENGINE_TP_MAX_TOKENS=1 CUDA_VISIBLE_DEVICES=0,1 ./tests/engine/pt10_test_engine_tp_real` → **29 passed, 0 failed**（rc=0；`golden ple=0 top-1=4960 decode="EF BC 9A"` 一致、`wall 1038.4 ms`、`tp_exchange_bytes=1,750,016`、`peak_device_bytes=1,243,480,064`、`kv_bytes=65,925,120`）。
+- 每次运行前后四卡均 0 MiB；退出后无 `pt10_test_*` 残留、锁释放。
+- 日志：`/public/src/pt10-engine/logs/m6-eng-ple-single.log`、`m6-eng-ple-tp2.log`、`m6-eng-tp2-default.log`；本地副本 `.context/pt10-2026-12/evidence/m6-engine/`。
+- 无 GPU 回归（同一构建）：`pt10_test_engine_tp` **192/0**、`pt10_test_engine` **1160/0**、`pt10_test_server` **160/0**、`pt10_test_engine_real` **17/0 rc=77**、`pt10_test_engine_tp_real` 默认 **5/0 rc=77**、`pt10_test_engine_ple_real` 默认 **rc=77**（`logs/m6-pt10_test_*.log`）。
+- 限制：本轮 Engine PLE 真实 e2e 跑单卡与 TP2；TP4 PLE 由 M5-1（T-16/T-19）模型层真实 4-rank 验证（top-1=96021、`rounds=154`/`bytes=4,505,088` 不变），Engine TP4 与 TP2 共用同一 `TpGpuRunner` 编排，本轮未单独重跑 Engine TP4 PLE；HTTP 端 PLE 请求未单独跑（与单卡/TP HTTP 路由相同，仅透传 Engine）；单卡实测耗时 1404.4 ms 为单次样本（含 PLE 附加计算，未作性能门）。
+
 **TP2 Engine e2e 历史记录（T-10/M4-4，2026-12-18 12:46，未在本轮重跑）**：`test_engine_tp_real:
 19 passed, 0 failed`（旧断言数），`topology=tp2 devices=2 create_ms=816.3`，`tp_exchange_bytes=1,750,016
 （=153×8192+496,640）`，输出 `EF BC 9A` 与 golden 一致，generate 1038.3 ms，GPU 峰值 367/375 MiB；
@@ -298,6 +326,6 @@ auto engine = pt10::Engine::create(cfg, topo, tokenizer);  // 调用前进程不
 | 启动超时 | `wait_ready` 为阻塞读（worker bootstrap 侧有 `RankRuntime` 120 s rendezvous 超时）；不会无限等但无独立 watchdog |
 | lm_head 全量 logits | 所有 rank 仍通过 `tp_allgather_rows` 拿完整 logits（非仅 rank0）；后续需 additive 通信原语做 root-only gather 或本地 top-k |
 | `peak_device_bytes` | 已实现采样口径（见 §4）；采样间隔 10ms 的采样峰值（下界），包含整卡/其他进程占用；TP 为各 rank 峰值之和（各卡峰值未必同时发生，属上界口径） |
-| PLE | Engine 前向未接 PLE（与单卡路径一致，归后续里程碑）；TP 权重表未列 PLE 张量按 Replicated 处理（若未来接入） |
+| PLE（`PT10_GPU_PLE=1`） | **Engine 单卡与多 rank TP 均已支持并真实 e2e 验（M6-1/T-22）**：各 rank 继承 env（须在 `Engine::create`/fork 前设置）、replicated 计算、无新增集合通信；限制：CPU 参考后端（`PT10_ENGINE_BACKEND=cpu`）与合成路径未接 PLE；PLE 表须在真实 bundle 或 `PT10_GPU_PLE_GGUF`；PLE 权重缓存每进程独立 256 MiB 预算；`Engine::Info`/HTTP JSON 不暴露 PLE 状态，`PT10_GPU_STATS=1` 时各 rank 打印 `[gpu-ple]`；详见 §4/§6 |
 | 多 TP Engine 实例 | 同一进程可顺序创建/销毁多个 TP Engine（每次独立 `PT10_RDZV_KEY`）；不要并发创建两个 TP 组 |
 | 信号退出 | `pt10-serve` 正常退出（HttpServer 停止 → Engine 析构）走 `SHUTDOWN` 握手回收；被 SIGKILL/SIGTERM 硬杀时靠 worker `PR_SET_PDEATHSIG=SIGKILL` 回收；不保证优雅 flush |

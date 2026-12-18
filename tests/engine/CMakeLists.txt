@@ -58,3 +58,19 @@ if(TARGET pt10_tokenizer)
   set_tests_properties(engine_tp_real PROPERTIES SKIP_RETURN_CODE 77)
   set_tests_properties(engine_tp_real PROPERTIES LABELS "real-weights")
 endif()
+
+# pt10_test_engine_ple_real — M6-1 Engine PLE opt-in 真实端到端（单卡 / 多 rank TP，opt-in）。
+# 默认 SKIP（退出码 77）；设 PT10_REAL_ENGINE_PLE=1 后启用 PLE（PT10_GPU_PLE=1）并跑真实
+# bundle prompt {1,2,3}：模型层 PLE 基线 top-1=96021；PT10_ENGINE_TP_SPEC 为空=单卡、
+# tp2/tp4=多 rank TP（需要独占对应 GPU 与 /public/src/pt10-gpu.lock，由调用方管理）。
+add_executable(pt10_test_engine_ple_real test_engine_ple_real.cpp)
+if(TARGET pt10_tokenizer)
+  target_link_libraries(pt10_test_engine_ple_real PRIVATE pt10_engine pt10_tokenizer pt10_model pt10_arch)
+  if(TARGET pt10_gguf)
+    target_link_libraries(pt10_test_engine_ple_real PRIVATE pt10_gguf)
+  endif()
+  target_compile_options(pt10_test_engine_ple_real PRIVATE -Wall -Wextra)
+  add_test(NAME engine_ple_real COMMAND pt10_test_engine_ple_real)
+  set_tests_properties(engine_ple_real PROPERTIES SKIP_RETURN_CODE 77)
+  set_tests_properties(engine_ple_real PROPERTIES LABELS "real-weights")
+endif()

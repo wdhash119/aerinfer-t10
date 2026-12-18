@@ -221,9 +221,28 @@ GPU 前向；`--mock-model` 不支持；`max_concurrency=1` 为预期用法；�
 协议、进程清理与边界见 `docs/ENGINE_TP.md`。`HttpServer::create` 的同一个 `ModelRegistry`
 可注册多个别名。
 
+**Engine TP 补全（M5-2 / T-17，2026-12-18；引用 `m5-engine-report.md` / `m5-verifier-engine.md`）**：
+- `Usage.peak_device_bytes` / `RequestTelemetry.peak_device_bytes`（M5-2）：单卡为 rank0 本地设备
+  `used=total-free` 的 10 ms 采样峰值；多 rank TP 为 rank0 本地峰值 + 各 worker 最近一次 OK 帧上报的
+  本地峰值之和（各卡峰值未必同时刻，上界口径）；CPU 参考/合成/`dry_run` 为 0。口径与边界见
+  `docs/ENGINE_TP.md` §4。
+- 真实 TP4 Engine e2e（各自独占四卡；独立验收值 / 自报）：32/0 rc=0；`topology=tp4 devices=4`；
+  `kv_tokens=3`、`kv_bytes=65,986,560`、`tp_exchange_bytes=4,505,088`（=153×3×8192 + 3×62,080×4 精确公式）、
+  `peak_device_bytes=1,996,226,560`（≈1903.75 MiB；自报 2,000,420,864）；输出 `EF BC 9A` 与 golden
+  top-1=4960 一致；generate wall ≈1.08–1.10 s，外层 elapsed 3.60–3.79 s，前后四卡 0 MiB。
+- HTTP/TP2 e2e（`tests/engine/serve_tp2_e2e.py --compare-single-card`）：37/0 rc=0；`topology=tp2 devices=2`、
+  1 个 worker；round1 `/v1/completions` prompt `hi` → 200 `'内容'`（约 0.69 s）；round2 多轮
+  `/v1/chat/completions` → 200 `'-'`（prompt_tokens=37，约 5.43 s）；`/health` requests=2/errors=0；
+  SIGTERM 后 worker 10 s 内回收、四卡 0 MiB；单卡配对 `topology=gpu-model` 同 prompt `'内容'` 逐字节一致。
+  HTTP JSON 只返回 token usage，不暴露 `peak_device_bytes`/`tp_exchange_bytes`（Engine API 字段）。
+- 鲁棒性补全（M5-2）：OK 帧扩展 12 B（`position u32 + peak u64`）兼容旧 4 B；worker step 前/后
+  `waitpid(WNOHANG)` 健康检查与 EOF/ERR 错误 detail（exit code/signal）；未设 `CUDA_VISIBLE_DEVICES`
+  时 `/dev/nvidiaN` fork 前设备数预检（`PT10_ENGINE_DEV_DIR` 仅测试覆盖）；`ReferenceEngine::generate`
+  互斥串行化。仍存边界：worker 在集合通信内部失败仍可能阻塞 rank0；详见 `docs/ENGINE_TP.md` §7。
+
 **PLE opt-in（M4-5 / T-14 + M5-1 / T-16）**：单卡 GPU 前向与多 rank TP（`gpu_forward_hc` /
 `gpu_forward_hc_tp`）均支持环境变量 `PT10_GPU_PLE=1`：在 `blk.1` 的 attention HC read 之前注入
-PLE（默认关；不设时输出与既有 golden 逐位一致，实测默认真权重重复跑 top-10 10/10、top-1=4960）。
+PLE（默认关；不设时保持既有 golden 行为，实测默认真权重重复跑 top-10 10/10、top-1=4960）。
 TP 路径各 rank replicated 计算同一 PLE（无新增集合通信；TP4 真实 3-token rounds=154、
 bytes/rank=4,505,088 不变；各 rank ngram/history 状态一致）。状态跨调用持久
 （`GpuModelState::ple` 保存 n-gram context 与 history；`reset()` / `position==0` 重置）；真实
@@ -239,9 +258,19 @@ PLE 表 `per_layer_token_embd.weight`（Q8_0 [128,160003584]，20.27 GiB）经 m
 `PT10_GPU_PLE_GGUF` 与 `PT10_GPU_PLE_NGRAM_{VOCAB_BASE,DIVISIBLE_BY,SEED}`（仅测试覆盖）。
 实测（真实 40 层 prompt `{1,2,3}`，2026-12-18 独占 GPU）：单卡 prefill 1129.1 ms、decode 步
 553.1 ms（缓存命中 + staging 优化；T-14 前为 1189.6/605.6 ms）、top-1=96021、logits
-min/max/mean=-9.4318/8.3547/-0.51023；TP4 开 PLE wall 1077–1099 ms、top-1=96021、top-10 10/10、
+min/max/mean=-9.4318/8.3547/-0.51023；TP4 开 PLE wall 1077–1099 ms（独立验收 1082–1102 ms）、top-1=96021、top-10 10/10、
 与单卡 PLE logits/hidden max|Δ|=2.236e-04/2.968e-04。细节与参考门容差见 `docs/STATUS.md`
 §1.10/§1.11 与 `.context/pt10-2026-12/m5-ple-report.md`。
+- **Engine 端 PLE 真实 e2e（M6-1 / T-22，2026-12-18 实测）**：`pt10-serve` / `Engine::create` 单卡与
+  TP2/TP4 在 `PT10_GPU_PLE=1` 下生效（须在启动/`Engine::create` 前设置；TP fork 的 worker 继承同一
+  env，各 rank replicated、无新增集合通信）。`pt10_test_engine_ple_real`（`PT10_REAL_ENGINE_PLE=1`，
+  `PT10_ENGINE_TP_SPEC` 空=单卡、`tp2`/`tp4`=多 rank TP）实测：prompt `{1,2,3}` 贪心 1 token → 输出
+  `E9 87 8F`（“量”= `decode_incremental({96021})`，模型层 PLE 基线 top-1=96021），单卡 **23/0**
+  （wall 1404.4 ms、`peak_device_bytes=865,009,664`、`kv_bytes=66,001,920`、`tp_exchange_bytes=0`）、
+  TP2 **28/0**（wall 1032.2 ms、`tp_exchange_bytes=1,750,016`、`peak_device_bytes=1,331,560,448`、
+  `kv_bytes=65,925,120`，统计 `rounds=154`）；默认无 PLE 复跑 `pt10_test_engine_tp_real`（TP2）→
+  29/0、golden top-1=4960 输出 `EF BC 9A`（“：”）、wall 1038.4 ms。详见 `docs/STATUS.md` §1.12、
+  `docs/ENGINE_TP.md` §6 与 `.context/pt10-2026-12/m6-engine-ple-report.md`。
 
 ## 八、测试入口
 
@@ -251,8 +280,9 @@ min/max/mean=-9.4318/8.3547/-0.51023；TP4 开 PLE wall 1077–1099 ms、top-1=9
 - `pt10_test_gpu_model`（`tests/model/test_gpu_model.cu`，GPU；默认合成必跑，真实重门 `PT10_REAL_WEIGHTS=1`）：合成含 PLE opt-in 多步/对拍用例（`PT10_GPU_PLE=1`，合成小表 + CPU(PLE) 钩子，并断言 PLE 权重缓存 miss→hit/bytes_saved 与常驻 staging async 无 sync）；真实前缀门可设 `PT10_GPU_PREFIX=2,4 PT10_GPU_NTOK=3 PT10_GPU_PLE=1` 对拍 CPU(PLE) vs GPU(PLE)；真实整模 `PT10_GPU_PLE=1` 走 PLE 基线输出（可选 `PT10_REAL_DECODE_STEP=1` 续跑一步 decode；`PT10_REAL_DUMP=<path>` 可选 dump logits/hidden），默认无 PLE 走 golden 门。
 - `pt10_test_gpu_model_tp`（`tests/model/test_gpu_model_tp.cu`，GPU；默认合成 2-rank/4-rank）：合成 TP PLE 用例（`PT10_GPU_PLE=1`：TP vs 单卡 PLE/CPU PLE 对拍、多步 `{1,2}+{3}`、rounds 仍 22、缓存 miss→hit、staging async），真实 4-rank PLE 用 `PT10_REAL_WEIGHTS=1 PT10_GPU_PLE=1 PT10_TEST_NRANKS=4 CUDA_VISIBLE_DEVICES=0,1,2,3`（top-1=96021、top-10 与单卡 PLE 一致、rounds=154/bytes=4,505,088 不变）。
 - `pt10_test_engine_real`（`tests/engine/test_engine_real.cpp`，**opt-in**）：真实 bundle 打开 + 真实分词器 + `dry_run` 结构检查；bundle 不存在或未设 `PT10_REAL_ENGINE=1` 时 SKIP（退出码 77），整模前向一次很贵（M2 单卡 GPU 3-token 144.3 s，CPU 参考 40 层约 9 分钟），不属常规快路。
-- `pt10_test_engine_tp`（`tests/engine/test_engine_tp.cpp`，无 GPU）：多 rank TP 控制帧编解码、socketpair I/O、worker 命令循环、`TpWorkerGroup` fork/握手/错误传播/异常回收（无僵尸）、拓扑拒绝（`pp!=1`、非 `tp2/tp4`、合成 TP、可见设备不足）与空 spec 单进程回归；必跑，147 断言。
-- `pt10_test_engine_tp_real`（`tests/engine/test_engine_tp_real.cpp`，**opt-in**）：真实 bundle 的 TP topology `dry_run`/`pp!=1` 检查；设 `PT10_REAL_ENGINE_TP=1`（`PT10_ENGINE_TP_SPEC` 默认 `tp2`，可设 `tp4`；`PT10_ENGINE_TP_MAX_TOKENS` 默认 1）后跑 `Engine::create` 多 rank + prompt `{1,2,3}` 贪心生成并校验 golden top-1；未设 env 或 bundle 缺失返回 77（SKIP），需独占 GPU 窗口并自行持有 `/public/src/pt10-gpu.lock`。
+- `pt10_test_engine_tp`（`tests/engine/test_engine_tp.cpp`，无 GPU）：多 rank TP 控制帧编解码、socketpair I/O、worker 命令循环、`TpWorkerGroup` fork/握手/错误传播/异常回收（无僵尸）、worker 早退/健康检查与 `peak_device_bytes` 聚合、`/dev/nvidiaN` 预检、拓扑拒绝（`pp!=1`、非 `tp2/tp4`、合成 TP、可见设备不足）与空 spec 单进程回归；必跑，192 断言。
+- `pt10_test_engine_tp_real`（`tests/engine/test_engine_tp_real.cpp`，**opt-in**）：真实 bundle 的 TP topology `dry_run`/`pp!=1` 检查；设 `PT10_REAL_ENGINE_TP=1`（`PT10_ENGINE_TP_SPEC` 默认 `tp2`，可设 `tp4`；`PT10_ENGINE_TP_MAX_TOKENS` 默认 1）后跑 `Engine::create` 多 rank + prompt `{1,2,3}` 贪心生成并校验 golden 解码（默认无 PLE top-1=4960；同时设 `PT10_GPU_PLE=1` 时 top-1=96021）；未设 env 或 bundle 缺失返回 77（SKIP），需独占 GPU 窗口并自行持有 `/public/src/pt10-gpu.lock`。
+- `pt10_test_engine_ple_real`（`tests/engine/test_engine_ple_real.cpp`，**opt-in**）：设 `PT10_REAL_ENGINE_PLE=1` 后启用 `PT10_GPU_PLE=1`（测试在 `Engine::create`/fork 前设置或沿用已设值）；`PT10_ENGINE_TP_SPEC` 空=单卡、`tp2`/`tp4`=多 rank TP；prompt `{1,2,3}` 贪心 1 token 生成并断言输出 == `decode_incremental({96021})`（PLE 基线，区分无 PLE 的 4960），校验 topology/devices、`tp_exchange_bytes` 精确公式、`peak_device_bytes`、kv 字段与 Engine 销毁回收；未设 env 或 bundle 缺失返回 77（SKIP）。
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
@@ -262,4 +292,6 @@ cmake --build build -j 8 --target pt10_test_server pt10_test_tokenizer pt10_test
 ./build/tests/engine/pt10_test_engine_tp
 PT10_QWEN4_GGUF=/path/to/Qwen4-text-UD-Q4_K_XL.gguf ./build/tests/tokenizer/pt10_test_tokenizer
 PT10_REAL_ENGINE_TP=1 PT10_ENGINE_TP_SPEC=tp2 CUDA_VISIBLE_DEVICES=0,1 ./build/tests/engine/pt10_test_engine_tp_real
+PT10_REAL_ENGINE_PLE=1 CUDA_VISIBLE_DEVICES=0 ./build/tests/engine/pt10_test_engine_ple_real
+PT10_REAL_ENGINE_PLE=1 PT10_ENGINE_TP_SPEC=tp2 CUDA_VISIBLE_DEVICES=0,1 ./build/tests/engine/pt10_test_engine_ple_real
 ```

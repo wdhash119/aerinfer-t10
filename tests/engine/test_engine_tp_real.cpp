@@ -7,8 +7,11 @@
 // 可见设备映射）：
 //   * Engine::create(model_path=bundle, topology=spec)（fork N-1 worker + GPU 前向）
 //   * prompt {1,2,3} 贪心生成 max_tokens（PT10_ENGINE_TP_MAX_TOKENS，默认 1）
-//   * 对照单卡 golden top-1=4960（prompt {1,2,3} 的 M2-1/M3 golden），检查
-//     Usage.tp_exchange_bytes > 0 / info().topology / devices / kv_bytes 等。
+//   * 对照单卡 golden top-1（prompt {1,2,3}）：默认无 PLE = 4960（M2-1/M3 golden）；
+//     设 PT10_GPU_PLE=1（M5-1/T-16 起 TP 路径支持 PLE）时 = 96021（M4-5/T-14 模型层
+//     PLE 基线，logits min/max/mean=-9.4318/8.3547/-0.51023）。检查
+//     Usage.tp_exchange_bytes 精确公式 / info().topology / devices / peak_device_bytes /
+//     kv_bytes 等。
 // 运行前请确认所需 GPU 空闲并持有 /public/src/pt10-gpu.lock；测试本身不碰锁文件。
 #include <chrono>
 #include <cstdint>
@@ -46,6 +49,12 @@ constexpr const char* kDefaultBundle =
 std::string env_string(const char* name) {
   const char* v = std::getenv(name);
   return (v == nullptr) ? std::string() : std::string(v);
+}
+
+bool gpu_ple_enabled() {
+  const char* v = std::getenv("PT10_GPU_PLE");
+  if (v == nullptr || v[0] == '\0') return false;
+  return std::string(v) != "0";
 }
 
 std::string printable(const std::string& s) {
@@ -129,9 +138,11 @@ int main() {
   if (max_tokens < 1) max_tokens = 1;
   if (max_tokens > 32) max_tokens = 32;
   pt10::parallel::Topology parsed = pt10::parallel::parse_topology(spec, 0);
-  std::printf("[tp-real] spec=%s n_ranks=%u max_tokens=%d CUDA_VISIBLE_DEVICES=%s\n",
-              spec.c_str(), parsed.n_ranks(), max_tokens,
-              env_string("CUDA_VISIBLE_DEVICES").c_str());
+  const bool ple_on = gpu_ple_enabled();
+  std::printf(
+      "[tp-real] spec=%s n_ranks=%u max_tokens=%d PT10_GPU_PLE=%s CUDA_VISIBLE_DEVICES=%s\n",
+      spec.c_str(), parsed.n_ranks(), max_tokens, ple_on ? "1" : "0",
+      env_string("CUDA_VISIBLE_DEVICES").c_str());
 
   pt10::EngineConfig cfg;
   cfg.model_path = bundle;
@@ -211,16 +222,18 @@ int main() {
   CHECK(u.kv_tokens_committed >= prompt.size());
   CHECK(u.finish_reason == "length" || u.finish_reason == "stop" || u.finish_reason == "eos");
 
-  // 单 token 贪心 top-1 应与 golden top-1=4960 一致（用同一分词器 decode_incremental 对比）。
+  // 单 token 贪心 top-1 应与 golden 一致（用同一分词器 decode_incremental 对比）：
+  // 默认无 PLE = 4960；PT10_GPU_PLE=1 时 = 96021（模型层 PLE 真实基线）。
   if (max_tokens == 1 && u.completion_tokens == 1) {
+    const int expected_top1 = ple_on ? 96021 : 4960;
     std::vector<int> carry;
-    const std::string expected = tok->decode_incremental({4960}, &carry);
-    std::printf("[tp-real] golden top-1=4960 decode=\"%s\" (len %zu), got=\"%s\" (len %zu)\n",
-                printable(expected).c_str(), expected.size(), printable(out).c_str(),
-                out.size());
-    if (!expected.empty()) {
-      CHECK(out == expected);
-    }
+    const std::string expected = tok->decode_incremental({expected_top1}, &carry);
+    std::printf(
+        "[tp-real] golden ple=%d top-1=%d decode=\"%s\" (len %zu), got=\"%s\" (len %zu)\n",
+        ple_on ? 1 : 0, expected_top1, printable(expected).c_str(), expected.size(),
+        printable(out).c_str(), out.size());
+    CHECK(!expected.empty());
+    CHECK(out == expected);
   }
 
   // 主动销毁 Engine：验证 worker 进程组 shutdown 握手 + waitpid 回收（无残留/僵尸）。

@@ -7,6 +7,9 @@
 > 「opt-in 已接、默认关」。
 > 第五轮补充（worker-ple，看板 T-16 / M5-1，2026-12-18）：新增 §1.11 记录 PLE 补全（TP 路径 PLE 支持、
 > PLE 权重跨调用缓存、常驻 staging 批量异步查表）；§1.7/§2/§3 中「TP 不支持 / 尚未进入前向」旧句同步更新。
+> 第六轮补充（worker-engine / 看板 T-17 M5-2 + worker-engine-m6 / T-22 M6-1，2026-12-18）：新增 §1.12 记录
+> Engine TP 补全（peak_device_bytes / TP4 / HTTP TP2 / 鲁棒性，引用 m5 报告）与 Engine PLE 真实 e2e（单卡/TP2）；
+> §1.10 中 T-14 的 TP PLE `Unsupported` 行与 §1.11/§2 中「Engine/HTTP 端 PLE e2e 未验」旧句已标注/更新。
 口径：**只收有命令与输出行支撑的实测**，每个数字标注来源（哪个 worker / 看板消息 / 哪条命令）与当时的负载条件。
 未亲手复测、只是移交声明或仍缺实现的内容一律列在「未验」，不混入「已验」。
 
@@ -398,7 +401,7 @@ worker 纯命令循环；`pt10-serve --topology SPEC` 透传，空 spec 保持�
   40 点 GPU 峰值 gpu0 367 MiB / gpu1 375 MiB；退出后四卡 0 MiB、无残留进程/锁已释放。
 - 日志：`/public/src/pt10-engine/logs/m4-tp-engine-e2e-tp2.log`、`m4-tp-e2e-gpu.samples`、
   `m4-tp-e2e-before.txt`。TP4 的 Engine e2e 本轮未跑（整模真实运行预算 1 次已用于 TP2；TP4 模型层
-  由 T-7 验证，Engine 两档共用同一编排）。
+  由 T-7 验证，Engine 两档共用同一编排）；**M5-2 / T-17 已补跑 TP4 真实 Engine e2e，见 §1.12 A**。
 
 ### 1.10 M4-5：PLE opt-in 接入单卡 GPU 前向（worker-ple / T-14 本轮实测）
 
@@ -434,6 +437,7 @@ worker 纯命令循环；`pt10-serve --topology SPEC` 透传，空 spec 保持�
     `pt10_test_ple_gpu` 默认 rc=77 全过；`pt10_test_ple` 通过；`pt10_test_gpu_model_tp` 合成 2-rank PASS
     （rounds=22, max|tp-ref|=5.960e-08）；同测试在 `PT10_GPU_PLE=1` 下两 rank 均 FATAL
     `gpu_forward_hc_tp: PLE is not supported on the TP path (PT10_GPU_PLE=1)`（rc=1，四卡 0 MiB）。
+    （历史记录：M5-1 / T-16 已移除该 Unsupported 限制并支持 TP 路径 PLE，见 §1.11/§1.12。）
 - 日志：`/public/src/pt10-ple/logs/t14-gpu-model-synth.log`、`t14-prefix-ple-real.log`、`t14-real-ple.log`
   （+`.peak`）、`t14-real-default.log`、`t14-tp-ple-reject.log`、`t14-test-model.log`、`t14-ple-*.log`。
   实现与限制见 `.context/pt10-2026-12/m4-ple-integration-report.md`。
@@ -489,9 +493,75 @@ worker 纯命令循环；`pt10-serve --topology SPEC` 透传，空 spec 保持�
 - 限制 / 备注：PLE 权重缓存为独立进程级 256 MiB 预算（不并入 T-8 1.5 GiB 权重缓存；TP 路径本身无
   T-8 权重缓存）；TP 路径 `bytes_uploaded` 统计不含 PLE 缓存上传的 40.2 MB；默认无 PLE 路径代码路径不变
   （合成默认 PASS；真实默认 golden 未在本轮重跑，T-14 实测 10/10/top-1=4960 仍为基线，verifier 可复跑）；
-  Engine/HTTP 端 PLE e2e 仍未验证；`pt10_test_ple_gpu` 真实表部分未重跑。
+  Engine 端 PLE e2e 已由 M6-1 / T-22 补验（单卡与 TP2，见 §1.12；HTTP 端 PLE 请求未单独跑，HTTP 路由仅透传
+  Engine）；`pt10_test_ple_gpu` 真实表部分未重跑。
 - 日志：`/public/src/pt10-ple/logs/m5-*.log`（+`.peak`、`m5-real-*.bin`），本地证据
   `.context/pt10-2026-12/evidence/m5-ple/logs/`。实现与证据分级见 `.context/pt10-2026-12/m5-ple-report.md`。
+
+### 1.12 M5-2 Engine TP 补全 + M6-1 Engine PLE 真实 e2e（worker-engine / T-17 引用 + worker-engine-m6 / T-22 本轮实测）
+
+本节分两类，来源与日期均标注：**A** 引用 T-17（M5-2）已验收实测（本轮未重跑）；**B** 为 T-22（M6-1）本轮
+在 `/public/src/pt10-engine` 的实测。
+
+**A. M5-2 Engine TP 补全（T-17，2026-12-18，来源 `.context/pt10-2026-12/m5-engine-report.md` 与 `m5-verifier-engine.md`）**：
+- 实现：`DeviceMemoryMonitor`（10 ms `cudaMemGetInfo` 采样本地 `used=total-free`；单卡=rank0 本地峰值；
+  TP=rank0 + 各 worker 最近一次 OK 帧上报峰值）→ `Usage/RequestTelemetry.peak_device_bytes`；OK 帧扩展 12 B
+  并兼容旧 4 B；`TpWorkerGroup` step 前/后 `waitpid(WNOHANG)` 健康检查；未设 `CUDA_VISIBLE_DEVICES` 时
+  `/dev/nvidiaN` fork 前预检；`ReferenceEngine::generate` 互斥串行化。
+- 独立 clean 构建 **74/74 ALL OK**（verifier-engine）；无 GPU：`pt10_test_engine_tp` **192/0**、
+  `pt10_test_engine` **1160/0**、`pt10_test_server` **160/0**、`pt10_test_engine_real` **17/0 rc=77**、
+  `pt10_test_engine_tp_real` 默认 **5/0 rc=77**；拒绝：`--mock-model --topology tp2` rc=2、
+  `--gguf bundle --topology 2tp2pp` rc=2、`CUDA_VISIBLE_DEVICES=0,1 --topology tp4` rc=2（strace 无 fork）。
+- 真实 TP4 Engine e2e（自报 / 独立验收）：**32/0 rc=0**；`topology=tp4 devices=4`、`create_ms=1547.4/1727.4`；
+  prompt `{1,2,3}` 贪心 1 token：`completion=1`、`kv_tokens=3`、`kv_bytes=65,986,560`、
+  `tp_exchange_bytes=4,505,088`（=153×3×8192 + 3×62,080×4，测试精确公式断言）、
+  `peak_device_bytes=2,000,420,864 / 1,996,226,560`（≈1907.8 / 1903.75 MiB，4 rank 采样峰值之和上界口径）；
+  输出 `EF BC 9A` 与 golden top-1=4960 一致；generate wall 1080.8 / 1100.7 ms（prefill 1079.6/1099.5，decode 1.1）；
+  外层 elapsed 3.60/3.79 s；每次前后四卡 0 MiB、无残留。
+- HTTP/TP2 e2e（`tests/engine/serve_tp2_e2e.py --compare-single-card`，自报 / 独立）：**37/0 rc=0**；
+  启动 `topology=tp2 devices=2`、1 个 worker；round1 `/v1/completions` prompt `hi` → 200 `'内容'`
+  （693.1/686.4 ms）；round2 `/v1/chat/completions` 多轮 → 200 `'-'`（prompt_tokens=37，5435.9/5434.2 ms）；
+  `/health` requests=2 errors=0；SIGTERM 后 worker 10 s 内消失；单卡配对 `topology=gpu-model` 同 prompt
+  `'内容'`（910.5/889.8 ms）逐字节一致；每次阶段后四卡 0 MiB。
+- 仍存边界：worker 在集合通信内失败仍可能阻塞 rank0（step 前后健康检查只拦早退）；`peak_device_bytes` 为
+  10 ms 采样下界 / TP 和为未必同时刻上界；HTTP JSON 不暴露遥测字段；TP2 Engine e2e 在 T-17 轮未重跑（M4 历史
+  19/0）；详见 `docs/ENGINE_TP.md` §4/§7 与 `m5-engine-report.md` §8。
+
+**B. M6-1 Engine PLE 真实 e2e（T-22，2026-12-18 本轮实测；`/public/src/pt10-engine`，`--cuda yes` 构建 76/76 ALL OK）**：
+- 新增/扩展测试（`tests/engine/**`，均在 ownedScope）：新增 `tests/engine/test_engine_ple_real.cpp`
+  （`pt10_test_engine_ple_real`，opt-in `PT10_REAL_ENGINE_PLE=1`，默认 SKIP rc=77；`PT10_ENGINE_TP_SPEC`
+  空=单卡 / `tp2` / `tp4`；断言输出 == `decode_incremental({96021})`、topology/devices、`tp_exchange_bytes`
+  精确公式、`peak_device_bytes>0` 且 `<= n_ranks×2GiB`、kv 字段、Usage/Telemetry 一致、Engine 销毁回收）；
+  `tests/engine/test_engine_tp_real.cpp` 的 golden 按 `PT10_GPU_PLE` 切换（默认 4960 / PLE 96021）；
+  `tests/engine/CMakeLists.txt` 登记 `pt10_test_engine_ple_real`（`SKIP_RETURN_CODE 77`，LABELS `real-weights`）。
+- 单卡 PLE（`PT10_REAL_ENGINE_PLE=1 PT10_GPU_STATS=1 CUDA_VISIBLE_DEVICES=0 ./pt10_test_engine_ple_real`）：
+  **23/0 rc=0**；`topology=gpu-model devices=0 create_ms=50.4`；`generate wall=1404.4 ms`（prefill 1403.1 /
+  decode 1.2 / ttft 1404.3）、`completion=1 finish=length`、`kv_tokens=3 kv_bytes=66,001,920`、
+  `tp_exchange_bytes=0`、`peak_device_bytes=865,009,664`（≈824.9 MiB）；输出 `E9 87 8F`（“量”）=
+  `decode_incremental({96021})`（无 PLE golden=4960 为 `EF BC 9A`“：”）；`[gpu-ple]` `weights_device=40.2 MB
+  table_read=6.4 KB history=288.0 KB weight_hits=0 ple_cache=40.2 MB stage_bytes=6656 stage_grows=1
+  stage_async=1 stage_sync=0`；外层 elapsed 1.96 s、Max RSS 4,663,520 KB（≈4.45 GiB）。
+- TP2 PLE（`PT10_REAL_ENGINE_PLE=1 PT10_ENGINE_TP_SPEC=tp2 PT10_GPU_STATS=1 CUDA_VISIBLE_DEVICES=0,1
+  ./pt10_test_engine_ple_real`）：**28/0 rc=0**；`topology=tp2 devices=2 create_ms=748.9`；`generate
+  wall=1032.2 ms`（prefill 1031.6 / decode 0.6）、`kv_tokens=3 kv_bytes=65,925,120`、
+  `tp_exchange_bytes=1,750,016`（=153×8192+496,640 断言通过）、`peak_device_bytes=1,331,560,448`
+  （≈1269.9 MiB）；输出同单卡 `E9 87 8F`（top-1=96021）；两 rank 统计 `rounds=154`、
+  `bytes_uploaded=2728.3/2781.0 MB`、`expert_slices=1218/1290`、`route_syncs=120`；每 rank `[gpu-ple]`
+  `weights_device=40.2 MB/table_read=6.4 KB/history=288.0 KB/weight_hits=0/ple_cache=40.2 MB/
+  stage_bytes=6656/stage_async=1/stage_sync=0`；外层 elapsed 2.53 s、Max RSS 3,317,956 KB（≈3.16 GiB）。
+- 默认无 PLE 对照（单次复跑 `pt10_test_engine_tp_real`，TP2）：**29/0 rc=0**；`golden ple=0 top-1=4960
+  decode="EF BC 9A"` 一致、wall 1038.4 ms、`tp_exchange_bytes=1,750,016`、
+  `peak_device_bytes=1,243,480,064`、`kv_bytes=65,925,120`。
+- 无 GPU 回归（同一构建）：`pt10_test_engine_tp` 192/0、`pt10_test_engine` 1160/0、`pt10_test_server` 160/0、
+  `pt10_test_engine_real` 17/0 rc=77、`pt10_test_engine_tp_real` 默认 5/0 rc=77、
+  `pt10_test_engine_ple_real` 默认 rc=77。每次真实运行前后四卡 0 MiB、退出后无 `pt10_test_*` 残留、锁释放。
+- 限制：Engine PLE 真实 e2e 本轮跑单卡 + TP2；Engine TP4 PLE 未单独重跑（TP4 PLE 已由 M5-1/T-16/T-19 模型层
+  真实 4-rank 验证，Engine TP4 与 TP2 共用 `TpGpuRunner` 编排）；HTTP 端 PLE 请求未单独跑（HTTP 路由仅透传
+  Engine，单卡/TP2 HTTP 已验证）；单卡 1404.4 ms 为单次样本（含 PLE 附加计算，不作性能门）；未改
+  `src/model/**`/`src/kernels/**`/`src/ple/**`/`include/pt10/**`/`docs/CONTRACTS.md`/`tests/model/**`。
+- 日志：`/public/src/pt10-engine/logs/m6-eng-ple-single.log`、`m6-eng-ple-tp2.log`、`m6-eng-tp2-default.log`、
+  `m6-pt10_test_*.log`；本地副本 `.context/pt10-2026-12/evidence/m6-engine/`；完整报告
+  `.context/pt10-2026-12/m6-engine-ple-report.md`。
 
 ---
 
@@ -505,7 +575,7 @@ worker 纯命令循环；`pt10-serve --topology SPEC` 透传，空 spec 保持�
 | ~~35B 四卡端到端出 token（M2 目标）~~ | **已完成（移交记录，§1.8）**：M2-6 `36017d7` 4 卡 TP4 真实 bundle 40 层 3-token top-10 10/10、top-1=4960、`rounds=154`、`4,505,088 B/rank`、墙钟 260.19 s、每卡 1513 MiB；单卡同口径 144.3 s / 2077 MiB（`2b744b7`）。M3 目标是性能重构（144.3 s → ≤15 s），不属未验 | — |
 | ~~tokenizer `--gguf` 真实路径~~ | **已关闭**：T-17 已落盘 `Tokenizer::from_gguf`，verifier-api2 真实 `--gguf` 起服并跑通两族 API（见 §1.5） | — |
 | ~~API 接真 Engine（`pt10_engine`）~~ | **已关闭（M2-5 `68c329e`，移交记录见 §1.8）**：`pt10-serve --gguf <bundle>`（不带 `--mock-model`）走 `Engine::create` 真引擎，前向由 `PT10_ENGINE_BACKEND=cpu|gpu|auto` 选择；`--mock-model` 路径保留。**多 rank TP 已接（T-10 / M4-4，见 §1.9）**：`pt10-serve --topology tp2|tp4` 或 `Engine::create(..., TopologyHandle{"tp2"}, ...)`，真实 TP2 e2e 19/0、147 断言无 GPU 单测；仍开口仅 PP send/recv、lm_head root-only gather、失败超时（见 `docs/ENGINE_TP.md` §7） | — |
-| PLE 表接入前向 | **opt-in 已接（M4-5 / T-14；M5-1 / T-16 补全）**：`PT10_GPU_PLE=1` 单卡 fast 与多 rank TP 均在 PLE 层 attention HC read 前注入（`src/model/gpu_ple.{hpp,cu}` + `gpu_forward_fast.cu`/`gpu_forward_tp_fast.cu`，TP 各 rank replicated 无新增集合通信），状态 `GpuModelState::ple` 跨调用持久，`reset()` 清空；真实表只 mmap 选行 136 B/行不整表 decode。M5-1 起 PLE 权重 40.2 MB 进进程级缓存（第二次调用命中 bytes_saved=40.2 MB），查表改常驻 staging 批量异步（stage_sync=0）。默认关（无 PLE golden 未变）；真实 TP4 PLE top-1=96021/top10 10/10/rounds=154/bytes=4,505,088 不变；实测见 §1.10/§1.11。Engine/HTTP 端 PLE e2e 仍未验；CPU 参考钩子仅测试用 | — |
+| PLE 表接入前向 | **opt-in 已接（M4-5 / T-14；M5-1 / T-16 补全）**：`PT10_GPU_PLE=1` 单卡 fast 与多 rank TP 均在 PLE 层 attention HC read 前注入（`src/model/gpu_ple.{hpp,cu}` + `gpu_forward_fast.cu`/`gpu_forward_tp_fast.cu`，TP 各 rank replicated 无新增集合通信），状态 `GpuModelState::ple` 跨调用持久，`reset()` 清空；真实表只 mmap 选行 136 B/行不整表 decode。M5-1 起 PLE 权重 40.2 MB 进进程级缓存（第二次调用命中 bytes_saved=40.2 MB），查表改常驻 staging 批量异步（stage_sync=0）。默认关（无 PLE golden 未变）；真实 TP4 PLE top-1=96021/top10 10/10/rounds=154/bytes=4,505,088 不变；实测见 §1.10/§1.11。Engine 端 PLE e2e 已验（M6-1 / T-22，§1.12：单卡 23/0、TP2 28/0，top-1=96021）；HTTP 端 PLE 请求未单独跑（HTTP 仅透传 Engine）；CPU 参考后端未接 PLE（仅测试钩子） | — |
 | ~~T-2 `upload()`/`load_layer()` GPU 路径~~ | **已关闭**：`PT10_GGUF_GPU_SMOKE=1` 实测 3507/0（+51 站点），真实 Q4_K 3-D 144 MiB 上卡头/尾各 1 MiB + 4608 B 行切片逐字节一致（见 §1.3；verifier-loader T-5 = PASS） | — |
 | `split.tensors.count` 一致性校验 | **v0 有意不做**（协调器裁决）。观测：text 片无任何 `split.*` 键（911 张量），ple 片声明 `split.count=2/no=1/tensors.count=912`（实有 1 张量），bundle 合计 912 = 911+1。正确口径需跨片求和，本层无此契约 | 已登记缺口（见 §1.3） |
 | T-2 `unsloth-UD-Q8_K_XL` 分片、`-of-` 分片目录运行时断言 | T-2 自述未断言（manifest bundle 与 text 单文件已实测） | w-loader |
