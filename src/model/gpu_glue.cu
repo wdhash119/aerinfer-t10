@@ -110,6 +110,28 @@ __global__ void broadcast_row_kernel(const float* __restrict__ row, float* __res
   dst[i] = row[i % n];
 }
 
+// M8-5（T-44）：按行号把 x 写出到 out（MoE 批处理 slot-major 暂存）。不做范围校验：
+// row_idx 由 host 侧构造（slot*ntok + token），调用方保证唯一且在 [0, n_rows) 内。
+__global__ void scatter_store_rows_kernel(const float* __restrict__ x, float* __restrict__ out,
+                                          const int* __restrict__ row_idx, long long cols) {
+  const long long j = (long long)blockIdx.x;
+  const long long c = (long long)blockIdx.y * blockDim.x + threadIdx.x;
+  if (c >= cols) return;
+  const long long dst = (long long)row_idx[j];
+  out[dst * cols + c] = x[j * cols + c];
+}
+
+// M8-5（T-44）：逐行加权累加，显式 fmaf 以匹配 add_scaled_dev_kernel 的 FFMA 口径
+// （add_scaled_dev_kernel 的 `y += s * x` 在 -fmad=true 下编译为 FFMA）。
+__global__ void add_scaled_rows_dev_kernel(float* __restrict__ y, const float* __restrict__ x,
+                                           const float* __restrict__ scale_rows, long long cols) {
+  const long long t = (long long)blockIdx.x;
+  const long long c = (long long)blockIdx.y * blockDim.x + threadIdx.x;
+  if (c >= cols) return;
+  const long long off = t * cols + c;
+  y[off] = fmaf(scale_rows[t], x[off], y[off]);
+}
+
 inline int grid_for(long long total) { return (int)((total + kThreads - 1) / kThreads); }
 
 }  // namespace
@@ -195,6 +217,28 @@ void broadcast_row(const float* row, float* dst, std::int64_t reps, std::int64_t
   broadcast_row_kernel<<<grid_for(reps * n), kThreads, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
       row, dst, (long long)reps, (long long)n);
   ck(cudaGetLastError(), "glue::broadcast_row launch");
+}
+
+void scatter_store_rows(const float* x, float* out, const std::int32_t* row_idx, std::int64_t m,
+                        std::int64_t cols, void* stream) {
+  if (m <= 0 || cols <= 0)
+    throw Error(Error::Code::InvalidArgument, "glue::scatter_store_rows: invalid geometry");
+  const unsigned gy = (unsigned)(((unsigned long long)cols + kThreads - 1) / kThreads);
+  dim3 grid((unsigned)m, gy);
+  scatter_store_rows_kernel<<<grid, kThreads, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+      x, out, reinterpret_cast<const int*>(row_idx), (long long)cols);
+  ck(cudaGetLastError(), "glue::scatter_store_rows launch");
+}
+
+void add_scaled_rows_dev(float* y, const float* x, const float* scale_rows, std::int64_t m,
+                         std::int64_t cols, void* stream) {
+  if (m <= 0 || cols <= 0)
+    throw Error(Error::Code::InvalidArgument, "glue::add_scaled_rows_dev: invalid geometry");
+  const unsigned gy = (unsigned)(((unsigned long long)cols + kThreads - 1) / kThreads);
+  dim3 grid((unsigned)m, gy);
+  add_scaled_rows_dev_kernel<<<grid, kThreads, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+      y, x, scale_rows, (long long)cols);
+  ck(cudaGetLastError(), "glue::add_scaled_rows_dev launch");
 }
 
 }  // namespace pt10::model::glue

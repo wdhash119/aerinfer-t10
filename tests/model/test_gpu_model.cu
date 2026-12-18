@@ -684,7 +684,7 @@ void test_synthetic_ple() {
                 bl, bh, bhist, bngram_eq ? 1 : 0, (unsigned long long)bi.batch_layers);
     CHECK(bi.batch_layers == p.n_layers,
           "PLE batch layers=%llu expected=%u", (unsigned long long)bi.batch_layers, p.n_layers);
-    CHECK(bl <= 1e-5 && bh <= 1e-5 && bhist <= 1e-5,
+    CHECK(bl == 0.0 && bh == 0.0 && bhist == 0.0,
           "PLE batch vs old diverge: logits=%.3e hidden=%.3e history=%.3e", bl, bh, bhist);
     CHECK(bngram_eq, "PLE batch ngram context differs");
     env.unset("PT10_GPU_MOE_BATCH");
@@ -1220,11 +1220,10 @@ void test_synthetic_moe_batch() {
   const std::vector<int> toks12 = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
   const std::vector<int> toks20 = {1,  2,  3,  4,  5,  6,  7,  8,  9,  10,
                                    11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
-  // 实测（M8-2，合成 F32）：logits/hidden max_abs ≤ 2.7e-7（12 token 单专家最差），
-  // GDN/KV state ≤ 5.9e-6；语义为 fp32 只差 routed 专家加权和的累加顺序（旧：路由槽位升序；
-  // 批处理：expert id 升序 scatter_add）。门取实际值 ~40×/~17× 余量，仍远严于任务目标 1e-4。
-  const double kOutTol = 1e-5;    // 批处理 vs 旧逐 token：logits/hidden 容差
-  const double kStateTol = 1e-4;  // GDN/KV 状态容差
+  // M8-5（T-44）：batch 改为 slot-major 暂存 + 按 slot 顺序累积，与旧逐 token 路径同顺序同
+  // 表达式（-ffp-contract=off）→ 逐位一致。验收门收紧为 0.0（max_abs_diff == 0.0）。
+  const double kOutTol = 0.0;    // 批处理 vs 旧逐 token：logits/hidden 必须逐位一致
+  const double kStateTol = 0.0;  // GDN/KV 状态必须逐位一致
 
   auto run_one = [&](const arch::Profile& pp, const GpuModelGeom& gg, const WeightTable& ww,
                      const std::vector<int>& ts, std::vector<float>& h, std::vector<float>& l) {
@@ -1529,7 +1528,7 @@ void test_synthetic_moe_batch() {
     const double ds = synth_state_diff(p, g, sc, s12_a);
     std::printf("[synthetic-moe-batch] expert-cache-off batch {{1..12}} vs default: "
                 "diff logits=%.3e hidden=%.3e state=%.3e\n", dl, dh, ds);
-    CHECK(dl <= 1e-6 && dh <= 1e-6 && ds <= 1e-6,
+    CHECK(dl == 0.0 && dh == 0.0 && ds == 0.0,
           "expert cache off changes batch numerics: logits=%.3e hidden=%.3e state=%.3e", dl, dh, ds);
   }
 
@@ -2277,6 +2276,61 @@ bool test_real_golden() {
       next_token = static_cast<int>(argmax);
     }
     std::printf("[real] decode total: %d steps %.1f ms\n", decode_steps, decode_total_ms);
+  }
+  // M8-5（T-44）：可选真实小序列 batch on/off 逐位对拍（PT10_REAL_BATCH_CMP_NT=N；N>=8 时
+  // 强制 batch=1 真正进入批处理）。默认不执行，不影响 golden 单次 3-token 墙钟口径。
+  if (const char* cmp_e = std::getenv("PT10_REAL_BATCH_CMP_NT")) {
+    const int nt = std::atoi(cmp_e);
+    if (nt > 0) {
+      std::vector<int> tc;
+      tc.reserve(static_cast<std::size_t>(nt));
+      for (int i = 0; i < nt; ++i) tc.push_back(1 + i);
+      auto fresh = [&]() {
+        GpuModelState s;
+        s.reset(p.n_layers);
+        for (std::uint32_t l = 0; l < p.n_layers; ++l) {
+          if (!g.layer_full[l]) {
+            s.gdn[l].conv_hist.assign((std::size_t)(g.conv_k - 1) * g.conv_ch, 0.0f);
+            s.gdn[l].ssm.assign((std::size_t)g.gdn_v_heads * g.gdn_hd_v * g.gdn_hd_k, 0.0f);
+          }
+        }
+        return s;
+      };
+      GpuModelState s0 = fresh();
+      std::vector<float> h0b, l0b;
+      setenv("PT10_GPU_MOE_BATCH", "0", 1);
+      auto ta = std::chrono::steady_clock::now();
+      gpu_forward_hc(g, p, wt, tc, s0, &h0b, &l0b);
+      auto tb = std::chrono::steady_clock::now();
+      setenv("PT10_GPU_MOE_BATCH", "1", 1);
+      gpu_moe_batch_reset_stats();
+      GpuModelState s1 = fresh();
+      std::vector<float> h1b, l1b;
+      auto tcc = std::chrono::steady_clock::now();
+      gpu_forward_hc(g, p, wt, tc, s1, &h1b, &l1b);
+      auto td = std::chrono::steady_clock::now();
+      unsetenv("PT10_GPU_MOE_BATCH");
+      const double dl = max_abs_diff(l0b, l1b), dh = max_abs_diff(h0b, h1b);
+      const GpuMoeBatchInfo bi = gpu_moe_batch_info();
+      std::printf("[real-batch-cmp] ntok=%d force0=%.1f ms force1=%.1f ms diff logits=%.3e "
+                  "hidden=%.3e batch_layers=%llu batch_tokens=%llu route_syncs=%llu old=%llu "
+                  "hashes0=%016llx/%016llx hashes1=%016llx/%016llx\n",
+                  nt, std::chrono::duration<double, std::milli>(tb - ta).count(),
+                  std::chrono::duration<double, std::milli>(td - tcc).count(), dl, dh,
+                  (unsigned long long)bi.batch_layers, (unsigned long long)bi.batch_tokens,
+                  (unsigned long long)bi.route_syncs, (unsigned long long)bi.old_route_syncs,
+                  (unsigned long long)vec_hash64(l0b), (unsigned long long)vec_hash64(h0b),
+                  (unsigned long long)vec_hash64(l1b), (unsigned long long)vec_hash64(h1b));
+      CHECK(dl == 0.0 && dh == 0.0,
+            "[real-batch-cmp] ntok=%d batch vs old diverge: logits=%.3e hidden=%.3e", nt, dl, dh);
+      const std::uint64_t exp_layers =
+          static_cast<std::uint64_t>(nt >= 8 ? p.n_layers : 0u);
+      CHECK(bi.batch_layers == exp_layers,
+            "[real-batch-cmp] batch_layers=%llu expected=%llu for ntok=%d",
+            (unsigned long long)bi.batch_layers, (unsigned long long)exp_layers, nt);
+      CHECK(s1.position == static_cast<std::uint32_t>(nt),
+            "[real-batch-cmp] position=%u", s1.position);
+    }
   }
   return false;
 }

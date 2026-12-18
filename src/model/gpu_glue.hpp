@@ -62,4 +62,18 @@ void gdn_hist_shift(float* hist, const float* cur, std::int64_t conv_ch, std::in
 void broadcast_row(const float* row, float* dst, std::int64_t reps, std::int64_t n,
                    void* stream = nullptr);
 
+/// M8-5（T-44）slot-major 专家输出写出：out[row_idx[j]*cols + c] = x[j*cols + c]，
+/// j ∈ [0, m)，c ∈ [0, cols)。x 为该专家批量 down GEMV 的输出 [m, cols]，row_idx 为
+/// device int32 槽位行号（host 侧由 (slot, token) 唯一构造并保证范围，不做 D2H 校验/同步）。
+void scatter_store_rows(const float* x, float* out, const std::int32_t* row_idx,
+                        std::int64_t m, std::int64_t cols, void* stream = nullptr);
+
+/// M8-5（T-44）逐行加权累加，**与旧 add_scaled_dev_kernel 同 FFMA 口径**：
+///   y[t*cols + c] = fmaf(scale_rows[t], x[t*cols + c], y[t*cols + c])
+/// （glue::add_scaled_dev 在 -fmad=true 下编译为 FFMA；src/kernels 的
+/// gpu_add_scaled_rows_f32 用 __fmul_rn/__fadd_rn 不收缩，逐位对拍会差 1 ULP）。
+/// 用于批处理 slot 顺序 combine 与 shared expert 累加，使 batch == 旧逐 token 逐位一致。
+void add_scaled_rows_dev(float* y, const float* x, const float* scale_rows, std::int64_t m,
+                         std::int64_t cols, void* stream = nullptr);
+
 }  // namespace pt10::model::glue

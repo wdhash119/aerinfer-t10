@@ -1113,7 +1113,9 @@ class FastForward {
     std::int32_t* sel_e = nullptr;  ///< [ntok, top_k] 路由 expert（未写槽位 -1）
     float* sel_w = nullptr;         ///< [ntok, top_k] 路由权重
     std::int32_t* assign_t = nullptr;  ///< [total <= ntok*top_k] 按 expert 分组的 token idx
-    float* assign_w = nullptr;         ///< [total] 对应权重
+    float* yslot = nullptr;         ///< [top_k, ntok, hidden] slot-major routed 专家输出暂存
+    float* wslot = nullptr;         ///< [top_k, ntok] slot-major 路由权重（无效槽 0）
+    std::int32_t* assign_row = nullptr;  ///< [total] slot-major 行号 slot*ntok + token
     float* inject_f = nullptr;      ///< [ntok, streams] 各 token 的 ffn HC inject
     float* sgate = nullptr;         ///< [ntok] shared expert sigmoid 标量
     float* sscore = nullptr;        ///< [ntok] shared_router 输出 [ntok, 1]
@@ -1121,7 +1123,8 @@ class FastForward {
     std::vector<float> h_sel_w;
     std::vector<std::uint32_t> counts, offsets;
     std::vector<std::int32_t> h_assign_t;
-    std::vector<float> h_assign_w;
+    std::vector<std::int32_t> h_assign_row;
+    std::vector<float> h_wslot;
   };
   MoeBatchBufs batch_;
   bool moe_batch_on_ = false;
@@ -1457,16 +1460,18 @@ void FastForward::slice_gemv_multi(const RawExps& r, const void* dslice, const f
 //                     inject_f[t*streams]（Xb/inject_f 由 ppool_ 惰性一次分配）。
 //   phase2  批量 FFN（每层一次）：MoE = router gemv_f32/quant_multi → route_multi（单次
 //           launch）→ 一次 sel/w D2H + stream sync → host 按 expert 分组 counts/offsets/
-//           assign_tok/assign_w → H2D 小缓冲 → out 清零 → 对每个非空 expert：
+//           assign_tok/assign_row/wslot → H2D 小缓冲 → out 清零 → 对每个非空 expert：
 //           expert_slice（沿用 M7-2 缓存）→ gather Xb → gate/up 批量 GEMV → silu_mul →
-//           down 批量 GEMV → scatter_add_rows 到 out；shared expert：shared_router 批量 →
-//           sigmoid → s_gate/s_up 批量 → silu_mul → s_down 批量 → add_scaled_rows 到 out。
+//           down 批量 GEMV → scatter_store_rows 到 slot-major Yslot[i*ntok + token]；全部专家
+//           后按 slot i = 0..top_k-1 逐个 glue::add_scaled_rows_dev(out += wslot_i * Yslot_i，
+//           fmaf 同旧 add_scaled_dev 的 FFMA)；shared expert：shared_router 批量 → sigmoid →
+//           s_gate/s_up 批量 → silu_mul → s_down 批量 → glue::add_scaled_rows_dev 到 out。
 //           dense 层 = gate/up 批量 → silu_mul → down 批量。
 //   phase3  逐 token：HC write(ffn)（out[t] 与 inject_f[t]）。
 //
-// 数值说明：M8-1 的 multi GEMV/route 与单 token 版本逐位一致；与旧路径唯一差别是 routed
-// 专家加权和的累加顺序（旧：按路由槽位 i 升序；批处理：按 expert id 升序分段 scatter_add），
-// 属 fp32 加法重排，报告量化差值。
+// 数值说明（M8-5/T-44）：M8-1 的 multi GEMV/route 与单 token 版本逐位一致；combine 用
+// slot-major Yslot 按旧路径的槽位顺序（i 升序，无效槽权重 0/行保持 0）与同一 add-scaled
+// 表达式累积，故批处理与旧逐 token 路径逐位一致（合成/真实对拍 diff 0.000e+00）。
 // 异常/回滚：缓冲均在 ppool_（随本次调用释放）；host 状态仅在 state_cache_commit 提交，
 // 中途抛错不改 st_（与旧路径一致）。
 void FastForward::ensure_batch_buffers() {
@@ -1503,10 +1508,16 @@ void FastForward::ensure_batch_buffers() {
   bb.sel_w = palloc(ntok * top_k, "moe_batch_sel_w");
   bb.assign_t = static_cast<std::int32_t*>(
       ppool_.alloc(ntok * top_k * sizeof(std::int32_t), "moe_batch_assign_t"));
-  bb.assign_w = palloc(ntok * top_k, "moe_batch_assign_w");
   bb.inject_f = palloc(ntok * streams, "moe_batch_inject_f");
   bb.sgate = palloc(ntok, "moe_batch_sgate");
   bb.sscore = palloc(ntok, "moe_batch_sscore");
+  // M8-5（T-44）：slot-major 专家输出暂存 [top_k, ntok, hidden] + slot 权重 [top_k, ntok]
+  // + 行号 [ntok*top_k]（均在本次调用 ppool_ 内，结束随 ppool_ 释放；hidden=2048/top8、
+  // 2056 token 时 yslot ≈ 134.7 MB）。
+  bb.yslot = palloc(ntok * top_k * hidden, "moe_batch_yslot");
+  bb.wslot = palloc(ntok * top_k, "moe_batch_wslot");
+  bb.assign_row = static_cast<std::int32_t*>(
+      ppool_.alloc(ntok * top_k * sizeof(std::int32_t), "moe_batch_assign_row"));
   bb.h_sel_e.resize(ntok * top_k);
   bb.h_sel_w.resize(ntok * top_k);
   bb.allocated = true;
@@ -1554,7 +1565,12 @@ void FastForward::moe_batch_step(std::uint32_t l) {
   ck(cudaStreamSynchronize(0), "moe batch route sync");
   ++route_syncs_;
 
-  // host 按 expert 分组：counts/offsets[n_experts+1]、assign_tok/assign_w[total]。
+  // M8-5（T-44）：slot-major 行号 = slot*ntok + token（combine 与旧路径槽位 i 升序对齐）。
+  if (total_slots > static_cast<std::size_t>(0x7fffffff)) {
+    throw Error(Error::Code::Contract, "gpu_model: moe batch slots overflow");
+  }
+  bb.h_wslot.resize(total_slots);
+  // host 按 expert 分组：counts/offsets[n_experts+1]、assign_tok/assign_row[total]。
   // 跳过 e<0 槽位；越界 expert 报 Contract（与旧 moe_step 同）。tokens 按 t 升序、槽位 i 升序。
   bb.counts.assign(n_experts, 0);
   for (std::size_t idx = 0; idx < total_slots; ++idx) {
@@ -1572,26 +1588,31 @@ void FastForward::moe_batch_step(std::uint32_t l) {
   }
   const std::size_t total = bb.offsets[n_experts];
   bb.h_assign_t.resize(total);
-  bb.h_assign_w.resize(total);
+  bb.h_assign_row.resize(total);
   {
     // 路由在 token 内不重复选同一 expert（top-k 取自不同 expert 排序）→ 同一 expert 段内
-    // token 互不相同 → scatter_add 的 idx 唯一性成立。
+    // token 互不相同 → gather 的 token idx 唯一性成立；行号 (slot,token) 天然唯一。
     std::vector<std::uint32_t> cursor(bb.offsets.begin(), bb.offsets.end() - 1);
     for (std::size_t t = 0; t < ntok; ++t) {
       for (std::size_t i = 0; i < top_k; ++i) {
         const std::size_t idx = t * top_k + i;
         const std::int32_t e = bb.h_sel_e[idx];
+        bb.h_wslot[i * ntok + t] = (e >= 0) ? bb.h_sel_w[idx] : 0.0f;
         if (e < 0) continue;
         const std::size_t pos = cursor[static_cast<std::size_t>(e)]++;
         bb.h_assign_t[pos] = static_cast<std::int32_t>(t);
-        bb.h_assign_w[pos] = bb.h_sel_w[idx];
+        bb.h_assign_row[pos] = static_cast<std::int32_t>(i * ntok + t);
       }
     }
   }
   if (total > 0) {
     h2d(bb.assign_t, bb.h_assign_t.data(), total * sizeof(std::int32_t), "moe batch assign_tok");
-    h2d(bb.assign_w, bb.h_assign_w.data(), total * sizeof(float), "moe batch assign_w");
+    h2d(bb.assign_row, bb.h_assign_row.data(), total * sizeof(std::int32_t),
+        "moe batch assign_row");
   }
+  h2d(bb.wslot, bb.h_wslot.data(), top_k * ntok * sizeof(float), "moe batch wslot");
+  ck(cudaMemsetAsync(bb.yslot, 0, top_k * ntok * hidden * sizeof(float), 0),
+     "moe batch yslot zero");
   ck(cudaMemsetAsync(bb.out, 0, ntok * hidden * sizeof(float), 0), "moe batch out zero");
 
   std::size_t nonempty = 0;
@@ -1611,10 +1632,19 @@ void FastForward::moe_batch_step(std::uint32_t l) {
     slice_gemv_multi(m.up_exps, du, bb.xg, cnt, bb.ue);
     glue::silu_mul(bb.ge, bb.ue, bb.pe, static_cast<std::int64_t>(cnt * m.exp_w), nullptr);
     slice_gemv_multi(m.down_exps, dd, bb.pe, cnt, bb.ye);
-    kernels::gpu_scatter_add_rows_f32(bb.out, static_cast<std::int64_t>(ntok),
-                                      static_cast<std::int64_t>(hidden), bb.ye,
-                                      bb.assign_t + off, bb.assign_w + off,
-                                      static_cast<std::int64_t>(cnt), nullptr);
+    // M8-5：专家输出暂存到 slot-major Yslot[slot*ntok + token]；combine 按 slot 顺序再做。
+    glue::scatter_store_rows(bb.ye, bb.yslot, bb.assign_row + off,
+                             static_cast<std::int64_t>(cnt),
+                             static_cast<std::int64_t>(hidden), nullptr);
+  }
+  // M8-5（T-44）slot 顺序累积：与旧 moe_step 的 `for i: out += w_i * y_e` 同顺序
+  // （i = 0..top_k-1）且同一 FFMA 口径（glue::add_scaled_rows_dev = fmaf(s, x, y)，对齐
+  // add_scaled_dev_kernel 在 -fmad=true 下的 FFMA）→ 逐位一致；无效槽位 w=0 且 Yslot 行清零
+  // （memset），out + 0*x 不改变 out。
+  for (std::size_t i = 0; i < top_k; ++i) {
+    glue::add_scaled_rows_dev(bb.out, bb.yslot + i * ntok * hidden, bb.wslot + i * ntok,
+                              static_cast<std::int64_t>(ntok),
+                              static_cast<std::int64_t>(hidden), nullptr);
   }
   if (m.has_shared) {
     gemv_dev_multi(m.shared_router, bb.xb, static_cast<std::int64_t>(ntok), bb.sscore);
@@ -1623,9 +1653,9 @@ void FastForward::moe_batch_step(std::uint32_t l) {
     gemv_dev_multi(m.s_up, bb.xb, static_cast<std::int64_t>(ntok), bb.ue);
     glue::silu_mul(bb.ge, bb.ue, bb.pe, static_cast<std::int64_t>(ntok * m.sw), nullptr);
     gemv_dev_multi(m.s_down, bb.pe, static_cast<std::int64_t>(ntok), bb.ye);
-    kernels::gpu_add_scaled_rows_f32(bb.out, static_cast<std::int64_t>(ntok),
-                                     static_cast<std::int64_t>(hidden), bb.ye, bb.sgate,
-                                     nullptr);
+    // 与旧 moe_step 的 glue::add_scaled_dev(out, m.sh, m.sgate) 同 FFMA 口径（逐位对齐）。
+    glue::add_scaled_rows_dev(bb.out, bb.ye, bb.sgate, static_cast<std::int64_t>(ntok),
+                              static_cast<std::int64_t>(hidden), nullptr);
   }
   if (std::getenv("PT10_MOE_BATCH_DEBUG") && ntok == 3) {
     ck(cudaStreamSynchronize(0), "dbg");
