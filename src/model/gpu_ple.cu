@@ -77,6 +77,10 @@ void check_weight_bytes(const LoadedWeight& w, const std::string& name) {
                 name + " n_bytes=" + std::to_string(w.n_bytes) + " expected=" +
                     std::to_string(elems * es));
   }
+  if (w.n_bytes != 0 && w.data == nullptr) {
+    throw Error(Error::Code::Contract, "gpu_ple: null PLE weight data",
+                name + " n_bytes=" + std::to_string(w.n_bytes));
+  }
 }
 
 PleGpuDType map_dtype(DType dt, const std::string& name) {

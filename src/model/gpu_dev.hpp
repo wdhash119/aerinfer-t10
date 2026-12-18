@@ -15,6 +15,7 @@
 //     缺的少量逐元素/小重排算子放在 src/model/gpu_glue.cu（私有，不改 src/kernels/**）。
 #pragma once
 
+#include <cstddef>
 #include <vector>
 
 #include "gpu_model.hpp"
@@ -31,5 +32,28 @@ namespace pt10::model {
 void gpu_forward_hc_fast(const GpuModelGeom& g, const arch::Profile& p, const WeightTable& w,
                          const std::vector<int>& tokens, GpuModelState& st,
                          std::vector<float>* last_hidden, std::vector<float>* logits);
+
+/// M6-3（T-24）进程级权重缓存只读计数/容量快照（全局权重 + 非专家层权重）。
+/// 供 PT10_GPU_STATS 之外的自测断言使用；计数为进程累计值，reset 只清计数不清条目。
+struct GpuWeightCacheInfo {
+  std::size_t hits = 0;
+  std::size_t misses = 0;
+  std::size_t layer_hits = 0;
+  std::size_t layer_misses = 0;
+  std::size_t bytes_saved = 0;
+  std::size_t layer_bytes_saved = 0;
+  std::size_t evictions = 0;
+  std::size_t evicted_bytes = 0;
+  std::size_t fallbacks = 0;
+  std::size_t fallback_bytes = 0;
+  std::size_t entry_bytes = 0;
+  std::size_t layer_entry_bytes = 0;
+  std::size_t slab_bytes = 0;
+  std::size_t budget_bytes = 0;
+  std::size_t entry_count = 0;
+};
+
+GpuWeightCacheInfo gpu_weight_cache_info();
+void gpu_weight_cache_reset_stats();
 
 }  // namespace pt10::model

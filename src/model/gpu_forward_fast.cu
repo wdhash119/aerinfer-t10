@@ -20,8 +20,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <list>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -212,17 +214,36 @@ void gemv_dev(const DevWeight& w, const float* x, float* y) {
 }
 
 // ---------------------------------------------------------------------------
-// M4-2（T-8）进程级缓存：全局权重（lm_head / output_hc_* / embedding）+ 模型状态（KV/GDN）。
+// M4-2（T-8）/ M6-3（T-24）进程级缓存：全局权重（lm_head / output_hc_* / embedding）+ 非专家层
+// 权重（GDN / FullAttn / HC / router / 共享专家 / dense FFN）+ 模型状态（KV/GDN）。
 //
 // 生命周期：进程级 heap 单例（故意不设静态析构，避免 CUDA runtime 卸载后的析构顺序问题；
 // 设备显存在进程退出时由 CUDA context 回收）；缓存条目只做数值键比较（device id + 权重表
 // 对象地址 + 张量 host 数据地址/字节数/几何/dtype + 内容抽样摘要），从不持有/解引用 host
-// 地址；权重表切换、设备切换、几何变化、预算压力或前向异常时显式失效/释放（cudaFree 自带
-// 流同步语义）。host 状态影子只用于校验 GpuModelState 未被外部改写与增量写回。
+// 地址；权重表切换、设备切换、几何/内容变化都表现为 miss 并重新装载。所有缓存操作由
+// recursive_mutex 串行化；在用条目由 epoch 与显式 pin（FastForward 析构时释放）双重保护，
+// 不会被驱逐或在设备切换时释放。设备内存按 slab 分配（大块 cudaMalloc，降低首调开销），
+// 逐条目 LRU 驱逐；预算默认 4 GiB，可由 PT10_GPU_LAYER_CACHE_MB（MiB，可小数；0=禁用
+// 缓存、仅回退流式上传）覆盖；单张量超过预算或无可驱逐条目时回退到调用侧池上传。
+// host 状态影子只用于校验 GpuModelState 未被外部改写与增量写回。
 // ---------------------------------------------------------------------------
-constexpr std::size_t kWeightCacheBudgetBytes = 1536ull << 20;  // 1.5 GiB（权重缓存上限）
 constexpr std::size_t kStateCacheBudgetBytes = 768ull << 20;    // 768 MiB（设备状态缓存上限）
 constexpr std::size_t kEmbdRowCacheBudgetBytes = 8ull << 20;    // 8 MiB（embedding 行缓存上限）
+constexpr std::size_t kWeightCacheDefaultBudgetBytes = 4096ull << 20;  // 4 GiB
+constexpr std::size_t kWeightSlabMaxBytes = 64ull << 20;               // 64 MiB
+constexpr std::size_t kWeightSlabAlign = 256;
+
+inline std::size_t weight_cache_budget_bytes() {
+  if (const char* e = std::getenv("PT10_GPU_LAYER_CACHE_MB"); e != nullptr && e[0] != '\0') {
+    char* end = nullptr;
+    const double mb = std::strtod(e, &end);
+    if (end != e && std::isfinite(mb) && mb >= 0.0) {
+      const double capped = std::min(mb, 1.0e9);
+      return static_cast<std::size_t>(capped * 1048576.0);
+    }
+  }
+  return kWeightCacheDefaultBudgetBytes;
+}
 
 inline std::uint64_t fnv1a_update(const void* data, std::size_t n, std::uint64_t h) {
   const unsigned char* p = static_cast<const unsigned char*>(data);
@@ -256,21 +277,42 @@ inline int current_cuda_device() {
 
 std::uint64_t g_call_epoch = 0;  ///< 每次 gpu_forward_hc 调用 +1（保护当次调用在用的缓存条目）
 
+struct WeightSlab {
+  void* ptr = nullptr;
+  std::size_t capacity = 0;
+  std::size_t used = 0;
+  std::size_t live_entries = 0;
+  int device = -1;
+};
+
 struct WeightCacheEntry {
   std::string key;
-  void* alloc = nullptr;  ///< 设备分配基址（cudaFree 用）
+  WeightSlab* slab = nullptr;
+  std::size_t offset = 0;
   DevWeight w;
-  std::size_t bytes = 0;         ///< 缓存占用的显存字节
+  std::size_t bytes = 0;         ///< 缓存张量字节数（统计/驱逐用）
   std::size_t source_bytes = 0;  ///< 命中时免于 H2D 的 host 源字节
+  bool is_layer = false;
+  bool orphaned = false;  ///< 设备切换时仍有 pin，延迟释放
   std::uint64_t last_epoch = 0;
   std::uint64_t last_touch = 0;
+  std::uint32_t pins = 0;  ///< 正在使用的调用数（epoch 之外的第二重保护）
 };
 
 struct WeightCache {
+  std::recursive_mutex mu;
   int device = -1;
-  std::vector<WeightCacheEntry> entries;
-  std::size_t total_bytes = 0;
+  std::list<WeightSlab> slabs;
+  std::list<WeightCacheEntry> entries;
+  std::size_t slab_bytes = 0;        ///< 已分配 slab 容量（设备占用）
+  std::size_t entry_bytes = 0;       ///< 缓存张量字节合计
+  std::size_t layer_entry_bytes = 0; ///< 非专家层权重张量字节合计
   std::uint64_t clock = 0;
+  // 进程累计计数（gpu_weight_cache_reset_stats 清零，不清条目）
+  std::uint64_t hits = 0, misses = 0, layer_hits = 0, layer_misses = 0;
+  std::uint64_t bytes_saved = 0, layer_bytes_saved = 0;
+  std::uint64_t evictions = 0, evicted_bytes = 0;
+  std::uint64_t fallbacks = 0, fallback_bytes = 0;
 };
 
 inline WeightCache& weight_cache() {
@@ -278,71 +320,229 @@ inline WeightCache& weight_cache() {
   return *c;
 }
 
-inline void weight_cache_clear(WeightCache& c, int cur_dev) {
-  if (!c.entries.empty()) {
-    const int old = c.device;
-    if (old >= 0 && cur_dev >= 0 && old != cur_dev) cudaSetDevice(old);
-    for (auto& e : c.entries) {
-      if (e.alloc != nullptr) cudaFree(e.alloc);
-    }
-    if (old >= 0 && cur_dev >= 0 && old != cur_dev) cudaSetDevice(cur_dev);
+inline std::size_t weight_slab_align(std::size_t bytes) {
+  if (bytes == 0) bytes = 1;
+  return (bytes + kWeightSlabAlign - 1) / kWeightSlabAlign * kWeightSlabAlign;
+}
+
+/// 释放一个 slab（调用方持锁）。设备不同时切到 slab 所属设备再 cudaFree。
+inline void weight_slab_free_locked(WeightCache& c, std::list<WeightSlab>::iterator sit,
+                                    int cur_dev) {
+  WeightSlab& s = *sit;
+  if (s.ptr != nullptr) {
+    const bool sw = (s.device >= 0 && cur_dev >= 0 && s.device != cur_dev);
+    if (sw) cudaSetDevice(s.device);
+    cudaFree(s.ptr);
+    if (sw) cudaSetDevice(cur_dev);
+    s.ptr = nullptr;
   }
-  c.entries.clear();
-  c.total_bytes = 0;
-  c.device = cur_dev;
+  if (c.slab_bytes >= s.capacity) c.slab_bytes -= s.capacity; else c.slab_bytes = 0;
+  c.slabs.erase(sit);
 }
 
-inline void weight_cache_sync_device(WeightCache& c, int dev) {
-  if (c.device != dev) weight_cache_clear(c, dev);
-}
-
-inline bool weight_cache_lookup(WeightCache& c, const std::string& key, std::uint64_t epoch,
-                                WeightCacheEntry*& out) {
-  for (auto& e : c.entries) {
-    if (e.key == key) {
-      e.last_epoch = epoch;
-      e.last_touch = ++c.clock;
-      out = &e;
-      return true;
+/// 移除并释放一个条目；若其 slab 已无 live 条目则顺带释放 slab（调用方持锁）。
+inline void weight_cache_remove_locked(WeightCache& c, std::list<WeightCacheEntry>::iterator it,
+                                       int cur_dev) {
+  WeightCacheEntry& e = *it;
+  if (c.entry_bytes >= e.bytes) c.entry_bytes -= e.bytes; else c.entry_bytes = 0;
+  if (e.is_layer) {
+    if (c.layer_entry_bytes >= e.bytes) c.layer_entry_bytes -= e.bytes; else c.layer_entry_bytes = 0;
+  }
+  if (e.slab != nullptr) {
+    e.slab->live_entries -= 1;
+    if (e.slab->live_entries == 0) {
+      WeightSlab* sp = e.slab;
+      for (auto sit = c.slabs.begin(); sit != c.slabs.end(); ++sit) {
+        if (&*sit == sp) {
+          weight_slab_free_locked(c, sit, cur_dev);
+          break;
+        }
+      }
     }
+  }
+  c.entries.erase(it);
+}
+
+/// 设备切换：释放未在用的条目/slab；在用（有 pin）的标记 orphaned 待 unpin 时释放。
+inline void weight_cache_sync_device_locked(WeightCache& c, int dev) {
+  if (c.device == dev) return;
+  const int cur = current_cuda_device();
+  for (auto it = c.entries.begin(); it != c.entries.end();) {
+    if (it->pins == 0) {
+      auto curit = it++;
+      weight_cache_remove_locked(c, curit, cur);
+    } else {
+      it->orphaned = true;
+      ++it;
+    }
+  }
+  for (auto sit = c.slabs.begin(); sit != c.slabs.end();) {
+    if (sit->live_entries == 0) {
+      auto curit = sit++;
+      weight_slab_free_locked(c, curit, cur);
+    } else {
+      ++sit;
+    }
+  }
+  c.device = dev;
+}
+
+/// 命中查找 + pin（调用方持锁）。
+inline bool weight_cache_lookup_locked(WeightCache& c, const std::string& key,
+                                       std::uint64_t epoch, bool is_layer,
+                                       WeightCacheEntry** out) {
+  for (auto& e : c.entries) {
+    if (e.key != key || e.orphaned) continue;
+    e.last_epoch = epoch;
+    e.last_touch = ++c.clock;
+    e.pins += 1;
+    c.hits += 1;
+    c.bytes_saved += e.source_bytes;
+    if (is_layer) {
+      c.layer_hits += 1;
+      c.layer_bytes_saved += e.source_bytes;
+    }
+    *out = &e;
+    return true;
   }
   return false;
 }
 
-inline bool weight_cache_make_room(WeightCache& c, std::size_t bytes, std::uint64_t epoch) {
-  if (bytes > kWeightCacheBudgetBytes) return false;
-  while (c.total_bytes + bytes > kWeightCacheBudgetBytes) {
-    WeightCacheEntry* victim = nullptr;
-    for (auto& e : c.entries) {
-      if (e.last_epoch == epoch) continue;  // 当次调用正在使用的条目不驱逐
-      if (victim == nullptr || e.last_touch < victim->last_touch) victim = &e;
+/// 为新条目分配槽位（调用方持锁）：优先复用已有 slab 剩余空间，否则在预算内分配新 slab
+/// （超预算时按 LRU 驱逐未被本 epoch/pin 保护的条目）。失败返回 false（调用方回退流式上传）。
+inline bool weight_cache_alloc_locked(WeightCache& c, std::size_t bytes, std::uint64_t epoch,
+                                      std::size_t budget, int dev, WeightSlab** out_slab,
+                                      std::size_t* out_offset, void** out_ptr) {
+  const std::size_t aligned = weight_slab_align(bytes);
+  if (aligned > budget) return false;
+  // 预算被下调到已分配容量之下：先按 LRU 驱逐旧条目/释放 slab 直到满足预算。
+  while (c.slab_bytes > budget) {
+    auto victim = c.entries.end();
+    for (auto it = c.entries.begin(); it != c.entries.end(); ++it) {
+      if (it->pins > 0 || it->last_epoch == epoch) continue;
+      if (victim == c.entries.end() || it->last_touch < victim->last_touch) victim = it;
     }
-    if (victim == nullptr) return false;
-    if (victim->alloc != nullptr) cudaFree(victim->alloc);
-    c.total_bytes -= victim->bytes;
-    for (std::size_t i = 0; i < c.entries.size(); ++i) {
-      if (&c.entries[i] == victim) {
-        c.entries.erase(c.entries.begin() + static_cast<std::ptrdiff_t>(i));
+    if (victim == c.entries.end()) break;
+    const std::size_t vb = victim->bytes;
+    const int cur = current_cuda_device();
+    weight_cache_remove_locked(c, victim, cur);
+    c.evictions += 1;
+    c.evicted_bytes += vb;
+  }
+  WeightSlab* slab = nullptr;
+  for (auto& s : c.slabs) {
+    if (s.device != dev) continue;
+    if (s.capacity - s.used < aligned) continue;
+    if (slab == nullptr || (s.capacity - s.used) < (slab->capacity - slab->used)) slab = &s;
+  }
+  if (slab == nullptr) {
+    std::size_t cap = kWeightSlabMaxBytes;
+    const std::size_t pref = budget / 8;
+    if (pref > 0 && pref < cap) cap = pref;
+    if (cap < aligned) cap = aligned;
+    cap = weight_slab_align(cap);
+    if (cap > budget || cap < aligned) cap = aligned;
+    for (;;) {
+      if (c.slab_bytes + cap <= budget) break;
+      auto victim = c.entries.end();
+      for (auto it = c.entries.begin(); it != c.entries.end(); ++it) {
+        if (it->pins > 0 || it->last_epoch == epoch) continue;
+        if (victim == c.entries.end() || it->last_touch < victim->last_touch) victim = it;
+      }
+      if (victim == c.entries.end()) {
+        if (cap > aligned) {
+          cap = aligned;
+          if (c.slab_bytes + cap <= budget) break;
+        }
+        return false;
+      }
+      const std::size_t vb = victim->bytes;
+      const int cur = current_cuda_device();
+      weight_cache_remove_locked(c, victim, cur);
+      c.evictions += 1;
+      c.evicted_bytes += vb;
+    }
+    void* ptr = nullptr;
+    if (cudaMalloc(&ptr, cap) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    WeightSlab s;
+    s.ptr = ptr;
+    s.capacity = cap;
+    s.used = 0;
+    s.live_entries = 0;
+    s.device = dev;
+    c.slabs.push_back(s);
+    c.slab_bytes += cap;
+    slab = &c.slabs.back();
+  }
+  const std::size_t off = slab->used;
+  slab->used += aligned;
+  slab->live_entries += 1;
+  *out_slab = slab;
+  *out_offset = off;
+  *out_ptr = static_cast<unsigned char*>(slab->ptr) + off;
+  return true;
+}
+
+inline void weight_cache_slot_rollback_locked(WeightCache& c, WeightSlab* slab,
+                                              std::size_t offset, int cur_dev) {
+  if (slab == nullptr) return;
+  slab->used = offset;
+  slab->live_entries -= 1;
+  if (slab->live_entries == 0) {
+    for (auto sit = c.slabs.begin(); sit != c.slabs.end(); ++sit) {
+      if (&*sit == slab) {
+        weight_slab_free_locked(c, sit, cur_dev);
         break;
       }
     }
   }
-  return true;
 }
 
-inline void weight_cache_add(WeightCache& c, const std::string& key, void* alloc,
-                             const DevWeight& w, std::size_t bytes, std::size_t source_bytes,
-                             std::uint64_t epoch) {
+/// 记录一个已填充的条目（调用方持锁，槽位已分配）。初始 pin=1。
+inline WeightCacheEntry* weight_cache_insert_locked(WeightCache& c, const std::string& key,
+                                                    const DevWeight& w, std::size_t bytes,
+                                                    std::size_t source_bytes, bool is_layer,
+                                                    std::uint64_t epoch, WeightSlab* slab,
+                                                    std::size_t offset) {
   WeightCacheEntry e;
   e.key = key;
-  e.alloc = alloc;
+  e.slab = slab;
+  e.offset = offset;
   e.w = w;
   e.bytes = bytes;
   e.source_bytes = source_bytes;
+  e.is_layer = is_layer;
   e.last_epoch = epoch;
   e.last_touch = ++c.clock;
-  c.total_bytes += bytes;
+  e.pins = 1;
+  c.entry_bytes += bytes;
+  if (is_layer) c.layer_entry_bytes += bytes;
+  c.misses += 1;
+  if (is_layer) c.layer_misses += 1;
   c.entries.push_back(std::move(e));
+  return &c.entries.back();
+}
+
+/// 释放 pin；orphaned 且 pin 归零的条目在此延迟释放（调用方传 pins 指针列表）。
+inline void weight_cache_unpin_all(WeightCache& c, std::vector<WeightCacheEntry*>& pins) {
+  if (pins.empty()) return;
+  std::lock_guard<std::recursive_mutex> lk(c.mu);
+  const int cur = current_cuda_device();
+  for (WeightCacheEntry* e : pins) {
+    if (e->pins > 0) e->pins -= 1;
+    if (e->pins == 0 && e->orphaned) {
+      for (auto it = c.entries.begin(); it != c.entries.end(); ++it) {
+        if (&*it == e) {
+          weight_cache_remove_locked(c, it, cur);
+          break;
+        }
+      }
+    }
+  }
+  pins.clear();
 }
 
 inline std::string make_weight_key(int dev, const WeightTable* table, const std::string& name,
@@ -647,6 +847,13 @@ class FastForward {
         logits_(logits),
         adapter_(arch::create_adapter(p.kind)) {}
 
+  ~FastForward() {
+    if (!pinned_entries_.empty()) {
+      weight_cache_unpin_all(weight_cache(), pinned_entries_);
+      pinned_entries_.clear();
+    }
+  }
+
   void run();
 
  private:
@@ -665,15 +872,15 @@ class FastForward {
   DevWeight upload(const HostWeight& h, DevPool& pool, const char* what,
                    const std::string& name);
   DevWeight load_weight(const std::string& name, std::uint64_t rows, std::uint64_t cols,
-                        DevPool& pool, const char* what);
+                        DevPool& pool, const char* what, bool need_f32 = false);
   float* load_f32_vec(const std::string& name, std::uint64_t n, DevPool& pool, const char* what,
                       bool required);
   const float* ensure_f32(DevWeight& w, DevPool& pool, const char* what);
   RawExps make_exps(const std::string& name, std::uint64_t n_experts, std::uint64_t rows_per_exp,
                     std::uint64_t cols, const char* what);
-  // M4-2 跨调用全局权重缓存（lm_head / output_hc_* / 可选 token_embd 整表）
+  // M4-2/M6-3 跨调用权重缓存（全局权重 + 非专家层权重）
   DevWeight cached_weight(const std::string& name, std::uint64_t rows, std::uint64_t cols,
-                          const char* what, bool need_f32);
+                          const char* what, bool need_f32, bool is_layer, DevPool& pool);
   const float* cached_f32_vec(const std::string& name, std::uint64_t n, const char* what,
                               bool required);
   void init_embedding_fullcache(const std::string& name, std::uint64_t hidden, float* row_f32);
@@ -763,7 +970,13 @@ class FastForward {
   bool ple_on_ = false;
   std::size_t state_cache_saved_bytes_ = 0;
   std::size_t weight_hits_ = 0;
+  std::size_t weight_misses_ = 0;
   std::size_t weight_saved_bytes_ = 0;
+  std::size_t layer_weight_hits_ = 0;
+  std::size_t layer_misses_ = 0;
+  std::size_t layer_saved_bytes_ = 0;
+  GpuWeightCacheInfo cache_t0_info_{};
+  std::vector<WeightCacheEntry*> pinned_entries_;
   std::size_t embd_row_hits_ = 0;
   std::size_t embd_row_saved_bytes_ = 0;
   bool embd_full_cache_ = false;
@@ -838,17 +1051,11 @@ DevWeight FastForward::upload(const HostWeight& h, DevPool& pool, const char* wh
 }
 
 DevWeight FastForward::load_weight(const std::string& name, std::uint64_t rows,
-                                   std::uint64_t cols, DevPool& pool, const char* what) {
-  HostWeight h = src_.get(name);
-  if (!h.valid()) {
-    throw Error(Error::Code::Contract, std::string("gpu_model: missing weight ") + what, name);
-  }
-  if (h.rows != rows || h.cols != cols) {
-    throw Error(Error::Code::Contract, std::string("gpu_model: weight shape mismatch ") + what,
-                name + " got=[" + std::to_string(h.cols) + "," + std::to_string(h.rows) +
-                    "] expected=[" + std::to_string(cols) + "," + std::to_string(rows) + "]");
-  }
-  return upload(h, pool, what, name);
+                                   std::uint64_t cols, DevPool& pool, const char* what,
+                                   bool need_f32) {
+  // M6-3：层权重也走进程级跨调用缓存（键含 device/表/数据地址/字节/几何/dtype/摘要）；
+  // 预算不足/禁用时回退到调用侧池上传（pool 为 lpool_ → 层窗口复用）。
+  return cached_weight(name, rows, cols, what, need_f32, true, pool);
 }
 
 float* FastForward::load_f32_vec(const std::string& name, std::uint64_t n, DevPool& pool,
@@ -865,8 +1072,8 @@ float* FastForward::load_f32_vec(const std::string& name, std::uint64_t n, DevPo
                 name + " got=" + std::to_string(h.rows * h.cols) + " expected=" +
                     std::to_string(n));
   }
-  DevWeight w = upload(h, pool, what, name);
-  return const_cast<float*>(ensure_f32(w, pool, what));
+  DevWeight w = cached_weight(name, h.rows, h.cols, what, true, true, pool);
+  return const_cast<float*>(w.f32);
 }
 
 const float* FastForward::ensure_f32(DevWeight& w, DevPool& pool, const char* what) {
@@ -881,10 +1088,11 @@ const float* FastForward::ensure_f32(DevWeight& w, DevPool& pool, const char* wh
   return d;
 }
 
-// ---- M4-2 跨调用全局权重缓存（lm_head / output_hc_* / 可选 token_embd 整表）----
+// ---- M4-2/M6-3 跨调用权重缓存（全局权重 + 非专家层权重）----
 
 DevWeight FastForward::cached_weight(const std::string& name, std::uint64_t rows,
-                                     std::uint64_t cols, const char* what, bool need_f32) {
+                                     std::uint64_t cols, const char* what, bool need_f32,
+                                     bool is_layer, DevPool& pool) {
   HostWeight h = src_.get(name);
   if (!h.valid()) {
     throw Error(Error::Code::Contract, std::string("gpu_model: missing weight ") + what, name);
@@ -925,68 +1133,97 @@ DevWeight FastForward::cached_weight(const std::string& name, std::uint64_t rows
   }
 
   const int dev = current_cuda_device();
-  WeightCache& wc = weight_cache();
-  weight_cache_sync_device(wc, dev);
+  const std::size_t budget = weight_cache_budget_bytes();
   const std::uint64_t digest = host_weight_digest(h.data, h.n_bytes);
-  const char* role = to_f32 ? "f32" : "native";
+  const char* role = is_layer ? (to_f32 ? "layer-f32" : "layer-native")
+                              : (to_f32 ? "f32" : "native");
   const std::string key = make_weight_key(dev, table_, name, h, role, digest);
-  WeightCacheEntry* ent = nullptr;
-  if (dev >= 0 && weight_cache_lookup(wc, key, epoch_, ent)) {
-    ++weight_hits_;
-    weight_saved_bytes_ += ent->source_bytes;
-    return ent->w;
-  }
 
-  if (dev < 0 || !weight_cache_make_room(wc, cache_bytes, epoch_)) {
-    // 预算不足/无设备：回退到当次调用上传（语义同上）。
-    DevWeight fb = upload(h, ppool_, what, name);
-    if (need_f32) ensure_f32(fb, ppool_, what);
-    return fb;
-  }
-
-  void* alloc = nullptr;
-  ck(cudaMalloc(&alloc, cache_bytes), what);
-  DevWeight w;
-  w.rows = rows;
-  w.cols = cols;
-  try {
-    if (!to_f32) {
-      h2d(alloc, h.data, cache_bytes, what);
-      if (h.dtype == DType::F32) {
-        w.f32 = static_cast<float*>(alloc);
-        w.dtype = DType::F32;
-      } else {
-        w.raw = alloc;
-        w.dtype = h.dtype;
-      }
-    } else if (h.dtype == DType::F32) {
-      h2d(alloc, h.data, cache_bytes, what);
-      w.f32 = static_cast<float*>(alloc);
-      w.dtype = DType::F32;
+  WeightCache& wc = weight_cache();
+  {
+    std::lock_guard<std::recursive_mutex> lk(wc.mu);
+    if (dev < 0 || budget == 0) {
+      wc.misses += 1;
+      if (is_layer) wc.layer_misses += 1;
+      wc.fallbacks += 1;
+      wc.fallback_bytes += h.n_bytes;
+      weight_misses_ += 1;
+      if (is_layer) layer_misses_ += 1;
     } else {
-      float* dst = static_cast<float*>(alloc);
-      void* tmp = ppool_.alloc(h.n_bytes, what);
-      h2d(tmp, h.data, h.n_bytes, what);
-      if (h.dtype == DType::F16 || h.dtype == DType::BF16) {
-        if (h.dtype == DType::BF16) {
-          glue::cast_bf16_to_f32(static_cast<const std::uint16_t*>(tmp), dst,
-                                 static_cast<std::int64_t>(nelem), nullptr);
-        } else {
-          glue::cast_f16_to_f32(static_cast<const std::uint16_t*>(tmp), dst,
-                                static_cast<std::int64_t>(nelem), nullptr);
+      weight_cache_sync_device_locked(wc, dev);
+      WeightCacheEntry* hit = nullptr;
+      if (weight_cache_lookup_locked(wc, key, epoch_, is_layer, &hit)) {
+        pinned_entries_.push_back(hit);
+        ++weight_hits_;
+        weight_saved_bytes_ += hit->source_bytes;
+        if (is_layer) {
+          ++layer_weight_hits_;
+          layer_saved_bytes_ += hit->source_bytes;
         }
-      } else {
-        kernels::dequant_row(tmp, h.dtype, static_cast<std::int64_t>(nelem), dst, nullptr);
+        return hit->w;
       }
-      w.f32 = dst;
-      w.dtype = DType::F32;
+      WeightSlab* slab = nullptr;
+      std::size_t off = 0;
+      void* dst = nullptr;
+      if (weight_cache_alloc_locked(wc, cache_bytes, epoch_, budget, dev, &slab, &off, &dst)) {
+        DevWeight w;
+        w.rows = rows;
+        w.cols = cols;
+        try {
+          if (!to_f32) {
+            h2d(dst, h.data, cache_bytes, what);
+            if (h.dtype == DType::F32) {
+              w.f32 = static_cast<float*>(dst);
+              w.dtype = DType::F32;
+            } else {
+              w.raw = dst;
+              w.dtype = h.dtype;
+            }
+          } else if (h.dtype == DType::F32) {
+            h2d(dst, h.data, cache_bytes, what);
+            w.f32 = static_cast<float*>(dst);
+            w.dtype = DType::F32;
+          } else {
+            float* dst32 = static_cast<float*>(dst);
+            void* tmp = pool.alloc(h.n_bytes, what);
+            h2d(tmp, h.data, h.n_bytes, what);
+            if (h.dtype == DType::F16 || h.dtype == DType::BF16) {
+              if (h.dtype == DType::BF16) {
+                glue::cast_bf16_to_f32(static_cast<const std::uint16_t*>(tmp), dst32,
+                                       static_cast<std::int64_t>(nelem), nullptr);
+              } else {
+                glue::cast_f16_to_f32(static_cast<const std::uint16_t*>(tmp), dst32,
+                                      static_cast<std::int64_t>(nelem), nullptr);
+              }
+            } else {
+              kernels::dequant_row(tmp, h.dtype, static_cast<std::int64_t>(nelem), dst32, nullptr);
+            }
+            w.f32 = dst32;
+            w.dtype = DType::F32;
+          }
+        } catch (...) {
+          weight_cache_slot_rollback_locked(wc, slab, off, current_cuda_device());
+          throw;
+        }
+        WeightCacheEntry* ent = weight_cache_insert_locked(wc, key, w, cache_bytes, h.n_bytes,
+                                                            is_layer, epoch_, slab, off);
+        pinned_entries_.push_back(ent);
+        weight_misses_ += 1;
+        if (is_layer) layer_misses_ += 1;
+        return w;
+      }
+      // 预算不足/无可驱逐条目：回退到当次调用池上传（语义同上）。
+      wc.misses += 1;
+      if (is_layer) wc.layer_misses += 1;
+      wc.fallbacks += 1;
+      wc.fallback_bytes += h.n_bytes;
+      weight_misses_ += 1;
+      if (is_layer) layer_misses_ += 1;
     }
-  } catch (...) {
-    cudaFree(alloc);
-    throw;
   }
-  weight_cache_add(wc, key, alloc, w, cache_bytes, h.n_bytes, epoch_);
-  return w;
+  DevWeight fb = upload(h, pool, what, name);
+  if (need_f32) ensure_f32(fb, pool, what);
+  return fb;
 }
 
 const float* FastForward::cached_f32_vec(const std::string& name, std::uint64_t n,
@@ -1003,7 +1240,7 @@ const float* FastForward::cached_f32_vec(const std::string& name, std::uint64_t 
                 name + " got=" + std::to_string(h.rows * h.cols) + " expected=" +
                     std::to_string(n));
   }
-  DevWeight w = cached_weight(name, h.rows, h.cols, what, true);
+  DevWeight w = cached_weight(name, h.rows, h.cols, what, true, false, ppool_);
   return w.f32;
 }
 
@@ -1070,7 +1307,7 @@ const void* FastForward::expert_slice(const RawExps& r, std::uint64_t e,
 
 void FastForward::init_embedding_fullcache(const std::string& name, std::uint64_t hidden,
                                            float* row_f32) {
-  DevWeight w = cached_weight(name, g_.vocab, hidden, "token_embd", false);
+  DevWeight w = cached_weight(name, g_.vocab, hidden, "token_embd", false, false, ppool_);
   const std::size_t rb =
       w.raw != nullptr ? row_bytes_or_throw(w.dtype, hidden, "token_embd", name) : 0;
   for (std::size_t t = 0; t < tokens_.size(); ++t) {
@@ -1914,9 +2151,9 @@ void FastForward::run_layer(std::uint32_t l) {
   const float* nm_a = load_f32_vec(layer_hc_name(prefix, "attn", "norm"), width, lpool_,
                                    "hc_attn_norm.weight", true);
   DevWeight up_a_w = load_weight(layer_hc_name(prefix, "attn", "up"), width, lowrank, lpool_,
-                                 "hc_attn_up.weight");
+                                 "hc_attn_up.weight", true);
   DevWeight di_a_w = load_weight(layer_hc_name(prefix, "attn", "down_inject"), lowrank + streams,
-                                 width, lpool_, "hc_attn_down_inject.weight");
+                                 width, lpool_, "hc_attn_down_inject.weight", true);
   const float* up_a = ensure_f32(up_a_w, lpool_, "hc_attn_up.weight");
   const float* di_a = ensure_f32(di_a_w, lpool_, "hc_attn_down_inject.weight");
   const float* inj_a = di_a + static_cast<std::size_t>(lowrank) * width;
@@ -1924,9 +2161,9 @@ void FastForward::run_layer(std::uint32_t l) {
   const float* nm_f = load_f32_vec(layer_hc_name(prefix, "ffn", "norm"), width, lpool_,
                                    "hc_ffn_norm.weight", true);
   DevWeight up_f_w = load_weight(layer_hc_name(prefix, "ffn", "up"), width, lowrank, lpool_,
-                                 "hc_ffn_up.weight");
+                                 "hc_ffn_up.weight", true);
   DevWeight di_f_w = load_weight(layer_hc_name(prefix, "ffn", "down_inject"), lowrank + streams,
-                                 width, lpool_, "hc_ffn_down_inject.weight");
+                                 width, lpool_, "hc_ffn_down_inject.weight", true);
   const float* up_f = ensure_f32(up_f_w, lpool_, "hc_ffn_up.weight");
   const float* di_f = ensure_f32(di_f_w, lpool_, "hc_ffn_down_inject.weight");
   const float* inj_f = di_f + static_cast<std::size_t>(lowrank) * width;
@@ -2033,7 +2270,7 @@ void FastForward::finish() {
   if (logits_ != nullptr) {
     const std::string lm_name = adapter_->tensor_name(p_, 0, arch::TensorRole::LmHead);
     const std::size_t lm_hits_before = weight_hits_;
-    DevWeight lm = cached_weight(lm_name, g_.vocab, hidden, "lm_head", false);
+    DevWeight lm = cached_weight(lm_name, g_.vocab, hidden, "lm_head", false, false, ppool_);
     if (weight_hits_ > lm_hits_before) lm_head_hit_ = true;
     float* d_logits =
         static_cast<float*>(ppool_.alloc(static_cast<std::size_t>(g_.vocab) * sizeof(float), "logits"));
@@ -2060,6 +2297,7 @@ void FastForward::run() {
   breakdown_ = std::getenv("PT10_GPU_BREAKDOWN") != nullptr;
   stats_ = std::getenv("PT10_GPU_STATS") != nullptr;
   epoch_ = ++g_call_epoch;
+  cache_t0_info_ = gpu_weight_cache_info();
 
   const std::uint32_t hidden = g_.hidden;
   const std::uint32_t hcw = g_.hc_width;
@@ -2092,8 +2330,15 @@ void FastForward::run() {
     state_cache_commit();
     if (stats_) {
       const StateCache& sc = state_cache();
-      const WeightCache& wc = weight_cache();
       const EmbdRowCache& ec = embd_row_cache();
+      const GpuWeightCacheInfo ci = gpu_weight_cache_info();
+      auto delta = [](std::size_t now, std::size_t before) {
+        return now >= before ? now - before : 0;
+      };
+      const std::size_t evicted_delta = delta(ci.evictions, cache_t0_info_.evictions);
+      const std::size_t evicted_bytes_delta = delta(ci.evicted_bytes, cache_t0_info_.evicted_bytes);
+      const std::size_t fallback_delta = delta(ci.fallbacks, cache_t0_info_.fallbacks);
+      const std::size_t fallback_bytes_delta = delta(ci.fallback_bytes, cache_t0_info_.fallback_bytes);
       const double layers_ms =
           std::chrono::duration<double, std::milli>(t_final - run_t0_).count();
       const double final_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_final).count();
@@ -2108,15 +2353,26 @@ void FastForward::run() {
                    "output_hc_hits=%zu token_embd_mode=%s embd_row_hits=%zu "
                    "weight_cache=%.1f MB state_cache_hit=%d state_upload=%.1f MB "
                    "state_writeback=%.1f MB state_saved=%.1f MB state_cache=%.1f MB "
-                   "weight_cache_total_hits=%zu embd_row_total_hits=%zu\n",
+                   "weight_cache_total_hits=%zu embd_row_total_hits=%zu "
+                   "weight_misses=%zu layer_weight_hits=%zu layer_misses=%zu "
+                   "layer_bytes_saved=%.1f MB layer_cache=%.1f MB cache_device=%.1f MB "
+                   "cache_budget=%.1f MB evicted_entries=%zu evicted_bytes=%.1f MB "
+                   "fallbacks=%zu fallback_bytes=%.1f MB\n",
                    weight_hits_, static_cast<double>(weight_saved_bytes_) / 1048576.0,
                    lm_head_hit_ ? 1 : 0, output_hc_hits_,
                    embd_full_cache_ ? "full" : "row", embd_row_hits_,
-                   static_cast<double>(wc.total_bytes) / 1048576.0, state_cache_hit_ ? 1 : 0,
+                   static_cast<double>(ci.entry_bytes) / 1048576.0, state_cache_hit_ ? 1 : 0,
                    static_cast<double>(state_upload_bytes_) / 1048576.0,
                    static_cast<double>(state_writeback_bytes_) / 1048576.0,
                    static_cast<double>(state_cache_saved_bytes_) / 1048576.0,
-                   static_cast<double>(sc.device_bytes) / 1048576.0, weight_hits_, ec.hits);
+                   static_cast<double>(sc.device_bytes) / 1048576.0, ci.hits, ec.hits,
+                   weight_misses_, layer_weight_hits_, layer_misses_,
+                   static_cast<double>(layer_saved_bytes_) / 1048576.0,
+                   static_cast<double>(ci.layer_entry_bytes) / 1048576.0,
+                   static_cast<double>(ci.slab_bytes) / 1048576.0,
+                   static_cast<double>(ci.budget_bytes) / 1048576.0, evicted_delta,
+                   static_cast<double>(evicted_bytes_delta) / 1048576.0, fallback_delta,
+                   static_cast<double>(fallback_bytes_delta) / 1048576.0);
       if (ple_on_) {
         const pt10::ple::gpu::PleGpuStagingStats pst = pt10::ple::gpu::ple_gpu_staging_stats();
         std::fprintf(stderr,
@@ -2145,6 +2401,37 @@ void FastForward::run() {
 }
 
 }  // namespace
+
+GpuWeightCacheInfo gpu_weight_cache_info() {
+  WeightCache& c = weight_cache();
+  std::lock_guard<std::recursive_mutex> lk(c.mu);
+  GpuWeightCacheInfo info;
+  info.hits = c.hits;
+  info.misses = c.misses;
+  info.layer_hits = c.layer_hits;
+  info.layer_misses = c.layer_misses;
+  info.bytes_saved = c.bytes_saved;
+  info.layer_bytes_saved = c.layer_bytes_saved;
+  info.evictions = c.evictions;
+  info.evicted_bytes = c.evicted_bytes;
+  info.fallbacks = c.fallbacks;
+  info.fallback_bytes = c.fallback_bytes;
+  info.entry_bytes = c.entry_bytes;
+  info.layer_entry_bytes = c.layer_entry_bytes;
+  info.slab_bytes = c.slab_bytes;
+  info.budget_bytes = weight_cache_budget_bytes();
+  info.entry_count = c.entries.size();
+  return info;
+}
+
+void gpu_weight_cache_reset_stats() {
+  WeightCache& c = weight_cache();
+  std::lock_guard<std::recursive_mutex> lk(c.mu);
+  c.hits = c.misses = c.layer_hits = c.layer_misses = 0;
+  c.bytes_saved = c.layer_bytes_saved = 0;
+  c.evictions = c.evicted_bytes = 0;
+  c.fallbacks = c.fallback_bytes = 0;
+}
 
 void gpu_forward_hc_fast(const GpuModelGeom& g, const arch::Profile& p, const WeightTable& w,
                          const std::vector<int>& tokens, GpuModelState& st,

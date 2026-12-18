@@ -11,6 +11,8 @@
 //     top-10，与 golden top-10 元素的 abs diff。
 //   * 重门默认 SKIP（rc=77），不进常规 ctest（需要 PT10_REAL_WEIGHTS=1 + bundle 存在）。
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <cmath>
 #include <chrono>
@@ -30,6 +32,7 @@
 #include "pt10/arch.hpp"
 #include "pt10/types.hpp"
 
+#include "gpu_dev.hpp"
 #include "gpu_model.hpp"
 #include "gpu_ple.hpp"
 #include "model.hpp"
@@ -459,6 +462,7 @@ void test_synthetic_multistep() {
 double max_abs_diff(const std::vector<float>& a, const std::vector<float>& b);
 
 void test_synthetic_ple() {
+  const int fail_before = g_fail;
   std::printf("[synthetic-ple] GPU PLE opt-in 多步状态 + CPU(PLE) 对拍\n");
   arch::Profile p = default_synthetic_profile(arch::ModelKind::Qwen4ExpMoE);
   p.hc_count = 4;
@@ -488,7 +492,10 @@ void test_synthetic_ple() {
   const auto constants = pt10::ple::ple_qwen4exp_ngram_constants(p.vocab, 3, 8, 0);
   CHECK(constants.rows > 0 && constants.heads() == 16, "synthetic PLE constants heads=16 rows>0");
   const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path();
-  const std::filesystem::path table_path = tmp_dir / "pt10_test_gpu_model_ple_table.gguf";
+  // M6-3：临时表名带 PID，避免并行/重复进程互相覆盖。
+  const std::filesystem::path table_path =
+      tmp_dir / ("pt10_test_gpu_model_ple_table_" + std::to_string(static_cast<long>(::getpid())) +
+                 ".gguf");
   ple_write_synth_table(table_path.string(), constants.rows, kTableCols);
   env.set("PT10_GPU_PLE_GGUF", table_path.string());
   pt10::ple::PleTable ple_table = pt10::ple::PleTable::open_mmap(table_path.string());
@@ -650,7 +657,11 @@ void test_synthetic_ple() {
 
   std::error_code ec;
   std::filesystem::remove(table_path, ec);
-  std::printf("[synthetic-ple] PASS\n");
+  if (g_fail == fail_before) {
+    std::printf("[synthetic-ple] PASS\n");
+  } else {
+    std::printf("[synthetic-ple] FAILED (%d new failures)\n", g_fail - fail_before);
+  }
 }
 
 double max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
@@ -660,6 +671,208 @@ double max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
     m = std::max(m, static_cast<double>(std::fabs(a[i] - b[i])));
   }
   return m;
+}
+
+// ---------------------------------------------------------------------------
+// M6-3（T-24）：非专家层权重跨调用缓存；外部修改摘要失效、几何/表切换、
+// 小预算回退与逐出；全部与关闭缓存（PT10_GPU_LAYER_CACHE_MB=0）的结果对拍。
+// ---------------------------------------------------------------------------
+class EditableSyntheticWeights final : public WeightTable {
+ public:
+  EditableSyntheticWeights(std::uint64_t seed, const arch::Profile& p,
+                           const arch::ArchAdapter& adapter)
+      : base_(seed, p, adapter) {}
+  const Matrix* find(std::string_view tensor_name) const override {
+    return base_.find(tensor_name);
+  }
+  Matrix* mutable_find(std::string_view tensor_name) {
+    return const_cast<Matrix*>(base_.find(tensor_name));
+  }
+
+ private:
+  SyntheticWeights base_;
+};
+
+void run_synth_once(const arch::Profile& p, const GpuModelGeom& g, const WeightTable& w,
+                    const std::vector<int>& toks1, const std::vector<int>* toks2,
+                    std::vector<float>& out_h, std::vector<float>& out_l) {
+  GpuModelState st;
+  init_synth_state(p, g, st);
+  out_h.clear();
+  out_l.clear();
+  gpu_forward_hc(g, p, w, toks1, st, &out_h, &out_l);
+  if (toks2 != nullptr) gpu_forward_hc(g, p, w, *toks2, st, &out_h, &out_l);
+}
+
+void test_synthetic_weight_cache() {
+  std::printf("[synthetic-wcache] 层权重跨调用缓存：命中/失效/小预算回退/逐出\n");
+  arch::Profile p = default_synthetic_profile(arch::ModelKind::Qwen4ExpMoE);
+  p.hc_count = 4;
+  p.hc_lowrank = p.hidden / 8;
+  if (!p.has_hc()) {
+    std::printf("[synthetic-wcache] SKIP: 合成 Profile 无 HC\n");
+    return;
+  }
+  const GpuModelGeom g = gpu_model_geom(p);
+  auto adapter = arch::create_adapter(p.kind);
+  EnvGuard env;
+  env.save("PT10_GPU_LAYER_CACHE_MB");
+
+  EditableSyntheticWeights weights(41, p, *adapter);
+
+  // (a) 关闭缓存（预算 0）的参考：{1,2,3} 一次。
+  env.set("PT10_GPU_LAYER_CACHE_MB", "0");
+  gpu_weight_cache_reset_stats();
+  std::vector<float> h_ref, l_ref;
+  run_synth_once(p, g, weights, {1, 2, 3}, nullptr, h_ref, l_ref);
+  const GpuWeightCacheInfo off = gpu_weight_cache_info();
+  std::printf("[synthetic-wcache] disabled: hits=%zu misses=%zu fallbacks=%zu\n", off.hits,
+              off.misses, off.fallbacks);
+  CHECK(off.hits == 0 && off.fallbacks > 0,
+        "wcache disabled run: hits=%zu fallbacks=%zu", off.hits, off.fallbacks);
+
+  // (b) 默认预算：{1,2} 后 {3}；首调层权重全部 miss，次调命中。
+  env.unset("PT10_GPU_LAYER_CACHE_MB");
+  gpu_weight_cache_reset_stats();
+  GpuModelState s_on;
+  init_synth_state(p, g, s_on);
+  std::vector<float> h_step, l_step;
+  gpu_forward_hc(g, p, weights, {1, 2}, s_on, &h_step, &l_step);
+  const GpuWeightCacheInfo c1 = gpu_weight_cache_info();
+  gpu_forward_hc(g, p, weights, {3}, s_on, &h_step, &l_step);
+  const GpuWeightCacheInfo c2 = gpu_weight_cache_info();
+  const double d_l = max_abs_diff(l_step, l_ref);
+  const double d_h = max_abs_diff(h_step, h_ref);
+  std::printf("[synthetic-wcache] default: first(layer_hits=%zu layer_misses=%zu) "
+              "second(layer_hits=%zu layer_misses_add=%zu layer_saved=%.1f MB "
+              "layer_cache=%.1f MB cache_device=%.1f MB entries=%zu) diff logits=%.3e hidden=%.3e\n",
+              c1.layer_hits, c1.layer_misses, c2.layer_hits - c1.layer_hits,
+              c2.layer_misses - c1.layer_misses,
+              static_cast<double>(c2.layer_bytes_saved - c1.layer_bytes_saved) / 1048576.0,
+              static_cast<double>(c2.layer_entry_bytes) / 1048576.0,
+              static_cast<double>(c2.slab_bytes) / 1048576.0, c2.entry_count, d_l, d_h);
+  CHECK(c1.layer_misses > 0 && c1.layer_hits == 0, "wcache first call: layer_hits=%zu misses=%zu",
+        c1.layer_hits, c1.layer_misses);
+  CHECK(c2.layer_hits > c1.layer_hits, "wcache second call no layer hits: %zu vs %zu",
+        c2.layer_hits, c1.layer_hits);
+  CHECK(c2.layer_bytes_saved > c1.layer_bytes_saved, "wcache second call no bytes_saved");
+  CHECK(c2.layer_entry_bytes > 0 && c2.layer_entry_bytes <= c2.entry_bytes,
+        "wcache layer bytes=%zu entry_bytes=%zu", c2.layer_entry_bytes, c2.entry_bytes);
+  CHECK(c2.slab_bytes >= c2.entry_bytes && c2.slab_bytes <= c2.budget_bytes,
+        "wcache slab=%zu entry=%zu budget=%zu", c2.slab_bytes, c2.entry_bytes,
+        c2.budget_bytes);
+  CHECK(c2.budget_bytes == (4096ull << 20), "wcache default budget=%zu", c2.budget_bytes);
+  CHECK(d_l <= 1e-5 && d_h <= 1e-5, "wcache cached vs disabled diverge: logits=%.3e hidden=%.3e",
+        d_l, d_h);
+
+  // (c) 外部修改层权重首元素：摘要变化→该张量 miss 并重传，输出与关闭缓存一致。
+  const std::string mod_name =
+      adapter->tensor_name(p, 0, g.layer_full[0] ? arch::TensorRole::AttnQ
+                                                 : arch::TensorRole::GdnQkv);
+  Matrix* mod_m = weights.mutable_find(mod_name);
+  CHECK(mod_m != nullptr && !mod_m->data.empty(), "wcache edit target missing: %s",
+        mod_name.c_str());
+  if (mod_m != nullptr && !mod_m->data.empty()) mod_m->data[0] += 0.5f;
+  env.unset("PT10_GPU_LAYER_CACHE_MB");
+  gpu_weight_cache_reset_stats();
+  std::vector<float> h_mod, l_mod;
+  run_synth_once(p, g, weights, {1, 2, 3}, nullptr, h_mod, l_mod);
+  const GpuWeightCacheInfo cm = gpu_weight_cache_info();
+  env.set("PT10_GPU_LAYER_CACHE_MB", "0");
+  std::vector<float> h_mod_ref, l_mod_ref;
+  run_synth_once(p, g, weights, {1, 2, 3}, nullptr, h_mod_ref, l_mod_ref);
+  const double mod_l = max_abs_diff(l_mod, l_mod_ref);
+  const double mod_h = max_abs_diff(h_mod, h_mod_ref);
+  const double mod_edit = max_abs_diff(l_mod_ref, l_ref);
+  std::printf("[synthetic-wcache] external-edit: layer_hits=%zu layer_misses=%zu "
+              "edit_effect=%.3e cached_vs_disabled logits=%.3e hidden=%.3e\n",
+              cm.layer_hits, cm.layer_misses, mod_edit, mod_l, mod_h);
+  CHECK(cm.layer_misses > 0 && cm.layer_hits > 0,
+        "wcache external edit: layer_hits=%zu misses=%zu", cm.layer_hits, cm.layer_misses);
+  CHECK(mod_l <= 1e-5 && mod_h <= 1e-5,
+        "wcache external edit cached vs disabled: logits=%.3e hidden=%.3e", mod_l, mod_h);
+  CHECK(mod_edit > 1e-5, "wcache external edit had no effect: %.3e", mod_edit);
+
+  // (d) 几何/表切换：不同 hc_count + 不同 seed 的表 → 全部 miss 且与关闭缓存一致。
+  arch::Profile p2 = default_synthetic_profile(arch::ModelKind::Qwen4ExpMoE);
+  p2.hc_count = 2;
+  p2.hc_lowrank = p2.hidden / 8;
+  if (p2.has_hc()) {
+    const GpuModelGeom g2 = gpu_model_geom(p2);
+    SyntheticWeights w2(43, p2, *adapter);
+    env.unset("PT10_GPU_LAYER_CACHE_MB");
+    gpu_weight_cache_reset_stats();
+    std::vector<float> h2, l2;
+    run_synth_once(p2, g2, w2, {1, 2, 3}, nullptr, h2, l2);
+    const GpuWeightCacheInfo cg = gpu_weight_cache_info();
+    env.set("PT10_GPU_LAYER_CACHE_MB", "0");
+    std::vector<float> h2r, l2r;
+    run_synth_once(p2, g2, w2, {1, 2, 3}, nullptr, h2r, l2r);
+    const double gl = max_abs_diff(l2, l2r);
+    const double gh = max_abs_diff(h2, h2r);
+    std::printf("[synthetic-wcache] geom/table-switch: layer_hits=%zu layer_misses=%zu "
+                "diff logits=%.3e hidden=%.3e\n",
+                cg.layer_hits, cg.layer_misses, gl, gh);
+    CHECK(cg.layer_hits == 0 && cg.layer_misses > 0,
+          "wcache geom switch: layer_hits=%zu misses=%zu", cg.layer_hits, cg.layer_misses);
+    CHECK(gl <= 1e-5 && gh <= 1e-5, "wcache geom switch diverge: logits=%.3e hidden=%.3e", gl,
+          gh);
+  }
+
+  // (e) 小预算回退：0.02 MiB → 部分缓存 + 大量回退，数值与关闭缓存一致（含多步）。
+  SyntheticWeights w3(47, p, *adapter);
+  const std::vector<int> toks1 = {1, 2};
+  const std::vector<int> toks2 = {3};
+  env.set("PT10_GPU_LAYER_CACHE_MB", "0.02");
+  gpu_weight_cache_reset_stats();
+  std::vector<float> h3, l3;
+  run_synth_once(p, g, w3, toks1, &toks2, h3, l3);
+  const GpuWeightCacheInfo cs = gpu_weight_cache_info();
+  env.set("PT10_GPU_LAYER_CACHE_MB", "0");
+  std::vector<float> h3r, l3r;
+  run_synth_once(p, g, w3, toks1, &toks2, h3r, l3r);
+  const double sl = max_abs_diff(l3, l3r);
+  const double sh = max_abs_diff(h3, h3r);
+  std::printf("[synthetic-wcache] small-budget(0.02MiB): fallbacks=%zu fallback_bytes=%zu "
+              "slab=%zu budget=%zu layer_cache=%zu diff logits=%.3e hidden=%.3e\n",
+              cs.fallbacks, cs.fallback_bytes, cs.slab_bytes, cs.budget_bytes,
+              cs.layer_entry_bytes, sl, sh);
+  CHECK(cs.budget_bytes == static_cast<std::size_t>(0.02 * 1048576.0),
+        "wcache small budget=%zu", cs.budget_bytes);
+  CHECK(cs.fallbacks > 0 && cs.fallback_bytes > 0,
+        "wcache small budget did not fallback: fallbacks=%zu", cs.fallbacks);
+  CHECK(cs.slab_bytes <= cs.budget_bytes, "wcache small budget exceeded: slab=%zu budget=%zu",
+        cs.slab_bytes, cs.budget_bytes);
+  CHECK(sl <= 1e-5 && sh <= 1e-5,
+        "wcache small budget diverge: logits=%.3e hidden=%.3e", sl, sh);
+
+  // (f) 小预算驱逐：0.1 MiB 下先缓存表 A，再跑同几何新表 B → 驱逐 A 的旧条目。
+  env.set("PT10_GPU_LAYER_CACHE_MB", "0.1");
+  SyntheticWeights wa(53, p, *adapter);
+  std::vector<float> ha, la;
+  run_synth_once(p, g, wa, {1, 2, 3}, nullptr, ha, la);
+  const GpuWeightCacheInfo ca = gpu_weight_cache_info();
+  gpu_weight_cache_reset_stats();
+  SyntheticWeights wb(59, p, *adapter);
+  std::vector<float> hb, lb;
+  run_synth_once(p, g, wb, {1, 2, 3}, nullptr, hb, lb);
+  const GpuWeightCacheInfo cb = gpu_weight_cache_info();
+  env.set("PT10_GPU_LAYER_CACHE_MB", "0");
+  std::vector<float> hbr, lbr;
+  run_synth_once(p, g, wb, {1, 2, 3}, nullptr, hbr, lbr);
+  const double bl = max_abs_diff(lb, lbr);
+  const double bh = max_abs_diff(hb, hbr);
+  std::printf("[synthetic-wcache] eviction(0.1MiB): A cache=%zu B evicted_entries=%zu "
+              "evicted_bytes=%zu fallbacks=%zu layer_hits=%zu diff logits=%.3e hidden=%.3e\n",
+              ca.layer_entry_bytes, cb.evictions, cb.evicted_bytes, cb.fallbacks, cb.layer_hits,
+              bl, bh);
+  CHECK(ca.layer_entry_bytes > 0, "wcache eviction setup cached nothing");
+  CHECK(cb.evictions > 0 && cb.evicted_bytes > 0,
+        "wcache small budget replacement did not evict: evictions=%zu", cb.evictions);
+  CHECK(cb.layer_hits == 0, "wcache new table should not hit: layer_hits=%zu", cb.layer_hits);
+  CHECK(cb.slab_bytes <= cb.budget_bytes, "wcache eviction slab=%zu budget=%zu", cb.slab_bytes,
+        cb.budget_bytes);
+  CHECK(bl <= 1e-5 && bh <= 1e-5, "wcache eviction diverge: logits=%.3e hidden=%.3e", bl, bh);
 }
 
 // 隐藏 lm_head 的权重视图：用于强制 finish() 失败，验证 position/host 状态回滚。
@@ -1326,6 +1539,7 @@ int main() {
   test_synthetic_structure();
   test_synthetic_multistep();
   test_synthetic_ple();
+  test_synthetic_weight_cache();
   test_synthetic_qsa_sparse();
   test_synthetic_dense_ffn();
   test_synthetic_state_cache_edges();
