@@ -6,6 +6,11 @@ add_library(pt10_ple STATIC
   ple_gpu.cu
 )
 target_link_libraries(pt10_ple PUBLIC pt10_api)
+# ple_table.cpp 的 open_from_bundle 依赖 pt10_gguf 的 GgufBundle 符号；显式声明依赖顺序，
+# 供 pt10_model 等下游静态库正确链接（M4-5）。
+if(TARGET pt10_gguf)
+  target_link_libraries(pt10_ple PUBLIC pt10_gguf)
+endif()
 target_include_directories(pt10_ple PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(pt10_ple PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>

@@ -5,7 +5,9 @@
 // 多流残差栈（hc_count * hidden）并读 hc_{attn,ffn}_* / output_hc_* 张量，符号见
 // hyper_connection.cpp；HC 张量缺失时抛 Error{Contract}，**绝不静默按单流残差算**。
 // has_hc() 为假（合成 Profile）才走单流残差路径。
-// PLE 本轮不接入（保留 layer_has_ple，前向不做 PLE 注入；也不读 ple.table_rows/cols）。
+// PLE 默认不接入（保留 layer_has_ple）；M4-5 起提供 additive 可选参考钩子：仅当构造时
+// 显式传入 PleTable 且 profile.has_ple()/layer_has_ple 为真时，在对应层 attention HC read
+// 前按 src/ple/ple_forward.hpp 语义注入（默认 nullptr 与既有行为逐位一致）。
 // 前向只读 Profile 与 ArchAdapter::tensor_name；不含按模型名 / architecture 字符串的分支。
 #include "model.hpp"
 
@@ -17,6 +19,8 @@
 #include <vector>
 
 #include "geom.hpp"
+#include "ple_forward.hpp"
+#include "pt10/ple.hpp"
 
 // GCC 14 的 -Wdangling-reference 在「返回引用的 helper 接收临时 string 参数」时误报；
 // 这里返回的引用指向 WeightTable 中稳定存储的 Matrix，与临时参数无关。
@@ -78,6 +82,20 @@ struct Geometry {
   std::vector<std::string> attn_norm_name;
   std::vector<std::string> ffn_norm_name;
   std::vector<std::string> dt_bias_name;
+
+  // M4-5 additive：CPU 参考的 PLE 钩子几何（默认关；仅传入 PleTable 时填充）。
+  struct PleLayerGeom {
+    std::uint32_t layer = 0;
+    std::uint32_t embed_dim = 0;
+    std::uint32_t heads = 0;
+    std::uint32_t taps = 0;
+    std::uint32_t dilation = 3;  ///< qwen4exp：history 长度 (taps-1)*dilation = 9
+    std::int32_t eos = -1;
+    std::uint32_t vocab = 0;
+    pt10::ple::PleNgramConstants constants;
+  };
+  bool ple_enabled = false;
+  std::vector<PleLayerGeom> ple_layers;
 };
 
 }  // namespace detail
@@ -542,8 +560,13 @@ void moe_step(const Geometry& g, const arch::Profile& p, const arch::ArchAdapter
 }  // namespace
 
 CpuReferenceModel::CpuReferenceModel(const arch::Profile& profile, const arch::ArchAdapter& adapter,
-                                     const WeightTable& weights)
-    : profile_(profile), adapter_(adapter), weights_(weights), geom_(std::make_shared<detail::Geometry>()) {
+                                     const WeightTable& weights,
+                                     const pt10::ple::PleTable* ple_table)
+    : profile_(profile),
+      adapter_(adapter),
+      weights_(weights),
+      ple_table_(ple_table),
+      geom_(std::make_shared<detail::Geometry>()) {
   if (profile.n_layers == 0 || profile.hidden == 0 || profile.vocab == 0) {
     throw Error(Error::Code::Contract, "model: profile has zero n_layers/hidden/vocab");
   }
@@ -649,6 +672,75 @@ CpuReferenceModel::CpuReferenceModel(const arch::Profile& profile, const arch::A
                   "layer=" + std::to_string(l));
     }
   }
+
+  // M4-5 additive：可选 PLE 参考钩子（默认 nullptr → 不启用，既有行为不变）。
+  if (profile.has_ple() && ple_table_ != nullptr && ple_table_->valid()) {
+    if (!g.hc) {
+      throw Error(Error::Code::Contract, "model: PLE reference requires the HC residual stack");
+    }
+    if (profile.ple.ngram_size < 2) {
+      throw Error(Error::Code::Contract, "model: PLE ngram_size < 2",
+                  std::to_string(profile.ple.ngram_size));
+    }
+    const std::uint32_t taps = profile.ple.conv_kernel;
+    if (taps == 0) throw Error(Error::Code::Contract, "model: PLE conv_kernel == 0");
+    const std::int32_t eos = profile.ple.eos_token_id;
+    if (eos < 0 || static_cast<std::uint32_t>(eos) >= profile.vocab) {
+      throw Error(Error::Code::Contract, "model: PLE eos_token_id invalid",
+                  std::to_string(eos));
+    }
+    if (profile.layer_has_ple.size() != profile.n_layers) {
+      throw Error(Error::Code::Contract, "model: layer_has_ple size != n_layers");
+    }
+    const std::uint64_t table_cols = ple_table_->columns();
+    if (table_cols == 0 || table_cols % 32 != 0) {
+      throw Error(Error::Code::Contract, "model: PLE table columns invalid",
+                  std::to_string(table_cols));
+    }
+    std::uint32_t ordinal = 0;
+    for (std::uint32_t l = 0; l < profile.n_layers; ++l) {
+      if (!profile.layer_has_ple[l]) continue;
+      const std::string key_name = adapter.tensor_name(profile, l, arch::TensorRole::PleRouting);
+      const Matrix* key = weights.find(key_name);
+      if (key == nullptr || !key->valid()) {
+        throw Error(Error::Code::Contract, "model: PLE reference missing key weight", key_name);
+      }
+      if (key->rows != g.hc_width) {
+        throw Error(Error::Code::Contract, "model: PLE key rows != hc_width",
+                    key_name + " rows=" + std::to_string(key->rows) +
+                        " expected=" + std::to_string(g.hc_width));
+      }
+      const std::uint64_t embed_dim = key->cols;
+      if (embed_dim == 0 || embed_dim % table_cols != 0) {
+        throw Error(Error::Code::Contract, "model: PLE embed_dim not divisible by table columns",
+                    std::to_string(embed_dim) + " vs " + std::to_string(table_cols));
+      }
+      const std::uint32_t heads = static_cast<std::uint32_t>(embed_dim / table_cols);
+      const std::uint32_t order = profile.ple.ngram_size;
+      if (heads == 0 || heads % (order - 1) != 0) {
+        throw Error(Error::Code::Contract, "model: PLE heads not divisible by ngram_size-1",
+                    "heads=" + std::to_string(heads) + " order=" + std::to_string(order));
+      }
+      Geometry::PleLayerGeom pg;
+      pg.layer = l;
+      pg.embed_dim = static_cast<std::uint32_t>(embed_dim);
+      pg.heads = heads;
+      pg.taps = taps;
+      pg.dilation = 3;
+      pg.eos = eos;
+      pg.vocab = profile.vocab;
+      pg.constants = pt10::ple::ple_qwen4exp_ngram_constants(profile.vocab, order,
+                                                              heads / (order - 1), ordinal);
+      if (pg.constants.rows != ple_table_->rows()) {
+        throw Error(Error::Code::Contract, "model: PLE n-gram constants rows != table rows",
+                    "derived=" + std::to_string(pg.constants.rows) + " table=" +
+                        std::to_string(ple_table_->rows()));
+      }
+      g.ple_layers.push_back(pg);
+      ++ordinal;
+    }
+    g.ple_enabled = !g.ple_layers.empty();
+  }
 }
 
 CpuReferenceModel::~CpuReferenceModel() = default;
@@ -666,6 +758,7 @@ void CpuReferenceModel::reset(Session& session) const {
   session.position = 0;
   session.gdn.assign(g.n_layers, Session::GdnLayerState{});
   session.full.assign(g.n_layers, Session::FullAttnState{});
+  session.ple = Session::PleState{};
   for (std::uint32_t l = 0; l < g.n_layers; ++l) {
     if (g.layer_full[l]) {
       session.full[l].keys.clear();
@@ -718,6 +811,49 @@ void CpuReferenceModel::forward(const std::vector<int>& tokens, std::uint32_t st
   const Matrix& tok_emb = need_matrix(weights_, g.tok_emb_name, g.hidden);
   if (tok_emb.rows != g.vocab) {
     throw Error(Error::Code::Contract, "model: token embedding rows != vocab");
+  }
+
+  // M4-5 additive：可选 PLE 参考钩子（默认关）。启用时初始化/校验 session.ple 状态：
+  // 新序列（start_pos==0 或未初始化）= sequence_start(EOS) + 全零 history。
+  const bool ple_on = g.ple_enabled && !g.ple_layers.empty();
+  const auto ple_index_of = [&](std::uint32_t layer) -> std::size_t {
+    for (std::size_t i = 0; i < g.ple_layers.size(); ++i) {
+      if (g.ple_layers[i].layer == layer) return i;
+    }
+    return static_cast<std::size_t>(-1);
+  };
+  if (ple_on) {
+    const std::size_t n_ple = g.ple_layers.size();
+    const bool new_seq = (start_pos == 0) || !session.ple.initialized;
+    if (new_seq) {
+      session.ple.layers.assign(n_ple, Session::PleLayerState{});
+      for (std::size_t i = 0; i < n_ple; ++i) {
+        const Geometry::PleLayerGeom& pg = g.ple_layers[i];
+        session.ple.layers[i].ngram_previous =
+            pt10::ple::PleNgramContext::sequence_start(pg.constants, pg.eos).previous;
+        const std::size_t hist_len = static_cast<std::size_t>(pg.taps - 1) * pg.dilation;
+        session.ple.layers[i].history.assign(hist_len * static_cast<std::size_t>(g.hc_width),
+                                             0.0f);
+      }
+      session.ple.initialized = true;
+    } else {
+      if (session.ple.layers.size() != n_ple) {
+        throw Error(Error::Code::Contract, "model: PLE state layer count mismatch",
+                    std::to_string(session.ple.layers.size()) + " vs " +
+                        std::to_string(n_ple));
+      }
+      for (std::size_t i = 0; i < n_ple; ++i) {
+        const Geometry::PleLayerGeom& pg = g.ple_layers[i];
+        const Session::PleLayerState& pst = session.ple.layers[i];
+        const std::size_t hist_len = static_cast<std::size_t>(pg.taps - 1) * pg.dilation;
+        if (pst.ngram_previous.size() != static_cast<std::size_t>(pg.constants.order - 1)) {
+          throw Error(Error::Code::Contract, "model: PLE ngram state size mismatch");
+        }
+        if (pst.history.size() != hist_len * static_cast<std::size_t>(g.hc_width)) {
+          throw Error(Error::Code::Contract, "model: PLE history state size mismatch");
+        }
+      }
+    }
   }
 
   // HC 读：down_inject 前 lowrank 行是 down、后 streams 行是 inject（ninfer-t10
@@ -785,6 +921,58 @@ void CpuReferenceModel::forward(const std::vector<int>& tokens, std::uint32_t st
       std::vector<float> inject;
       for (std::uint32_t l = 0; l < g.n_layers; ++l) {
         const std::string prefix = g.layer_prefix[l];
+        // M4-5 additive：可选 PLE 参考钩子，在 attention HC read 前向 4 流残差栈注入。
+        if (ple_on) {
+          const std::size_t pi = ple_index_of(l);
+          if (pi != static_cast<std::size_t>(-1)) {
+            const Geometry::PleLayerGeom& pg = g.ple_layers[pi];
+            Session::PleLayerState& pst = session.ple.layers[pi];
+            const std::uint64_t width = g.hc_width;
+            const std::string key_name =
+                adapter_.tensor_name(profile_, l, arch::TensorRole::PleRouting);
+            const std::string value_name =
+                adapter_.tensor_name(profile_, l, arch::TensorRole::PleDense);
+            const std::string norm_key_name =
+                adapter_.tensor_name(profile_, l, arch::TensorRole::PleKeyNorm);
+            const std::string norm_conv_name =
+                adapter_.tensor_name(profile_, l, arch::TensorRole::PleValueNorm);
+            const std::string conv_name =
+                adapter_.tensor_name(profile_, l, arch::TensorRole::PleConvW);
+            const std::string norm_query_name = prefix + "ple_norm_query.weight";
+            const Matrix& key_m = need_matrix(weights_, key_name, pg.embed_dim);
+            const Matrix& val_m = need_matrix(weights_, value_name, pg.embed_dim);
+            const Matrix& nk = need_matrix(weights_, norm_key_name, width);
+            const Matrix& nq = need_matrix(weights_, norm_query_name, width);
+            const Matrix& nc = need_matrix(weights_, norm_conv_name, width);
+            const Matrix& cv = need_matrix(weights_, conv_name, pg.taps);
+            if (key_m.rows != width || val_m.rows != g.hidden || nk.rows != 1 || nq.rows != 1 ||
+                nc.rows != 1 || cv.rows != width) {
+              throw Error(Error::Code::Contract, "model: PLE weight rows mismatch",
+                          "layer=" + std::to_string(l));
+            }
+            std::vector<std::uint64_t> ids(pg.heads);
+            pt10::ple::PleNgramContext ctx;
+            ctx.previous = pst.ngram_previous;
+            const std::int32_t tok = token;
+            pt10::ple::ple_ngram_row_ids(pg.constants, &tok, 1, pg.eos, pg.vocab, ctx,
+                                         ids.data());
+            std::vector<float> ple_emb(pg.embed_dim);
+            pt10::ple::ple_lookup_rows_f32_cpu(*ple_table_, ids.data(), ids.size(),
+                                              ple_emb.data());
+            pst.ngram_previous = ctx.previous;
+            pt10::ple::PleInjectWeightsF32 pw;
+            pw.key = key_m.data.data();
+            pw.value = val_m.data.data();
+            pw.norm_key = nk.data.data();
+            pw.norm_query = nq.data.data();
+            pw.norm_conv = nc.data.data();
+            pw.conv = cv.data.data();
+            pw.unit_offset = true;
+            pt10::ple::ple_block_cpu(stack.data(), ple_emb.data(), pw, g.hc_streams,
+                                     static_cast<std::uint32_t>(g.hidden), pg.embed_dim, pg.taps,
+                                     pg.dilation, 1.0e-6f, pst.history.data());
+          }
+        }
         hc_read(layer_hc_name(prefix, "attn", "norm"), layer_hc_name(prefix, "attn", "up"),
                 "", layer_hc_name(prefix, "attn", "down_inject"), stack, mixed, &inject);
         if (g.layer_full[l]) {

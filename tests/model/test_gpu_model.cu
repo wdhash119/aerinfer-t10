@@ -17,7 +17,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -27,7 +31,10 @@
 #include "pt10/types.hpp"
 
 #include "gpu_model.hpp"
+#include "gpu_ple.hpp"
 #include "model.hpp"
+#include "ple_forward.hpp"
+#include "pt10/ple.hpp"
 #include "real_weights.hpp"
 #include "gpu_ops.hpp"
 #include "geom.hpp"
@@ -64,6 +71,273 @@ std::vector<std::size_t> top_k(const std::vector<float>& v, int k) {
   idx.resize(static_cast<std::size_t>(k));
   return idx;
 }
+
+// ---------------------------------------------------------------------------
+// M4-5（T-14）PLE 辅助：环境变量守卫、合成表/权重、GgufWeightTable PLE 矩阵包装
+// ---------------------------------------------------------------------------
+
+struct EnvVarState {
+  std::string name;
+  bool had = false;
+  std::string value;
+};
+
+/// 保存/恢复环境变量（测试结束后不泄漏 PT10_GPU_PLE 等开关，避免影响后续默认全模门）。
+class EnvGuard {
+ public:
+  EnvGuard() = default;
+  ~EnvGuard() {
+    for (auto it = vars_.rbegin(); it != vars_.rend(); ++it) {
+      if (it->had) {
+        setenv(it->name.c_str(), it->value.c_str(), 1);
+      } else {
+        unsetenv(it->name.c_str());
+      }
+    }
+  }
+  EnvGuard(const EnvGuard&) = delete;
+  EnvGuard& operator=(const EnvGuard&) = delete;
+  void save(const std::string& name) {
+    for (const auto& v : vars_) {
+      if (v.name == name) return;
+    }
+    EnvVarState s;
+    s.name = name;
+    if (const char* e = std::getenv(name.c_str())) {
+      s.had = true;
+      s.value = e;
+    }
+    vars_.push_back(std::move(s));
+  }
+  void set(const char* name, const std::string& value) {
+    save(name);
+    setenv(name, value.c_str(), 1);
+  }
+  void unset(const char* name) {
+    save(name);
+    unsetenv(name);
+  }
+
+ private:
+  std::vector<EnvVarState> vars_;
+};
+
+bool env_flag_on(const char* name) {
+  const char* e = std::getenv(name);
+  return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+}
+
+/// 独立 F16 → F32（测试侧解码 PLE 权重原始字节用）。
+float test_f16_to_f32(std::uint16_t h) {
+  const std::uint32_t sign = (static_cast<std::uint32_t>(h & 0x8000u)) << 16;
+  const std::uint32_t exp = (h >> 10) & 0x1fu;
+  const std::uint32_t mant = h & 0x3ffu;
+  std::uint32_t bits = 0;
+  if (exp == 0) {
+    if (mant == 0) {
+      bits = sign;
+    } else {
+      const float v = std::ldexp(static_cast<float>(mant), -24);
+      return sign ? -v : v;
+    }
+  } else if (exp == 31) {
+    bits = sign | 0x7f800000u | (mant << 13);
+  } else {
+    bits = sign | ((exp + 112u) << 23) | (mant << 13);
+  }
+  float f = 0.0f;
+  std::memcpy(&f, &bits, 4);
+  return f;
+}
+
+std::vector<float> ple_synth_values(std::size_t n, std::uint64_t seed, float lo, float hi) {
+  std::vector<float> out(n);
+  std::uint32_t s = static_cast<std::uint32_t>(seed);
+  for (std::size_t i = 0; i < n; ++i) {
+    s = s * 1664525u + 1013904223u;
+    const float u = static_cast<float>((s >> 8) & 0xffffu) / 65535.0f;
+    out[i] = lo + (hi - lo) * u;
+  }
+  return out;
+}
+
+void ple_append_u32(std::vector<std::uint8_t>& v, std::uint32_t x) {
+  for (int i = 0; i < 4; ++i) v.push_back(static_cast<std::uint8_t>((x >> (8 * i)) & 0xff));
+}
+void ple_append_u64(std::vector<std::uint8_t>& v, std::uint64_t x) {
+  for (int i = 0; i < 8; ++i) v.push_back(static_cast<std::uint8_t>((x >> (8 * i)) & 0xff));
+}
+void ple_append_str(std::vector<std::uint8_t>& v, const std::string& s) {
+  ple_append_u64(v, s.size());
+  v.insert(v.end(), s.begin(), s.end());
+}
+std::uint16_t ple_f32_to_f16(float v) {
+  std::uint32_t bits = 0;
+  std::memcpy(&bits, &v, 4);
+  const std::uint32_t sign = (bits >> 16) & 0x8000u;
+  const std::int32_t exp = static_cast<std::int32_t>((bits >> 23) & 0xffu) - 127 + 15;
+  const std::uint32_t mant = bits & 0x7fffffu;
+  if (exp <= 0) return static_cast<std::uint16_t>(sign);
+  if (exp >= 31) return static_cast<std::uint16_t>(sign | 0x7c00u);
+  return static_cast<std::uint16_t>(sign | (static_cast<std::uint32_t>(exp) << 10) |
+                                    (mant >> 13));
+}
+
+/// 写一个最小 GGUF v3 合成 Q8_0 PLE 表（形状 [cols, rows]）。
+void ple_write_synth_table(const std::string& path, std::uint64_t rows, std::uint32_t cols) {
+  std::vector<std::uint8_t> h;
+  h.insert(h.end(), {'G', 'G', 'U', 'F'});
+  ple_append_u32(h, 3);
+  ple_append_u64(h, 1);
+  ple_append_u64(h, 3);
+  ple_append_str(h, "general.architecture");
+  ple_append_u32(h, 8);
+  ple_append_str(h, "qwen4exp");
+  ple_append_str(h, "general.name");
+  ple_append_u32(h, 8);
+  ple_append_str(h, "synthetic-ple-t14");
+  ple_append_str(h, "ple.ngram_size");
+  ple_append_u32(h, 4);
+  ple_append_u32(h, 3);
+  ple_append_str(h, "per_layer_token_embd.weight");
+  ple_append_u32(h, 2);
+  ple_append_u64(h, cols);
+  ple_append_u64(h, rows);
+  ple_append_u32(h, 8);  // Q8_0
+  ple_append_u64(h, 0);
+  while (h.size() % 32 != 0) h.push_back(0);
+  const std::size_t data_off = h.size();
+  const std::size_t row_bytes = static_cast<std::size_t>(cols) / 32 * 34;
+  h.resize(data_off + static_cast<std::size_t>(rows) * row_bytes);
+  std::uint8_t* base = h.data() + data_off;
+  for (std::uint64_t r = 0; r < rows; ++r) {
+    std::uint8_t* row = base + static_cast<std::size_t>(r) * row_bytes;
+    for (std::uint32_t b = 0; b < cols / 32; ++b) {
+      std::uint8_t* blk = row + static_cast<std::size_t>(b) * 34;
+      const float d = 0.01f * static_cast<float>((r + b) % 9 + 1);
+      const std::uint16_t d16 = ple_f32_to_f16(d);
+      blk[0] = static_cast<std::uint8_t>(d16 & 0xff);
+      blk[1] = static_cast<std::uint8_t>(d16 >> 8);
+      for (std::uint32_t i = 0; i < 32; ++i) {
+        const int q = static_cast<int>((r * 31 + b * 17 + i * 7) % 255) - 127;
+        blk[2 + i] = static_cast<std::uint8_t>(static_cast<std::int8_t>(q));
+      }
+    }
+  }
+  std::ofstream out(path, std::ios::binary);
+  out.write(reinterpret_cast<const char*>(h.data()), static_cast<std::streamsize>(h.size()));
+}
+
+/// 合成 PLE 权重表：SyntheticWeights 基础上给 PLE 层追加 ple_{key,value,norm_*,conv1d} F32 张量。
+class SyntheticPleWeights final : public WeightTable {
+ public:
+  SyntheticPleWeights(std::uint64_t seed, const arch::Profile& p, const arch::ArchAdapter& adapter,
+                      std::uint32_t table_cols)
+      : base_(seed, p, adapter) {
+    const std::uint64_t width = static_cast<std::uint64_t>(p.hc_count) * p.hidden;
+    const std::uint32_t order = p.ple.ngram_size;
+    const std::uint32_t heads = (order - 1) * 8;  // 测试常量 heads_per_ngram=8
+    const std::uint64_t embed_dim = static_cast<std::uint64_t>(heads) * table_cols;
+    const std::uint32_t taps = p.ple.conv_kernel;
+    std::uint64_t seed_i = 9000;
+    for (std::uint32_t l = 0; l < p.n_layers; ++l) {
+      if (l >= p.layer_has_ple.size() || !p.layer_has_ple[l]) continue;
+      const std::string prefix = layer_prefix_of_layer(p, adapter, l,
+                                                       layer_is_full_attn(p, l));
+      const std::string key_name = adapter.tensor_name(p, l, arch::TensorRole::PleRouting);
+      const std::string value_name = adapter.tensor_name(p, l, arch::TensorRole::PleDense);
+      const std::string norm_key_name = adapter.tensor_name(p, l, arch::TensorRole::PleKeyNorm);
+      const std::string norm_conv_name = adapter.tensor_name(p, l, arch::TensorRole::PleValueNorm);
+      const std::string conv_name = adapter.tensor_name(p, l, arch::TensorRole::PleConvW);
+      const std::string norm_query_name = prefix + "ple_norm_query.weight";
+      const auto add = [&](const std::string& name, std::uint64_t rows, std::uint64_t cols,
+                           float lo, float hi) {
+        Matrix m;
+        m.rows = rows;
+        m.cols = cols;
+        m.data = ple_synth_values(static_cast<std::size_t>(rows * cols), seed_i++, lo, hi);
+        extra_.emplace(name, std::move(m));
+      };
+      add(key_name, width, embed_dim, -0.25f, 0.25f);
+      add(value_name, p.hidden, embed_dim, -0.25f, 0.25f);
+      add(norm_key_name, 1, width, -0.2f, 0.4f);
+      add(norm_query_name, 1, width, -0.2f, 0.4f);
+      add(norm_conv_name, 1, width, -0.2f, 0.4f);
+      add(conv_name, width, taps, -0.5f, 0.5f);
+    }
+  }
+  const Matrix* find(std::string_view tensor_name) const override {
+    auto it = extra_.find(std::string(tensor_name));
+    if (it != extra_.end()) return &it->second;
+    return base_.find(tensor_name);
+  }
+
+ private:
+  SyntheticWeights base_;
+  std::map<std::string, Matrix, std::less<>> extra_;
+};
+
+/// 真实 GgufWeightTable 的 PLE 权重包装：PLE 张量不在 required_cpu_tensors 枚举里，
+/// CpuReferenceModel 的 PLE 钩子经 find() 取不到，因此从 raw_view 原始字节解码成 F32 Matrix。
+class GgufPleWeightsWrapper final : public WeightTable {
+ public:
+  GgufPleWeightsWrapper(const GgufWeightTable& base, const arch::Profile& p,
+                        const arch::ArchAdapter& adapter)
+      : base_(base) {
+    for (std::uint32_t l = 0; l < p.n_layers; ++l) {
+      if (l >= p.layer_has_ple.size() || !p.layer_has_ple[l]) continue;
+      const std::string prefix = layer_prefix_of_layer(p, adapter, l,
+                                                       layer_is_full_attn(p, l));
+      add(adapter.tensor_name(p, l, arch::TensorRole::PleRouting));
+      add(adapter.tensor_name(p, l, arch::TensorRole::PleDense));
+      add(adapter.tensor_name(p, l, arch::TensorRole::PleKeyNorm));
+      add(prefix + "ple_norm_query.weight");
+      add(adapter.tensor_name(p, l, arch::TensorRole::PleValueNorm));
+      add(adapter.tensor_name(p, l, arch::TensorRole::PleConvW));
+    }
+  }
+  const Matrix* find(std::string_view tensor_name) const override {
+    auto it = extra_.find(std::string(tensor_name));
+    if (it != extra_.end()) return &it->second;
+    return base_.find(tensor_name);
+  }
+
+ private:
+  void add(const std::string& name) {
+    GgufWeightTable::RawWeightView rv;
+    if (!base_.raw_view(name, rv)) {
+      throw Error(Error::Code::Contract, "test: PLE raw_view missing", name);
+    }
+    const std::uint64_t total = rv.rows * rv.cols;
+    Matrix m;
+    m.rows = rv.rows;
+    m.cols = rv.cols;
+    m.data.resize(static_cast<std::size_t>(total));
+    if (rv.dtype == DType::F32) {
+      if (rv.n_bytes != total * 4) throw Error(Error::Code::Contract, "test: PLE F32 size", name);
+      std::memcpy(m.data.data(), rv.data, static_cast<std::size_t>(total) * 4);
+    } else if (rv.dtype == DType::BF16) {
+      if (rv.n_bytes != total * 2) throw Error(Error::Code::Contract, "test: PLE BF16 size", name);
+      const auto* src = static_cast<const std::uint16_t*>(rv.data);
+      for (std::uint64_t i = 0; i < total; ++i) {
+        std::uint32_t bits = static_cast<std::uint32_t>(src[i]) << 16;
+        std::memcpy(&m.data[static_cast<std::size_t>(i)], &bits, 4);
+      }
+    } else if (rv.dtype == DType::F16) {
+      if (rv.n_bytes != total * 2) throw Error(Error::Code::Contract, "test: PLE F16 size", name);
+      const auto* src = static_cast<const std::uint16_t*>(rv.data);
+      for (std::uint64_t i = 0; i < total; ++i) {
+        m.data[static_cast<std::size_t>(i)] = test_f16_to_f32(src[i]);
+      }
+    } else {
+      throw Error(Error::Code::Unsupported, "test: unsupported PLE weight dtype", name);
+    }
+    extra_.emplace(name, std::move(m));
+  }
+
+  const GgufWeightTable& base_;
+  std::map<std::string, Matrix, std::less<>> extra_;
+};
 
 // ---------------------------------------------------------------------------
 // 合成 Profile + HC：验证编排结构不崩、输出有限（必跑，不需 bundle）
@@ -176,6 +450,157 @@ void test_synthetic_multistep() {
   CHECK(hmax <= 1e-3, "multistep hidden diverge: %.3e", hmax);
   CHECK(smax <= 1e-4, "multistep ssm state diverge: %.3e", smax);
   CHECK(cmax <= 1e-5, "multistep conv_hist diverge: %.3e", cmax);
+}
+
+// ---------------------------------------------------------------------------
+// M4-5 synthetic PLE：opt-in（PT10_GPU_PLE=1）合成小几何 PLE 注入 + 多步状态持久性 +
+// 与 CPU 参考（带 additive PLE 钩子）对拍。默认路径（没设 env）不得改变。
+// ---------------------------------------------------------------------------
+double max_abs_diff(const std::vector<float>& a, const std::vector<float>& b);
+
+void test_synthetic_ple() {
+  std::printf("[synthetic-ple] GPU PLE opt-in 多步状态 + CPU(PLE) 对拍\n");
+  arch::Profile p = default_synthetic_profile(arch::ModelKind::Qwen4ExpMoE);
+  p.hc_count = 4;
+  p.hc_lowrank = p.hidden / 8;
+  p.ple.enabled = true;
+  p.ple.ngram_size = 3;
+  p.ple.conv_kernel = 4;
+  p.ple.eos_token_id = 63;  // vocab=64
+  p.ple.start_layer = 1;
+  p.ple.end_layer = 1;
+  p.layer_has_ple.assign(p.n_layers, false);
+  p.layer_has_ple[1] = true;
+  if (!p.has_hc()) {
+    std::printf("[synthetic-ple] SKIP: 合成 Profile 无 HC\n");
+    return;
+  }
+  constexpr std::uint32_t kTableCols = 32;
+  const GpuModelGeom g = gpu_model_geom(p);
+  auto adapter = arch::create_adapter(p.kind);
+  SyntheticPleWeights weights(7, p, *adapter, kTableCols);
+
+  EnvGuard env;
+  // 合成小表：ngram 常量覆盖（默认 vocab_base=10M 会产生 160M 行的真实尺度表）。
+  env.set("PT10_GPU_PLE_NGRAM_VOCAB_BASE", "64");
+  env.set("PT10_GPU_PLE_NGRAM_DIVISIBLE_BY", "8");
+  env.set("PT10_GPU_PLE_NGRAM_SEED", "1234");
+  const auto constants = pt10::ple::ple_qwen4exp_ngram_constants(p.vocab, 3, 8, 0);
+  CHECK(constants.rows > 0 && constants.heads() == 16, "synthetic PLE constants heads=16 rows>0");
+  const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path();
+  const std::filesystem::path table_path = tmp_dir / "pt10_test_gpu_model_ple_table.gguf";
+  ple_write_synth_table(table_path.string(), constants.rows, kTableCols);
+  env.set("PT10_GPU_PLE_GGUF", table_path.string());
+  pt10::ple::PleTable ple_table = pt10::ple::PleTable::open_mmap(table_path.string());
+  CHECK(ple_table.valid() && ple_table.rows() == constants.rows &&
+            ple_table.columns() == kTableCols,
+        "synthetic PLE table open rows=%llu cols=%llu",
+        static_cast<unsigned long long>(ple_table.rows()),
+        static_cast<unsigned long long>(ple_table.columns()));
+
+  // 1) 默认关（PT10_GPU_PLE 未设）：不做 PLE。
+  env.unset("PT10_GPU_PLE");
+  GpuModelState s_off;
+  init_synth_state(p, g, s_off);
+  std::vector<float> h_off, l_off;
+  gpu_forward_hc(g, p, weights, {1, 2, 3}, s_off, &h_off, &l_off);
+  CHECK(!s_off.ple.initialized && s_off.ple.layers.empty(),
+        "PLE-off state should stay empty (init=%d layers=%zu)", (int)s_off.ple.initialized,
+        s_off.ple.layers.size());
+
+  // 2) 开 PT10_GPU_PLE=1：一次 {1,2,3} prefill
+  env.set("PT10_GPU_PLE", "1");
+  GpuModelState s1;
+  init_synth_state(p, g, s1);
+  std::vector<float> h1, l1;
+  gpu_forward_hc(g, p, weights, {1, 2, 3}, s1, &h1, &l1);
+  const std::size_t hist_len = static_cast<std::size_t>(p.ple.conv_kernel - 1) * 3;
+  const std::size_t hist_floats = hist_len * g.hc_width;
+  CHECK(s1.ple.initialized && s1.ple.layers.size() == 1, "PLE-on state initialized layers=%zu",
+        s1.ple.layers.size());
+  if (s1.ple.layers.size() == 1) {
+    const auto& ps = s1.ple.layers[0];
+    CHECK(ps.ngram_previous == std::vector<std::int32_t>({3, 2}),
+          "PLE ngram context after {1,2,3}: got [%d,%d]",
+          ps.ngram_previous.empty() ? -1 : ps.ngram_previous[0],
+          ps.ngram_previous.size() < 2 ? -1 : ps.ngram_previous[1]);
+    CHECK(ps.history.size() == hist_floats, "PLE history size %zu != %zu", ps.history.size(),
+          hist_floats);
+  }
+
+  // 3) 1+1+1 多步 decode（带 PLE 状态跨调用持续）
+  GpuModelState s2;
+  init_synth_state(p, g, s2);
+  std::vector<float> h2, l2;
+  gpu_forward_hc(g, p, weights, {1}, s2, nullptr, nullptr);
+  gpu_forward_hc(g, p, weights, {2}, s2, nullptr, nullptr);
+  gpu_forward_hc(g, p, weights, {3}, s2, &h2, &l2);
+  const double l_split = max_abs_diff(l1, l2);
+  const double h_split = max_abs_diff(h1, h2);
+  double hstate_split = 0.0;
+  bool ngram_split_eq = false;
+  if (s1.ple.layers.size() == 1 && s2.ple.layers.size() == 1) {
+    ngram_split_eq = s1.ple.layers[0].ngram_previous == s2.ple.layers[0].ngram_previous;
+    hstate_split = max_abs_diff(s1.ple.layers[0].history, s2.ple.layers[0].history);
+  }
+  std::printf("[synthetic-ple] multistep {{1,2,3}} vs 1+1+1: logits=%.3e hidden=%.3e "
+              "history=%.3e ngram_eq=%d\n", l_split, h_split, hstate_split,
+              ngram_split_eq ? 1 : 0);
+  CHECK(l_split <= 1e-5, "PLE multistep logits diverge: %.3e", l_split);
+  CHECK(h_split <= 1e-5, "PLE multistep hidden diverge: %.3e", h_split);
+  CHECK(hstate_split <= 1e-5, "PLE multistep history state diverge: %.3e", hstate_split);
+  CHECK(ngram_split_eq, "PLE multistep ngram context differs");
+
+  // 4) reset 后新序列 == 全新状态
+  GpuModelState s3 = s1;
+  s3.reset(p.n_layers);
+  CHECK(!s3.ple.initialized && s3.ple.layers.empty(), "reset must clear PLE state");
+  init_synth_state(p, g, s3);
+  std::vector<float> h3, l3;
+  gpu_forward_hc(g, p, weights, {1, 2, 3}, s3, &h3, &l3);
+  const double l_reset = max_abs_diff(l1, l3);
+  const double h_reset = max_abs_diff(h1, h3);
+  double hstate_reset = 0.0;
+  if (s1.ple.layers.size() == 1 && s3.ple.layers.size() == 1) {
+    hstate_reset = max_abs_diff(s1.ple.layers[0].history, s3.ple.layers[0].history);
+  }
+  std::printf("[synthetic-ple] reset+new seq vs fresh: logits=%.3e hidden=%.3e history=%.3e\n",
+              l_reset, h_reset, hstate_reset);
+  CHECK(s3.ple.initialized, "post-reset PLE state not initialized");
+  CHECK(l_reset <= 1e-6 && h_reset <= 1e-6 && hstate_reset <= 1e-6,
+        "PLE reset mismatch logits=%.3e hidden=%.3e history=%.3e", l_reset, h_reset,
+        hstate_reset);
+
+  // 5) 非退化：开/关 PLE 输出必须不同
+  const double ple_delta = max_abs_diff(l_off, l1);
+  std::printf("[synthetic-ple] PLE off vs on logits max diff=%.3e\n", ple_delta);
+  CHECK(ple_delta > 1e-4, "PLE injection has no effect (diff=%.3e)", ple_delta);
+
+  // 6) 对照 CPU 参考（带 additive PLE 钩子，同权重/同表/同常量）
+  CpuReferenceModel cpu(p, *adapter, weights, &ple_table);
+  Session cs;
+  cpu.reset(cs);
+  std::vector<float> h_cpu, l_cpu;
+  cpu.forward({1, 2, 3}, 0, cs, &h_cpu, &l_cpu);
+  const double l_cpu_diff = max_abs_diff(l1, l_cpu);
+  const double h_cpu_diff = max_abs_diff(h1, h_cpu);
+  double hstate_cpu = 0.0;
+  bool ngram_cpu_eq = false;
+  if (s1.ple.layers.size() == 1 && cs.ple.layers.size() == 1) {
+    ngram_cpu_eq = s1.ple.layers[0].ngram_previous == cs.ple.layers[0].ngram_previous;
+    hstate_cpu = max_abs_diff(s1.ple.layers[0].history, cs.ple.layers[0].history);
+  }
+  std::printf("[synthetic-ple] GPU(PLE) vs CPU(PLE): logits=%.3e hidden=%.3e history=%.3e "
+              "ngram_eq=%d\n", l_cpu_diff, h_cpu_diff, hstate_cpu, ngram_cpu_eq ? 1 : 0);
+  CHECK(l_cpu_diff <= 5e-3, "GPU(PLE) vs CPU(PLE) logits diverge: %.3e", l_cpu_diff);
+  CHECK(h_cpu_diff <= 5e-3, "GPU(PLE) vs CPU(PLE) hidden diverge: %.3e", h_cpu_diff);
+  CHECK(hstate_cpu <= 1e-3, "GPU(PLE) vs CPU(PLE) history diverge: %.3e", hstate_cpu);
+  CHECK(cs.ple.initialized && cs.ple.layers.size() == 1 && ngram_cpu_eq,
+        "CPU(PLE) state/PLe context mismatch");
+
+  std::error_code ec;
+  std::filesystem::remove(table_path, ec);
+  std::printf("[synthetic-ple] PASS\n");
 }
 
 double max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
@@ -382,6 +807,12 @@ std::string real_manifest_path() {
   return "/public/llm/models/qwen/qwen4-35b-a3b-gguf/Qwen4-35B-A3B-OpenUncensored.gguf-bundle";
 }
 
+std::string real_ple_table_path() {
+  if (const char* e = std::getenv("PT10_QWEN4_PLE_GGUF")) return e;
+  return "/public/llm/models/qwen/qwen4-35b-a3b-gguf/openuncensored/"
+         "Qwen4-35B-A3B-OpenUncensored-ple-Q8_0.gguf";
+}
+
 // ---------------------------------------------------------------------------
 // 诊断：对比 CPU 与 GPU 整模的 final_hidden（1 token），定位发散。
 // PT10_GPU_DIAG=1 时调用。
@@ -538,7 +969,27 @@ bool test_real_golden() {
       p2.n_layers = L;
       p2.layer_kinds.resize(L);
       p2.layer_has_ple.resize(L);
-      CpuReferenceModel cpu(p2, *adapter, wt);
+      // M4-5：PT10_GPU_PLE=1 时 CPU 参考也启用 PLE 钩子（同权重/同表），与 GPU(PLE) 对拍。
+      const bool ple_mode = env_flag_on("PT10_GPU_PLE");
+      std::unique_ptr<pt10::ple::PleTable> prefix_ple_table;
+      std::unique_ptr<GgufPleWeightsWrapper> prefix_ple_weights;
+      const WeightTable* cpu_weights = &wt;
+      const pt10::ple::PleTable* cpu_ple = nullptr;
+      if (ple_mode) {
+        const std::string ple_path = real_ple_table_path();
+        std::error_code pec;
+        if (!std::filesystem::exists(ple_path, pec)) {
+          std::printf("[prefix-ple] SKIP: PLE table not found: %s\n", ple_path.c_str());
+          continue;
+        }
+        prefix_ple_table =
+            std::make_unique<pt10::ple::PleTable>(pt10::ple::PleTable::open_mmap(ple_path));
+        CHECK(prefix_ple_table->valid(), "prefix PLE table open");
+        prefix_ple_weights = std::make_unique<GgufPleWeightsWrapper>(wt, p, *adapter);
+        cpu_weights = prefix_ple_weights.get();
+        cpu_ple = prefix_ple_table.get();
+      }
+      CpuReferenceModel cpu(p2, *adapter, *cpu_weights, cpu_ple);
       Session cs;
       cpu.reset(cs);
       std::vector<float> cpu_h, cpu_l;
@@ -572,6 +1023,22 @@ bool test_real_golden() {
       }
       std::printf("[prefix] L=%u tok=%d ntok=%d hidden max|cpu-gpu|=%.4e | cpu mean=%.5f max=%.4f | gpu mean=%.5f max=%.4f\n",
                   L, tok, (int)toks.size(), mx, csum / p.hidden, cpu_max, gsum / p.hidden, gpu_max);
+      if (ple_mode) {
+        bool ple_ngram_eq = false;
+        if (!gs.ple.layers.empty() && !cs.ple.layers.empty()) {
+          ple_ngram_eq = gs.ple.layers[0].ngram_previous == cs.ple.layers[0].ngram_previous;
+        }
+        const double ple_tol = 2e-3;
+        std::printf("[prefix-ple] L=%u tok=%d ntok=%d hidden max|cpu-gpu|=%.4e tol=%.1e "
+                    "cpu_ple_history=%zu gpu_ple_history=%zu ngram_eq=%d\n",
+                    L, tok, (int)toks.size(), mx, ple_tol,
+                    cs.ple.layers.empty() ? 0 : cs.ple.layers[0].history.size(),
+                    gs.ple.layers.empty() ? 0 : gs.ple.layers[0].history.size(),
+                    ple_ngram_eq ? 1 : 0);
+        CHECK(mx <= ple_tol, "prefix PLE L=%u hidden max|cpu-gpu|=%.4e > %.1e", L, mx,
+              ple_tol);
+        CHECK(ple_ngram_eq, "prefix PLE L=%u ngram context mismatch", L);
+      }
       std::fflush(stdout);
     }
     return false;
@@ -582,6 +1049,92 @@ bool test_real_golden() {
                                                  77340, 6964, 2879, 39381,
                                                  35760, 14964};
   const double golden_min = -14.3417, golden_max = 22.7628, golden_mean = -1.51982;
+
+  // GPU 整模前向（逐层流式）。
+  // M4-5：PT10_GPU_PLE=1 时走 PLE 模式基线（不套用无 PLE 的 golden 断言；记录新基线）。
+  if (env_flag_on("PT10_GPU_PLE")) {
+    std::printf("[real-ple] PT10_GPU_PLE=1: GPU 40 层 3-token PLE 模式基线\n");
+    GpuModelState st;
+    st.reset(p.n_layers);
+    for (std::uint32_t l = 0; l < p.n_layers; ++l) {
+      if (!g.layer_full[l]) {
+        st.gdn[l].conv_hist.assign((std::size_t)(g.conv_k - 1) * g.conv_ch, 0.0f);
+        st.gdn[l].ssm.assign((std::size_t)g.gdn_v_heads * g.gdn_hd_v * g.gdn_hd_k, 0.0f);
+      }
+    }
+    std::vector<float> hidden(p.hidden, 0.0f);
+    std::vector<float> logits;
+    auto t0 = std::chrono::steady_clock::now();
+    gpu_forward_hc(g, p, wt, {1, 2, 3}, st, &hidden, &logits);
+    auto t1 = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    std::printf("[real-ple] GPU 40 层 3-token (PLE): %.1f ms\n", ms);
+    CHECK(logits.size() == p.vocab, "[ple] logits size %zu != vocab %u", logits.size(), p.vocab);
+    int nan_cnt = 0, inf_cnt = 0;
+    double lmin = 1e30, lmax = -1e30, lsum = 0;
+    for (float v : logits) {
+      if (std::isnan(v)) ++nan_cnt;
+      if (std::isinf(v)) ++inf_cnt;
+      lmin = std::min(lmin, static_cast<double>(v));
+      lmax = std::max(lmax, static_cast<double>(v));
+      lsum += v;
+    }
+    const double lmean = lsum / logits.size();
+    std::printf("[real-ple] logits: nan=%d inf=%d min=%.4f max=%.4f mean=%.5f\n", nan_cnt,
+                inf_cnt, lmin, lmax, lmean);
+    CHECK(nan_cnt == 0 && inf_cnt == 0, "[ple] logits nan=%d inf=%d", nan_cnt, inf_cnt);
+    CHECK(std::isfinite(lmin) && std::isfinite(lmax) && std::isfinite(lmean),
+          "[ple] logits min/max/mean non-finite");
+    CHECK(std::fabs(lmean) < 10.0 && lmax < 1000.0 && lmin > -1000.0,
+          "[ple] logits stats implausible min=%.4f max=%.4f mean=%.5f", lmin, lmax, lmean);
+    double hsum = 0, hmax = 0;
+    for (float v : hidden) {
+      hsum += v;
+      hmax = std::max(hmax, static_cast<double>(std::fabs(v)));
+    }
+    std::printf("[real-ple] hidden: mean=%.5f max|.|=%.4f\n", hsum / hidden.size(), hmax);
+    const auto ple_top = top_k(logits, 10);
+    std::printf("[real-ple] top-10: ");
+    for (std::size_t i : ple_top) std::printf("%zu ", i);
+    std::printf("\n[real-ple] top-1=%zu\n", ple_top[0]);
+    CHECK(st.ple.initialized && st.ple.layers.size() == 1, "[ple] state not initialized");
+    if (st.ple.layers.size() == 1) {
+      const auto& ps = st.ple.layers[0];
+      std::printf("[real-ple] PLE state: ngram_prev=[%d,%d] history=%zu (%zu B)\n",
+                  ps.ngram_previous.size() > 0 ? ps.ngram_previous[0] : -1,
+                  ps.ngram_previous.size() > 1 ? ps.ngram_previous[1] : -1,
+                  ps.history.size(), ps.history.size() * sizeof(float));
+      CHECK(ps.ngram_previous == std::vector<std::int32_t>({3, 2}),
+            "[ple] ngram context after {1,2,3} mismatch");
+      CHECK(ps.history.size() == (std::size_t)(p.ple.conv_kernel - 1) * 3 * g.hc_width,
+            "[ple] history size %zu mismatch", ps.history.size());
+    }
+    if (std::getenv("PT10_REAL_DECODE_STEP")) {
+      std::vector<float> h2, l2;
+      auto t2 = std::chrono::steady_clock::now();
+      gpu_forward_hc(g, p, wt, {4960}, st, &h2, &l2);
+      auto t3 = std::chrono::steady_clock::now();
+      const double ms2 = std::chrono::duration<double, std::milli>(t3 - t2).count();
+      int nan2 = 0, inf2 = 0;
+      for (float v : l2) {
+        if (std::isnan(v)) ++nan2;
+        if (std::isinf(v)) ++inf2;
+      }
+      std::printf("[real-ple] decode step token=4960: %.1f ms pos=%u logits[%zu] nan=%d inf=%d "
+                  "logits[4960]=%.4f\n",
+                  ms2, st.position, l2.size(), nan2, inf2,
+                  l2.size() > 4960 ? l2[4960] : 0.0f);
+      CHECK(st.position == 4, "[ple] decode step position %u != 4", st.position);
+      CHECK(l2.size() == p.vocab, "[ple] decode step logits size %zu != vocab %u", l2.size(),
+            p.vocab);
+      CHECK(nan2 == 0 && inf2 == 0, "[ple] decode step logits nan=%d inf=%d", nan2, inf2);
+      if (st.ple.layers.size() == 1) {
+        CHECK(st.ple.layers[0].ngram_previous == std::vector<std::int32_t>({4960, 3}),
+              "[ple] ngram context after decode step mismatch");
+      }
+    }
+    return false;
+  }
 
   // GPU 整模前向（逐层流式）。
   GpuModelState st;
@@ -695,6 +1248,7 @@ int main() {
   setvbuf(stdout, nullptr, _IOLBF, 0);
   test_synthetic_structure();
   test_synthetic_multistep();
+  test_synthetic_ple();
   test_synthetic_qsa_sparse();
   test_synthetic_dense_ffn();
   test_synthetic_state_cache_edges();

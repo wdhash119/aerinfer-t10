@@ -221,11 +221,24 @@ GPU 前向；`--mock-model` 不支持；`max_concurrency=1` 为预期用法；�
 协议、进程清理与边界见 `docs/ENGINE_TP.md`。`HttpServer::create` 的同一个 `ModelRegistry`
 可注册多个别名。
 
+**PLE opt-in（M4-5 / T-14）**：单卡 GPU 前向支持环境变量 `PT10_GPU_PLE=1` 在 `blk.1` 的
+attention HC read 之前注入 PLE（默认关；不设时输出与既有 golden 逐位一致，实测默认真权重复跑
+top-10 10/10、top-1=4960）。状态跨调用持久（`GpuModelState::ple` 保存 n-gram context 与
+history；`reset()` / `position==0` 重置）；真实 PLE 表 `per_layer_token_embd.weight`
+（Q8_0 [128,160003584]，20.27 GiB）经 mmap 只取选中行（每 token 16 行×136 B）解码，不整表
+decode。限制：多 rank TP 路径不支持 PLE——`PT10_GPU_PLE=1` 时 `gpu_forward_hc_tp` 抛
+`Unsupported`；CPU 参考（`PT10_ENGINE_BACKEND=cpu`）未接入该开关。合成小表测试可用
+`PT10_GPU_PLE_GGUF` 与 `PT10_GPU_PLE_NGRAM_{VOCAB_BASE,DIVISIBLE_BY,SEED}`（仅测试覆盖）。
+实测（真实 40 层 prompt `{1,2,3}`，GPU0 独占，2026-12-18）：1189.6 ms、nan=inf=0、top-1=96021、
+logits min/max/mean=-9.4318/8.3547/-0.51023、GPU 峰值 825 MiB、Anonymous 峰值 173.5 MiB；
+细节与参考门容差见 `docs/STATUS.md` §1.10 与 `.context/pt10-2026-12/m4-ple-integration-report.md`。
+
 ## 八、测试入口
 
 - `pt10_test_server`（`tests/server/test_server.cpp`）：真 socket 起服务，覆盖 `/health`、`/v1/models`、两族非流式/流式事件序列（含 Anthropic `ping` 与 OpenAI `[DONE]`/`include_usage`）、`/v1/completions` 文本流、`count_tokens`、连续多轮会话与错误插入后恢复（`t_multi_turn`）、401/400/404 两族错误体、客户端断开触发 `stats.cancelled`。
 - `pt10_test_tokenizer`（`tests/tokenizer/test_tokenizer.cpp`）：合成词表 BPE/特殊 token/UTF-8 续接/不支持构造收集；Qwen4 模板 fixture 渲染；`PT10_QWEN4_GGUF` 指向真实 GGUF 时执行 20 条中英样本往返（实测 20/20）与真模板渲染断言（无该环境变量时自动跳过真实词表部分）。
 - `pt10_test_engine`（`tests/engine/test_engine.cpp`，离线、合成 Profile/权重/分词器）：`Engine::create` 选路、贪心/采样边界、stop 序列、取消、eos、Usage/Telemetry，以及多步 decode 与多轮 `generate` 的 reset/position 语义（`test_multi_step_and_multi_turn`：增量 decode 与逐步重新 prefill 等价、换不同长度 prompt 后结果与全新实例一致、`kv_tokens_committed` 不跨调用累计、stop 截断后下一次调用从干净状态开始）。
+- `pt10_test_gpu_model`（`tests/model/test_gpu_model.cu`，GPU；默认合成必跑，真实重门 `PT10_REAL_WEIGHTS=1`）：合成含 PLE opt-in 多步/对拍用例（`PT10_GPU_PLE=1`，合成小表 + CPU(PLE) 钩子）；真实前缀门可设 `PT10_GPU_PREFIX=2,4 PT10_GPU_NTOK=3 PT10_GPU_PLE=1` 对拍 CPU(PLE) vs GPU(PLE)；真实整模 `PT10_GPU_PLE=1` 走 PLE 基线输出（可选 `PT10_REAL_DECODE_STEP=1` 续跑一步 decode），默认无 PLE 走 golden 门。
 - `pt10_test_engine_real`（`tests/engine/test_engine_real.cpp`，**opt-in**）：真实 bundle 打开 + 真实分词器 + `dry_run` 结构检查；bundle 不存在或未设 `PT10_REAL_ENGINE=1` 时 SKIP（退出码 77），整模前向一次很贵（M2 单卡 GPU 3-token 144.3 s，CPU 参考 40 层约 9 分钟），不属常规快路。
 - `pt10_test_engine_tp`（`tests/engine/test_engine_tp.cpp`，无 GPU）：多 rank TP 控制帧编解码、socketpair I/O、worker 命令循环、`TpWorkerGroup` fork/握手/错误传播/异常回收（无僵尸）、拓扑拒绝（`pp!=1`、非 `tp2/tp4`、合成 TP、可见设备不足）与空 spec 单进程回归；必跑，147 断言。
 - `pt10_test_engine_tp_real`（`tests/engine/test_engine_tp_real.cpp`，**opt-in**）：真实 bundle 的 TP topology `dry_run`/`pp!=1` 检查；设 `PT10_REAL_ENGINE_TP=1`（`PT10_ENGINE_TP_SPEC` 默认 `tp2`，可设 `tp4`；`PT10_ENGINE_TP_MAX_TOKENS` 默认 1）后跑 `Engine::create` 多 rank + prompt `{1,2,3}` 贪心生成并校验 golden top-1；未设 env 或 bundle 缺失返回 77（SKIP），需独占 GPU 窗口并自行持有 `/public/src/pt10-gpu.lock`。

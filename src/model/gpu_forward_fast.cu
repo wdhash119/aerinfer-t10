@@ -30,6 +30,7 @@
 #include "gpu_glue.hpp"
 #include "gpu_model.hpp"
 #include "gpu_ops.hpp"
+#include "gpu_ple.hpp"
 #include "kernels.hpp"
 #include "pt10/arch.hpp"
 #include "pt10/types.hpp"
@@ -757,6 +758,9 @@ class FastForward {
   std::vector<StateLayerDev> call_state_;
   std::size_t state_upload_bytes_ = 0;
   std::size_t state_writeback_bytes_ = 0;
+  // M4-5：PLE 运行时（仅 PT10_GPU_PLE=1 且 profile.has_ple() 时 active）。
+  GpuPleRuntime ple_;
+  bool ple_on_ = false;
   std::size_t state_cache_saved_bytes_ = 0;
   std::size_t weight_hits_ = 0;
   std::size_t weight_saved_bytes_ = 0;
@@ -1677,6 +1681,8 @@ void FastForward::state_cache_commit() {
     sc.valid = true;
     sc.cached_position = max_pos_;
   }
+  // M4-5：PLE 状态与其它 host 状态一样推迟到成功提交阶段（失败时保持原样）。
+  if (ple_on_) ple_.commit_to_state(st_);
   st_.position = max_pos_;
 }
 
@@ -1938,6 +1944,10 @@ void FastForward::run_layer(std::uint32_t l) {
   for (std::size_t t = 0; t < ntok_; ++t) {
     const std::uint32_t pos = pos_base_ + static_cast<std::uint32_t>(t);
     float* stack = stacks_[t];
+    // M4-5：PLE 在 PLE 层（真实 blk.1）的 attention HC read 之前向残差栈注入（opt-in）。
+    if (ple_on_ && ple_.has_layer(l)) {
+      ple_.inject_token(l, static_cast<std::int32_t>(tokens_[t]), stack);
+    }
     kernels::gpu_hc_read_with_scratch(stack, nm_a, up_a, di_a, inj_a, streams, hidden, lowrank,
                                       1.0f, g_.eps, mixed_, xn_, lo_, gate_, inject_, nullptr);
     bd_split(bd_hc);
@@ -2064,6 +2074,11 @@ void FastForward::run() {
   }
   ppool_bytes_ = ppool_.total_bytes();
   try {
+    // M4-5：PT10_GPU_PLE=1 时初始化 PLE 运行时（表视图/权重上传/状态恢复或重置）。
+    if (gpu_ple_env_enabled()) {
+      ple_.begin(g_, p_, *table_, st_, pos_base_);
+      ple_on_ = ple_.active();
+    }
     state_cache_prepare(max_pos_, current_cuda_device());
     init_embedding();
     run_t0_ = Clock::now();
@@ -2098,6 +2113,15 @@ void FastForward::run() {
                    static_cast<double>(state_writeback_bytes_) / 1048576.0,
                    static_cast<double>(state_cache_saved_bytes_) / 1048576.0,
                    static_cast<double>(sc.device_bytes) / 1048576.0, weight_hits_, ec.hits);
+      if (ple_on_) {
+        std::fprintf(stderr,
+                     "[gpu-ple] layers=%zu weights_device=%.1f MB table_read=%.1f KB "
+                     "history=%.1f KB\n",
+                     ple_.layer_count(),
+                     static_cast<double>(ple_.weights_device_bytes()) / 1048576.0,
+                     static_cast<double>(ple_.table_bytes_read()) / 1024.0,
+                     static_cast<double>(ple_.history_bytes()) / 1024.0);
+      }
       std::fflush(stderr);
     }
   } catch (...) {

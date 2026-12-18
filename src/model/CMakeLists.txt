@@ -21,6 +21,10 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/gpu_raw_mmap.cpp)
 endif()
 target_include_directories(pt10_model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(pt10_model PUBLIC pt10_api pt10_arch)
+# M4-5：CPU 参考 PLE 钩子/单卡 fast PLE 接入依赖 pt10_ple（ple_forward / PleTable / ple_gpu）。
+if(TARGET pt10_ple)
+  target_link_libraries(pt10_model PUBLIC pt10_ple)
+endif()
 target_compile_features(pt10_model PUBLIC cxx_std_17)
 target_compile_options(pt10_model PRIVATE -Wall -Wextra)
 
@@ -39,6 +43,10 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/gpu_model.cu)
   endif()
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/gpu_glue.cu)
     target_sources(pt10_model PRIVATE gpu_glue.cu)
+  endif()
+  # M4-5：PLE 接入运行时（gpu_ple.cu，依赖 pt10_ple 的 ple_gpu/PleTable/ple_forward）。
+  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/gpu_ple.cu)
+    target_sources(pt10_model PRIVATE gpu_ple.cu)
   endif()
   target_link_libraries(pt10_model PUBLIC pt10_kernels)
   # T-9（M2-3 Phase B）：gpu_model 的 TP 入口用 TpWeightProvider/tp_allreduce_sum/tp_allgather_rows。

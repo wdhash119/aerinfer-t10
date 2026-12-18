@@ -74,6 +74,7 @@ void GpuModelState::reset(std::uint32_t n_layers) {
   position = 0;
   gdn.assign(n_layers, GdnSlot{});
   full.assign(n_layers, FullSlot{});
+  ple = PleState{};
 }
 
 // ---------------------------------------------------------------------------

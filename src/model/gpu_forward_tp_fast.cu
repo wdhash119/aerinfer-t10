@@ -1484,6 +1484,13 @@ void gpu_forward_hc_tp_fast(const GpuModelGeom& g, const arch::Profile& p, const
                             std::vector<float>* last_hidden, std::vector<float>* logits,
                             const parallel::TpWeightProvider& tp,
                             const parallel::RankRuntime& rt) {
+  // M4-5：TP 路径暂不支持 PLE（PT10_GPU_PLE=1 仅单卡 fast 前向支持）；显式拒绝避免静默忽略。
+  if (const char* ple_env = std::getenv("PT10_GPU_PLE");
+      ple_env != nullptr && ple_env[0] != '\0' && std::strcmp(ple_env, "0") != 0) {
+    throw Error(Error::Code::Unsupported,
+                "gpu_forward_hc_tp: PLE is not supported on the TP path (PT10_GPU_PLE=1)",
+                "unset PT10_GPU_PLE or use the single-rank gpu_forward_hc path");
+  }
   TpFastForward ff(g, p, w, tp, rt, tokens, st, last_hidden, logits);
   try {
     ff.run();

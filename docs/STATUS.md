@@ -1,6 +1,10 @@
 # prototype-t10 状态汇总（`docs/STATUS.md`）
 
 更新时间：2026-12-18 00:44（GMT+8）。owner：w-integrate2（看板 T-7；前版 w-integrate / T-8）。
+
+> 第四轮补充（worker-ple，看板 T-14 / M4-5，2026-12-18）：新增 §1.10 记录 PLE opt-in（`PT10_GPU_PLE=1`）
+> 接入单卡 GPU 前向的实测结果与 golden 未变回归；§1.7 与 §2 中「PLE 表尚未进入前向」旧句已更新为
+> 「opt-in 已接、默认关、TP 不支持」。
 口径：**只收有命令与输出行支撑的实测**，每个数字标注来源（哪个 worker / 看板消息 / 哪条命令）与当时的负载条件。
 未亲手复测、只是移交声明或仍缺实现的内容一律列在「未验」，不混入「已验」。
 
@@ -317,8 +321,9 @@ worker 纯命令循环；`pt10-serve --topology SPEC` 透传，空 spec 保持�
 - 集成注记（行为变更 2，verifier O1）：`open_from_bundle` **不再校验**调用方传入的
   `desc.table_rows` / `desc.table_cols`（不一致的非零 desc 不会再抛 `Contract`）。
   真实 bundle 的这两个 metadata 键恒为 0，因此现网行为不变；旧测已改为「一致 desc 被接受」。
-- 仍未接：RK4V4 `encode/decode` 按 v1 计划抛 `Unsupported`；PLE 表尚未进入前向
-  （`grep src/model|engine|serve` 无 `PleTable`/`ple::` 引用）。
+- 仍未接：RK4V4 `encode/decode` 按 v1 计划抛 `Unsupported`。PLE 表已于 M4-5（T-14，2026-12-18）**opt-in**
+  接进单卡 GPU 前向（`PT10_GPU_PLE=1`，默认关；`GgufWeightTable::raw_view` 选行，不整表 decode；
+  TP 路径在 `PT10_GPU_PLE=1` 时抛 `Unsupported`），见 §1.10。
 
 ### 1.8 M2 收口：真实 Engine 接 HTTP / 单卡与 4 卡真权重前向（移交记录 + T-4 本轮核对）
 
@@ -393,6 +398,44 @@ worker 纯命令循环；`pt10-serve --topology SPEC` 透传，空 spec 保持�
   `m4-tp-e2e-before.txt`。TP4 的 Engine e2e 本轮未跑（整模真实运行预算 1 次已用于 TP2；TP4 模型层
   由 T-7 验证，Engine 两档共用同一编排）。
 
+### 1.10 M4-5：PLE opt-in 接入单卡 GPU 前向（worker-ple / T-14 本轮实测）
+
+- 开关与语义：`PT10_GPU_PLE=1` 启用（默认关，不设时既有路径逐位不变）。启用时在 `profile.has_ple()` 的
+  层（真实 `layer_has_ple=[false,true,...]` → `blk.1`）的 attention HC read 之前向 4 流残差栈注入 PLE：
+  host 计算 n-gram row id（`PleNgramContext`，EOS=248044）→ 从 `per_layer_token_embd.weight`（Q8_0
+  [128,160003584]，经 `GgufWeightTable::raw_view` 的 mmap 字节）只取选中行（16 行×136 B=2,176 B/token）
+  到 device 解码 → `ple_gpu::PleGpuInjector`（BF16 key/value、F32 norms、F16 conv，raw_view 原 dtype 上卡）
+  投影/注入。权重 device 40.2 MB/调用；表只读 6.4 KB/3 token（48 行），不整表 decode。
+- 状态：`GpuModelState::ple`（additive；每 PLE 层 `ngram_previous` + `history`，真实 history=73,728 float
+  =288 KiB）跨调用持久；`reset()` 清空、`position==0` 新序列重新 `sequence_start` + 零 history；
+  状态仅在成功提交阶段（`state_cache_commit`）写回，异常时保持原样。
+- 测试（`/public/src/pt10-ple`，GPU 锁独占、前后四卡 0 MiB）：
+  - 合成小几何（`tests/model/test_gpu_model.cu` + 合成 Q8_0 小表）：`PT10_GPU_PLE=1` 下 `{1,2,3}`
+    prefill vs `1+1+1` decode：logits/hidden/history 最大差 **0.000e+00**（逐位）、ngram context 一致；
+    `reset` 后新序列 vs 全新状态 **0.000e+00**；开/关 PLE logits 差 **0.8702**（非退化）；
+    GPU(PLE) vs CPU 参考（新增 additive `CpuReferenceModel(..., const PleTable*)` 钩子）：logits
+    **1.788e-07**、hidden **1.192e-07**、history **7.153e-07**。
+  - 真实 bundle 前缀门（`PT10_GPU_PREFIX=2,4 PT10_GPU_TOK=1 PT10_GPU_NTOK=3 PT10_GPU_PLE=1`，
+    权重/表同源，CPU(PLE) vs GPU(PLE)）：L=2 hidden max|cpu-gpu|=**2.9659e-04**，L=4=**5.7936e-05**
+    （门 tol=2e-3；CPU/GPU ngram context 一致，history 均 73,728 float）。
+  - 真实 40 层 3-token 开 PLE（唯一一次 PLE 全模，独占 GPU0，含 `PT10_REAL_DECODE_STEP=1`）：
+    进程内 **1189.6 ms**（layers_wall 955.8 / final_wall 208.4；对照默认无 PLE 同轮复跑 1066.2 ms），
+    logits `nan=0 inf=0 min=-9.4318 max=8.3547 mean=-0.51023`，hidden `mean=0.03462 max|.|=10.5698`，
+    top-1=**96021**，top-10 `96021 111267 40354 76356 200676 82405 83678 98434 96598 53009`，
+    `[gpu-ple] layers=1 weights_device=40.2 MB table_read=6.4 KB history=288.0 KB`；GPU0 采样峰值
+    **825 MiB**（25 点）、主机进程 Anonymous 峰值 **177,652 KB≈173.5 MiB**（smaps_rollup）。
+    第二步 decode token=4960：605.6 ms、pos=4、logits[248320] nan=0 inf=0、logits[4960]=2.0278，
+    PLE context 续到 `[4960,3]`、history 288 KiB。
+  - 默认（不设 `PT10_GPU_PLE`）真实全模复跑：**1066.2 ms**、golden top-10 **10/10**、top-1=**4960**、
+    logits `-14.3413/22.7589/-1.51971`、hidden `-0.07567/21.2416`，与 M3/T-8 统计一致（未回退）。
+  - 回归：`pt10_test_gpu_model` 默认 rc=77（合成全过，含新增 synthetic-ple）；`pt10_test_model` 668/0；
+    `pt10_test_ple_gpu` 默认 rc=77 全过；`pt10_test_ple` 通过；`pt10_test_gpu_model_tp` 合成 2-rank PASS
+    （rounds=22, max|tp-ref|=5.960e-08）；同测试在 `PT10_GPU_PLE=1` 下两 rank 均 FATAL
+    `gpu_forward_hc_tp: PLE is not supported on the TP path (PT10_GPU_PLE=1)`（rc=1，四卡 0 MiB）。
+- 日志：`/public/src/pt10-ple/logs/t14-gpu-model-synth.log`、`t14-prefix-ple-real.log`、`t14-real-ple.log`
+  （+`.peak`）、`t14-real-default.log`、`t14-tp-ple-reject.log`、`t14-test-model.log`、`t14-ple-*.log`。
+  实现与限制见 `.context/pt10-2026-12/m4-ple-integration-report.md`。
+
 ---
 
 ## 2. 未验（无实测结果 / 仍缺实现，禁止当成已完成）
@@ -405,7 +448,7 @@ worker 纯命令循环；`pt10-serve --topology SPEC` 透传，空 spec 保持�
 | ~~35B 四卡端到端出 token（M2 目标）~~ | **已完成（移交记录，§1.8）**：M2-6 `36017d7` 4 卡 TP4 真实 bundle 40 层 3-token top-10 10/10、top-1=4960、`rounds=154`、`4,505,088 B/rank`、墙钟 260.19 s、每卡 1513 MiB；单卡同口径 144.3 s / 2077 MiB（`2b744b7`）。M3 目标是性能重构（144.3 s → ≤15 s），不属未验 | — |
 | ~~tokenizer `--gguf` 真实路径~~ | **已关闭**：T-17 已落盘 `Tokenizer::from_gguf`，verifier-api2 真实 `--gguf` 起服并跑通两族 API（见 §1.5） | — |
 | ~~API 接真 Engine（`pt10_engine`）~~ | **已关闭（M2-5 `68c329e`，移交记录见 §1.8）**：`pt10-serve --gguf <bundle>`（不带 `--mock-model`）走 `Engine::create` 真引擎，前向由 `PT10_ENGINE_BACKEND=cpu|gpu|auto` 选择；`--mock-model` 路径保留。**多 rank TP 已接（T-10 / M4-4，见 §1.9）**：`pt10-serve --topology tp2|tp4` 或 `Engine::create(..., TopologyHandle{"tp2"}, ...)`，真实 TP2 e2e 19/0、147 断言无 GPU 单测；仍开口仅 PP send/recv、lm_head root-only gather、失败超时（见 `docs/ENGINE_TP.md` §7） | — |
-| PLE 表接入前向 | `open_from_bundle` **已接真 `GgufBundle`**（T-6 / w-kvple2：`src/ple/ple_table.cpp:623` open、`:635` `parts()[part_index].path()`，旧的按文件名猜路径已删），verifier-loader 实测 parts=2 / part_index=1 / rows=160,003,584 / cols=128 / entry=136 / file=21,760,487,616。**仍未接前向**（`grep src/model|engine|serve` 无 `PleTable`/`ple::` 引用） | w-model |
+| PLE 表接入前向 | **opt-in 已接（M4-5 / T-14，2026-12-18）**：`PT10_GPU_PLE=1` 单卡 GPU fast 在 PLE 层 attention HC read 前注入（`src/model/gpu_ple.{hpp,cu}` + `gpu_forward_fast.cu`），状态 `GpuModelState::ple` 跨调用持久，`reset()` 清空；真实表只 mmap 选行 136 B/行不整表 decode。默认关（无 PLE golden 未变）；多 rank TP 在 `PT10_GPU_PLE=1` 时明确 `Unsupported`；实测见 §1.10。CPU 参考钩子仅测试用（`GgufWeightTable` 本身不枚举 PLE 张量，测试经 raw_view 包装供给权重） | — |
 | ~~T-2 `upload()`/`load_layer()` GPU 路径~~ | **已关闭**：`PT10_GGUF_GPU_SMOKE=1` 实测 3507/0（+51 站点），真实 Q4_K 3-D 144 MiB 上卡头/尾各 1 MiB + 4608 B 行切片逐字节一致（见 §1.3；verifier-loader T-5 = PASS） | — |
 | `split.tensors.count` 一致性校验 | **v0 有意不做**（协调器裁决）。观测：text 片无任何 `split.*` 键（911 张量），ple 片声明 `split.count=2/no=1/tensors.count=912`（实有 1 张量），bundle 合计 912 = 911+1。正确口径需跨片求和，本层无此契约 | 已登记缺口（见 §1.3） |
 | T-2 `unsloth-UD-Q8_K_XL` 分片、`-of-` 分片目录运行时断言 | T-2 自述未断言（manifest bundle 与 text 单文件已实测） | w-loader |

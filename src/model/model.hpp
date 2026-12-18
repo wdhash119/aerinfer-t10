@@ -44,6 +44,10 @@
 
 #include "pt10/arch.hpp"
 
+namespace pt10::ple {
+class PleTable;
+}
+
 namespace pt10::model {
 
 /// 主机侧行主序 F32 矩阵（CPU 参考与合成权重用；不是设备张量类型）。
@@ -187,6 +191,18 @@ struct Session {
   };
   std::vector<GdnLayerState> gdn;    ///< 与 layer 一一对应（非 GDN 层为空）
   std::vector<FullAttnState> full;   ///< 与 layer 一一对应（非 FullAttn 层为空）
+
+  /// M4-5 additive：CPU 参考的可选 PLE 状态（仅当 CpuReferenceModel 传入 PleTable 时使用）。
+  /// 与 GpuModelState::ple 同构，默认未初始化，不影响既有行为。
+  struct PleLayerState {
+    std::vector<std::int32_t> ngram_previous;  ///< order-1 个前驱 token（新→旧）
+    std::vector<float> history;  ///< [(taps-1)*dilation, hc_width] F32
+  };
+  struct PleState {
+    bool initialized = false;
+    std::vector<PleLayerState> layers;
+  };
+  PleState ple;
 };
 
 namespace detail {
@@ -198,8 +214,11 @@ struct Geometry;
 /// Error{Contract}，不回落单流），has_hc() 为假走单流残差路径。
 class CpuReferenceModel {
  public:
+  /// ple_table 为 M4-5 additive 可选 PLE 参考钩子：默认 nullptr（不做 PLE，与既有实现
+  /// 逐位一致）；非空且 profile.has_ple() 时在 layer_has_ple 层的 attention HC read 前
+  /// 按 src/ple/ple_forward.hpp 语义注入（权重经 WeightTable::find 按 ArchAdapter 命名取）。
   CpuReferenceModel(const arch::Profile& profile, const arch::ArchAdapter& adapter,
-                    const WeightTable& weights);
+                    const WeightTable& weights, const pt10::ple::PleTable* ple_table = nullptr);
   ~CpuReferenceModel();
 
   const arch::Profile& profile() const noexcept;
@@ -224,6 +243,7 @@ class CpuReferenceModel {
   const arch::Profile& profile_;
   const arch::ArchAdapter& adapter_;
   const WeightTable& weights_;
+  const pt10::ple::PleTable* ple_table_ = nullptr;
   std::shared_ptr<detail::Geometry> geom_;
 };
 

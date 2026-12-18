@@ -84,7 +84,19 @@ struct GpuModelState {
   std::vector<GdnSlot> gdn;
   std::vector<FullSlot> full;
 
-  /// 按层数重置状态（清零 conv_hist/ssm/KV；position 归零）。
+  /// M4-5 additive：PLE 每层递归状态（仅 PT10_GPU_PLE=1 且 profile.has_ple() 时使用；
+  /// 未启用时 initialized=false、layers 为空，不影响既有字段/语义）。
+  struct PleLayerState {
+    std::vector<std::int32_t> ngram_previous;  ///< order-1 个前驱 token（新→旧，EOS 截断语义）
+    std::vector<float> history;  ///< [(taps-1)*dilation, hc_width] F32，最旧在前
+  };
+  struct PleState {
+    bool initialized = false;
+    std::vector<PleLayerState> layers;  ///< 按 PLE 层（layer_has_ple 顺序）排列
+  };
+  PleState ple;
+
+  /// 按层数重置状态（清零 conv_hist/ssm/KV；position 归零；PLE 状态清空）。
   void reset(std::uint32_t n_layers);
 };
 

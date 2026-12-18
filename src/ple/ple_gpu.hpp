@@ -148,6 +148,14 @@ class PleGpuWeightBuffer {
 bool lookup_rows_device(const PleTable& table, const std::uint64_t* row_ids, std::size_t n,
                         float* dev_out, std::string& err);
 
+/// 同上，但直接接受表字节视图（M4-5 additive：真实 bundle 的 PLE 表经
+/// `GgufWeightTable::raw_view("per_layer_token_embd.weight")` 的 mmap 字节访问，无需构造
+/// PleTable 文件解析）。host_base 必须是 host/mmap 可读指针；只读取选中行的 entry_bytes，
+/// 不整表 decode。校验几何（cols%32==0、entry_bytes==(cols/32)*34）、行号范围与指针。
+bool lookup_rows_raw_device(const void* host_base, std::uint64_t rows, std::uint64_t cols,
+                            std::size_t entry_bytes, const std::uint64_t* row_ids,
+                            std::size_t n, float* dev_out, std::string& err);
+
 /// 设备端 n-gram 查表：row id 在 host 用 ple_ngram_row_ids 计算并推进 context（EOS 截断
 /// 语义与 CPU 完全一致），再从表里只取选中行解码到 dev_out（device）。
 /// 输出布局与 ple_ngram_embed_cpu 相同：dev_out [n_tokens, embed_dim]，head-slowest
@@ -157,6 +165,13 @@ bool ngram_embed_device(const PleTable& table, const PleNgramConstants& constant
                         const std::int32_t* tokens, std::size_t n_tokens, std::int32_t eos,
                         std::uint32_t vocab_size, PleNgramContext& context, float* dev_out,
                         std::string& err);
+
+/// 同上，直接接受表字节视图（M4-5 additive，对应 lookup_rows_raw_device）。
+bool ngram_embed_raw_device(const void* host_base, std::uint64_t rows, std::uint64_t cols,
+                            std::size_t entry_bytes, const PleNgramConstants& constants,
+                            const std::int32_t* tokens, std::size_t n_tokens, std::int32_t eos,
+                            std::uint32_t vocab_size, PleNgramContext& context, float* dev_out,
+                            std::string& err);
 
 /// ---------------------------------------------------------------------------
 /// 2)+3) 投影 + PLE block 注入（device 常驻；支持 token 递归与 reset）

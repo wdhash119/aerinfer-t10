@@ -111,6 +111,16 @@ PleNgramSpec ple_ngram_spec_from_gguf(const GgufFile& file, std::uint32_t vocab_
 /// 实测确认（见 tests/ple/test_ple_forward.cpp 的 real spec 常量锚点）。
 PleNgramConstants ple_ngram_constants_from_gguf(const GgufFile& file, std::uint32_t vocab_size);
 
+/// M4-5 additive：按 qwen4exp 默认（vocab_base=10000000、divisible_by=512、seed=1234）
+/// 派生常量（与 ple_ngram_spec_from_gguf 同源）。GPU/CPU 前向接入 PLE 时从 profile/权重
+/// 几何得到 (vocab_size, ngram_size, heads_per_ngram, ple_layer_index) 后调用，保证两路
+/// 常量一致。
+/// 合成小表测试可经环境变量覆盖（仅测试/合成几何用，真实 bundle 不设）：
+///   PT10_GPU_PLE_NGRAM_VOCAB_BASE / PT10_GPU_PLE_NGRAM_DIVISIBLE_BY / PT10_GPU_PLE_NGRAM_SEED
+PleNgramConstants ple_qwen4exp_ngram_constants(std::uint32_t vocab_size, std::uint32_t ngram_size,
+                                               std::uint32_t heads_per_ngram,
+                                               std::uint32_t ple_layer_index);
+
 // ---------------------------------------------------------------------------
 // 查表（Q8_0 行解码）+ head-slowest 拼接
 // ---------------------------------------------------------------------------

@@ -404,6 +404,63 @@ PleGpuWeights PleGpuWeightBuffer::view() const noexcept { return weights_; }
 // 查表
 // ---------------------------------------------------------------------------
 
+bool lookup_rows_raw_device(const void* host_base, std::uint64_t rows, std::uint64_t cols,
+                            std::size_t entry_bytes, const std::uint64_t* row_ids,
+                            std::size_t n, float* dev_out, std::string& err) {
+  err.clear();
+  if (n == 0) return true;
+  if (host_base == nullptr || row_ids == nullptr || dev_out == nullptr) {
+    return fail(err, "lookup_rows_raw_device: null host_base/row_ids/dev_out");
+  }
+  if (rows == 0 || cols == 0 || cols % 32 != 0 || entry_bytes != (cols / 32) * 34) {
+    return fail(err,
+                "lookup_rows_raw_device: table geometry is not Q8_0 (cols%32==0, entry=cols/32*34)");
+  }
+  for (std::size_t i = 0; i < n; ++i) {
+    if (row_ids[i] >= rows) {
+      return fail(err, "lookup_rows_raw_device: row out of range: " + std::to_string(row_ids[i]));
+    }
+  }
+  const auto* host = static_cast<const unsigned char*>(host_base);
+
+  // 只复制选中行的原始字节（每行 entry_bytes）；不整表 decode/上传。
+  const std::size_t stage_bytes = n * entry_bytes;
+  std::vector<unsigned char> staged(stage_bytes);
+  for (std::size_t i = 0; i < n; ++i) {
+    std::memcpy(staged.data() + i * entry_bytes, host + row_ids[i] * entry_bytes, entry_bytes);
+  }
+  unsigned char* d_rows = nullptr;
+  cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&d_rows), stage_bytes);
+  if (e != cudaSuccess) {
+    return fail(err, std::string("lookup_rows_raw_device: cudaMalloc: ") + cudaGetErrorString(e));
+  }
+  bool ok = true;
+  e = cudaMemcpy(d_rows, staged.data(), stage_bytes, cudaMemcpyHostToDevice);
+  if (e != cudaSuccess) {
+    ok = fail(err, std::string("lookup_rows_raw_device: cudaMemcpy H2D: ") +
+                       cudaGetErrorString(e));
+  }
+  if (ok) {
+    const int threads = 128;
+    decode_q8_0_rows_kernel<<<static_cast<unsigned int>(n), threads>>>(
+        d_rows, static_cast<long long>(entry_bytes), static_cast<long long>(cols),
+        static_cast<long long>(n), dev_out);
+    e = cudaGetLastError();
+    if (e != cudaSuccess) {
+      ok = fail(err, std::string("lookup_rows_raw_device: kernel launch: ") +
+                         cudaGetErrorString(e));
+    }
+  }
+  if (ok) {
+    e = cudaStreamSynchronize(0);
+    if (e != cudaSuccess) {
+      ok = fail(err, std::string("lookup_rows_raw_device: sync: ") + cudaGetErrorString(e));
+    }
+  }
+  (void)cudaFree(d_rows);
+  return ok;
+}
+
 bool lookup_rows_device(const PleTable& table, const std::uint64_t* row_ids, std::size_t n,
                         float* dev_out, std::string& err) {
   err.clear();
@@ -412,54 +469,35 @@ bool lookup_rows_device(const PleTable& table, const std::uint64_t* row_ids, std
   if (row_ids == nullptr || dev_out == nullptr) {
     return fail(err, "lookup_rows_device: null row_ids/dev_out");
   }
-  const std::uint64_t cols64 = table.columns();
-  const std::size_t eb = table.entry_bytes();
-  if (cols64 == 0 || cols64 % 32 != 0 || eb != (cols64 / 32) * 34) {
-    return fail(err, "lookup_rows_device: table geometry is not Q8_0 (cols%32==0, entry=cols/32*34)");
-  }
-  const std::uint64_t rows = table.rows();
-  for (std::size_t i = 0; i < n; ++i) {
-    if (row_ids[i] >= rows) {
-      return fail(err, "lookup_rows_device: row out of range: " + std::to_string(row_ids[i]));
-    }
-  }
-  const auto* host = static_cast<const unsigned char*>(table.host_base());
-  if (host == nullptr) return fail(err, "lookup_rows_device: table host_base is null");
+  return lookup_rows_raw_device(table.host_base(), table.rows(), table.columns(),
+                               table.entry_bytes(), row_ids, n, dev_out, err);
+}
 
-  // 只复制选中行的原始字节（每行 entry_bytes）；不整表 decode/上传。
-  const std::size_t stage_bytes = n * eb;
-  std::vector<unsigned char> staged(stage_bytes);
-  for (std::size_t i = 0; i < n; ++i) {
-    std::memcpy(staged.data() + i * eb, host + row_ids[i] * eb, eb);
+bool ngram_embed_raw_device(const void* host_base, std::uint64_t rows, std::uint64_t cols,
+                            std::size_t entry_bytes, const PleNgramConstants& constants,
+                            const std::int32_t* tokens, std::size_t n_tokens, std::int32_t eos,
+                            std::uint32_t vocab_size, PleNgramContext& context, float* dev_out,
+                            std::string& err) {
+  err.clear();
+  const std::uint32_t heads = constants.heads();
+  if (heads == 0) return fail(err, "ngram_embed_raw_device: constants have no heads");
+  if (n_tokens == 0) return true;
+  if (tokens == nullptr || dev_out == nullptr) {
+    return fail(err, "ngram_embed_raw_device: null tokens/dev_out");
   }
-  unsigned char* d_rows = nullptr;
-  cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&d_rows), stage_bytes);
-  if (e != cudaSuccess) {
-    return fail(err, std::string("lookup_rows_device: cudaMalloc: ") + cudaGetErrorString(e));
+  std::vector<std::uint64_t> ids(n_tokens * heads);
+  PleNgramContext next = context;
+  try {
+    ple_ngram_row_ids(constants, tokens, n_tokens, eos, vocab_size, next, ids.data());
+  } catch (const Error& ex) {
+    return fail(err, std::string("ngram_embed_raw_device: ") + ex.what());
   }
-  bool ok = true;
-  e = cudaMemcpy(d_rows, staged.data(), stage_bytes, cudaMemcpyHostToDevice);
-  if (e != cudaSuccess) {
-    ok = fail(err, std::string("lookup_rows_device: cudaMemcpy H2D: ") + cudaGetErrorString(e));
+  if (!lookup_rows_raw_device(host_base, rows, cols, entry_bytes, ids.data(), ids.size(), dev_out,
+                              err)) {
+    return false;
   }
-  if (ok) {
-    const int threads = 128;
-    decode_q8_0_rows_kernel<<<static_cast<unsigned int>(n), threads>>>(
-        d_rows, static_cast<long long>(eb), static_cast<long long>(cols64),
-        static_cast<long long>(n), dev_out);
-    e = cudaGetLastError();
-    if (e != cudaSuccess) {
-      ok = fail(err, std::string("lookup_rows_device: kernel launch: ") + cudaGetErrorString(e));
-    }
-  }
-  if (ok) {
-    e = cudaStreamSynchronize(0);
-    if (e != cudaSuccess) {
-      ok = fail(err, std::string("lookup_rows_device: sync: ") + cudaGetErrorString(e));
-    }
-  }
-  (void)cudaFree(d_rows);
-  return ok;
+  context = std::move(next);
+  return true;
 }
 
 bool ngram_embed_device(const PleTable& table, const PleNgramConstants& constants,
@@ -474,19 +512,9 @@ bool ngram_embed_device(const PleTable& table, const PleNgramConstants& constant
   if (tokens == nullptr || dev_out == nullptr) {
     return fail(err, "ngram_embed_device: null tokens/dev_out");
   }
-  std::vector<std::uint64_t> ids(n_tokens * heads);
-  PleNgramContext next = context;
-  try {
-    ple_ngram_row_ids(constants, tokens, n_tokens, eos, vocab_size, next, ids.data());
-  } catch (const Error& ex) {
-    return fail(err, std::string("ngram_embed_device: ") + ex.what());
-  }
-  if (!lookup_rows_device(table, ids.data(), ids.size(), dev_out, err)) {
-    if (!err.empty() && err.rfind("PLE gpu: ", 0) != 0) err = "PLE gpu: " + err;
-    return false;
-  }
-  context = std::move(next);
-  return true;
+  return ngram_embed_raw_device(table.host_base(), table.rows(), table.columns(),
+                               table.entry_bytes(), constants, tokens, n_tokens, eos, vocab_size,
+                               context, dev_out, err);
 }
 
 // ---------------------------------------------------------------------------

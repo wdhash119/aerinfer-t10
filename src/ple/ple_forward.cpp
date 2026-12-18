@@ -10,9 +10,11 @@
 #include "ple_forward.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -230,6 +232,30 @@ PleNgramSpec ple_ngram_spec_from_gguf(const GgufFile& file, std::uint32_t vocab_
   s.divisible_by = 512;
   s.seed = 1234;
   return s;
+}
+
+PleNgramConstants ple_qwen4exp_ngram_constants(std::uint32_t vocab_size, std::uint32_t ngram_size,
+                                               std::uint32_t heads_per_ngram,
+                                               std::uint32_t ple_layer_index) {
+  const auto env_u64 = [](const char* name, std::uint64_t fallback) {
+    const char* s = std::getenv(name);
+    if (s == nullptr || s[0] == '\0') return fallback;
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long v = std::strtoull(s, &end, 10);
+    if (end == s || *end != '\0' || errno != 0) return fallback;
+    return static_cast<std::uint64_t>(v);
+  };
+  PleNgramSpec spec;
+  spec.vocab_size = vocab_size;
+  spec.ngram_size = ngram_size;
+  spec.heads_per_ngram = heads_per_ngram;
+  spec.ple_layer_index = ple_layer_index;
+  // 默认值与 ple_ngram_spec_from_gguf / ninfer-t10 gguf_native.cpp:153-162 一致。
+  spec.vocab_base = env_u64("PT10_GPU_PLE_NGRAM_VOCAB_BASE", 10000000ULL);
+  spec.divisible_by = env_u64("PT10_GPU_PLE_NGRAM_DIVISIBLE_BY", 512ULL);
+  spec.seed = env_u64("PT10_GPU_PLE_NGRAM_SEED", 1234ULL);
+  return derive_ple_ngram_constants(spec);
 }
 
 PleNgramConstants ple_ngram_constants_from_gguf(const GgufFile& file, std::uint32_t vocab_size) {
