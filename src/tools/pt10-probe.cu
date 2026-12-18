@@ -6,12 +6,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
 
+#include "gpu_ops.hpp"
 #include "kernels.hpp"
 #include "probe_support.hpp"
 
@@ -317,6 +319,88 @@ int main(int argc, char** argv) {
       lmhead_prune_sm75_destroy(&st);
     }
     ck(cudaFree(dw), "f");
+  }
+
+  // ---- 8) full_attn（T-28：单遍 online softmax 重写前后的 A/B 口径）----
+  // 几何取 T-18 真实热点：n_heads=32, n_kv_heads=4, head_dim=128（GQA group=8）。
+  //   full_attn_dense_2048  ：n_pos=2048 稠密（长上下文每层每 token 的实际几何）
+  //   full_attn_dense_512   ：n_pos=512 稠密（短上下文）
+  //   full_attn_masked_2048 ：n_pos=2048 + QSA-style pos_mask（64-pos 块、每 4 块选 1 块，
+  //                           8/32 块 = 512/2048 位置参与 softmax）
+  // 字节分子：K+V 每 head 实读量 = n_heads * n_pos * head_dim * 2 * 4 B（每个 q head 都读
+  // 一份 K/V；GQA 的 8 个 q head 共享同一 kv head，L2 命中时 DRAM 流量远低于此，口径见
+  // src/kernels/PORTING.md §4.2）。
+  {
+    struct AttnCfg {
+      int n_pos, n_heads, n_kv_heads, hd;
+      bool masked;
+      const char* name;
+    };
+    const AttnCfg cfgs[] = {
+        {2048, 32, 4, 128, false, "full_attn_dense_2048"},
+        {512, 32, 4, 128, false, "full_attn_dense_512"},
+        {2048, 32, 4, 128, true, "full_attn_masked_2048"},
+    };
+    auto fill_attn = [](std::vector<float>& v, std::uint32_t seed) {
+      std::uint32_t x = seed ? seed : 1u;
+      for (float& f : v) {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        f = ((float)(x & 0xffffffu) / 8388608.0f) - 1.0f;  // [-1, 1)
+      }
+    };
+    const int fa_iters = (iters < 50) ? 50 : iters;
+    for (const AttnCfg& c : cfgs) {
+      const std::size_t qn = (std::size_t)c.n_heads * c.hd;
+      const std::size_t kvn = (std::size_t)c.n_pos * c.n_kv_heads * c.hd;
+      std::vector<float> hq(qn), hk(kvn), hv(kvn), hg(qn);
+      fill_attn(hq, 0x1234567u + (std::uint32_t)c.n_pos);
+      fill_attn(hk, 0x89abcdefu + (std::uint32_t)c.n_pos);
+      fill_attn(hv, 0x5a5a5a5au + (std::uint32_t)c.n_pos);
+      fill_attn(hg, 0x13579bdfu + (std::uint32_t)c.n_pos);
+      std::vector<unsigned char> hmask;
+      if (c.masked) {
+        hmask.assign((std::size_t)c.n_pos, 0);
+        for (int b = 0; b < c.n_pos / 64; ++b) {
+          if (b % 4 != 0) continue;
+          for (int p = b * 64; p < b * 64 + 64 && p < c.n_pos; ++p) hmask[(std::size_t)p] = 1;
+        }
+      }
+      float *dq = nullptr, *dk = nullptr, *dv = nullptr, *dg = nullptr, *dout = nullptr,
+            *dy = nullptr;
+      unsigned char* dmask = nullptr;
+      ck(cudaMalloc(&dq, qn * 4), "fa q");
+      ck(cudaMalloc(&dk, kvn * 4), "fa k");
+      ck(cudaMalloc(&dv, kvn * 4), "fa v");
+      ck(cudaMalloc(&dg, qn * 4), "fa gate");
+      ck(cudaMalloc(&dout, qn * 4), "fa out");
+      ck(cudaMalloc(&dy, qn * 4), "fa y");
+      ck(cudaMemcpy(dq, hq.data(), qn * 4, cudaMemcpyHostToDevice), "fa q h2d");
+      ck(cudaMemcpy(dk, hk.data(), kvn * 4, cudaMemcpyHostToDevice), "fa k h2d");
+      ck(cudaMemcpy(dv, hv.data(), kvn * 4, cudaMemcpyHostToDevice), "fa v h2d");
+      ck(cudaMemcpy(dg, hg.data(), qn * 4, cudaMemcpyHostToDevice), "fa gate h2d");
+      if (!hmask.empty()) {
+        ck(cudaMalloc(&dmask, hmask.size()), "fa mask");
+        ck(cudaMemcpy(dmask, hmask.data(), hmask.size(), cudaMemcpyHostToDevice), "fa mask h2d");
+      }
+      const double ms = time_ms(
+          [&] {
+            gpu_full_attn(dq, dk, dv, (std::int64_t)c.n_pos, (std::int64_t)c.n_heads,
+                          (std::int64_t)c.n_kv_heads, (std::int64_t)c.hd, dout, dg, dy, dmask,
+                          nullptr);
+          },
+          2, fa_iters);
+      const double bytes = 2.0 * (double)c.n_heads * (double)c.n_pos * (double)c.hd * 4.0;
+      add_entry(c.name, "F32", bytes, ms);
+      ck(cudaFree(dq), "f");
+      ck(cudaFree(dk), "f");
+      ck(cudaFree(dv), "f");
+      ck(cudaFree(dg), "f");
+      ck(cudaFree(dout), "f");
+      ck(cudaFree(dy), "f");
+      if (dmask != nullptr) ck(cudaFree(dmask), "f");
+    }
   }
 
   size_t free_after = 0, total_after = 0;

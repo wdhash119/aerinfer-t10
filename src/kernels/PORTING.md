@@ -18,7 +18,7 @@ GPU 负载条件：
 | 文件 | SPDX | provenance / 说明 |
 |---|---|---|
 | `src/kernels/block_decode.hpp` | Apache-2.0 | 自写：GGUF 块布局与 CPU/GPU 共用解码公式（Q8_0/Q4_0/Q4_K/Q5_K/Q6_K/Q8_1/IQ4_NL）；IQ4_NL 为 T-15 补入（码表 `kvalues_iq4nl` 与 `src/gguf/dequant.cpp` 一致，16 个值逐值相同；公式低 16 元素取低 nibble、高 16 元素取高 nibble）；M3-2 起 `iq4nl_value()` 改为 4 个 32-bit 立即数寄存器合成（0 stack，逐值相同，见 §7） |
-| `src/kernels/gpu_ops.{hpp,cu}` | Apache-2.0 | 自写：非 GEMV 设备算子；M3-2 additive 追加小/融合算子（add/mul/axpy/add_scaled_dev/scale_dev/weighted_sum/silu_mul/bias_add/deinterleave_qgate/expand_heads/bf16_to_f32/f16_to_f32/gather_rows，异步、显式 `__fmul_rn`/`__fadd_rn`） |
+| `src/kernels/gpu_ops.{hpp,cu}` | Apache-2.0 | 自写：非 GEMV 设备算子；M3-2 additive 追加小/融合算子（add/mul/axpy/add_scaled_dev/scale_dev/weighted_sum/silu_mul/bias_add/deinterleave_qgate/expand_heads/bf16_to_f32/f16_to_f32/gather_rows，异步、显式 `__fmul_rn`/`__fadd_rn`）；M7-1（T-28）重写 `full_attn_kernel` 为单遍在线 softmax + warp 并行点积（旧实现改名 `full_attn_generic_kernel` 保留为回退，见 §8） |
 | `src/tools/probe-t10-2026-12-18-kernel-{baseline,optimized}.json` | - | M3-2 同会话 A/B 对照（旧二进制 `/public/src/pt10-w-kernel2/build/src/tools/pt10-probe` 3 轮 vs 新构建 3 轮，--iters 20；日志在远程 `/public/src/pt10-kernel/logs/`） |
 | `src/kernels/dot_gemv.cu` | Apache-2.0 | 自写：dot_f32 / gemv_f32 / gemv_quant（6 种量化：Q8_0/Q4_0/Q4_K/Q5_K/Q6_K/**IQ4_NL**）/ dequant_row（同 6 种）。M3-2 吞吐重构（见 §7）：每 lane 每次迭代 8 元素 + float4 激活 + 4B 权重字 + 8 累加器；配方参考 ninfer-t10 `ggml_bridge_vec.cuh`（Apache-2.0）与 llama.cpp ggml-cuda vec_dot 设计，未复制代码行 |
 | `src/kernels/mmq_gemv.cu` | Apache-2.0 | 自写（照配方重写）：Q8_1 激活量化 + mmvq；M3-2 起 6 种 dtype 全走 dp4a 整数点积 + 寄存器权重字（Q4_K/Q5_K min 项用 `dp4a(0x01010101, x)` 求整数和；Q6_K 无 min 项）；8/4 lane 块组映射（见 §7） |
@@ -73,6 +73,12 @@ stack 与 regs 两个数字都不对**（T-3 与 T-4 两次独立 clean 构建�
 `gemv_quant_kernel<Q4_K>`（实测 0 stack / 50 regs）这一实例上——此为推测，已按实测改正。
 唯一编译警告：`fattn_q8_sm75.cu` 的 `ldmatrix_x2_b16` 未引用（T-3 既有，不影响构建）。
 
+M7-1（T-28）新增 `full_attn_fast_kernel<VEC, FULL>` 四个实例（16:51 构建 ptxas 实测）：`<1,true>`（hd=128）
+42 regs / 16512 B smem、`<1,false>` 40 regs / 16512 B、`<2,true>`（hd=256）48 regs / 16512 B、
+`<2,false>` 47 regs / 16512 B，四个实例 **0 stack / 0 spill**；smem 恒为 16512 B
+（16 warp × 256 float 的合并槽 16,384 B + `sh_m`/`sh_l` 128 B）。旧核只改名为
+`full_attn_generic_kernel`（body 未变），作为通用回退路径。
+
 ## 3. CPU 对拍结果（`pt10_test_kernels`，PASS 0 failures）
 
 ### 3.1 块量化解码
@@ -109,6 +115,12 @@ stack 与 regs 两个数字都不对**（T-3 与 T-4 两次独立 clean 构建�
 - `fattn_q8` vs CPU 参考：d256 重写 causal n=4 rel_l2=1.250e-03（whole 1.628e-03）、G=4 n=20 1.711e-03；
   d128 shale 移植 n=20 rel_l2=1.851e-04；d64 返回 false（Unsupported）。
 - `lmhead_prune_sm75`：n_out=64, n_in=2048，T=1/4 全部 argmax token 与 CPU 精确点积一致（5/5 match）。
+- `gpu_full_attn`（M7-1 重写后，见 §8）：tiny 2/1/8/3 既有 1e-6 纯相对门 out 7.442e-7 / gated 7.280e-7 /
+  masked 4.283e-7（n_pos<=8 走通用回退核）；真实几何 16/2/256 n_pos=512 双判据 rel max 5.980e-4 /
+  abs max 1.192e-7（与重写前同一门，未改）；新增 `test_full_attn_variants` 14 组几何/遮罩
+  （VEC1/2 × FULL true/false、GQA、partial mask、all-masked、hd%4 fallback、未对齐 q、n_pos<=8）
+  最坏 ratio ≤0.067（判据 `|gpu-cpu| <= 1e-6 + 1e-4*|cpu|`），max_abs ≤1.49e-7；
+  全遮罩回退 vs 稠密逐位 `out max|d|=0.000e+00 y max|d|=0.000e+00`。
 
 ## 4. pt10-probe 实测与读数口径
 
@@ -186,6 +198,7 @@ IQ4_NL 37.74），JSON 未入库。同一批内核第三次读数的波动幅度
 | `fattn_q8_d256_rewrite` | 同上的唯一 KV 字节（rows=2080, kv_heads=8, dim=256 → 9,052,160 B） | **陷阱最明显**：每 (token, head) 一个 CTA 重复读 KV；按重复读量折算实际 HBM 读流量约 570 GB/s（接近饱和，来源于重复流量估算而非计数器实测）；4.54 GB/s 只是「有用字节」口径 |
 | `fattn_q8_d128_port` | 唯一 KV 字节（rows=2080, kv_heads=8, dim=128 → 4,526,080 B） | 同上，d128 每 (token, head) CTA 同样重复读 KV；19.36 GB/s 仅作同口径横向比较 |
 | `lmhead_prune_T1` | `n_tiles*ceil(n_in/256)*sizeof(PlaneATileSB)` = 15520×8×1856 = 230,440,960 B（PlaneA 粗索引，219.77 MiB） | 只计 Stage1 PlaneA 读；不含 Stage2 候选 Q6_K 权重读与 workspace 写 |
+| `full_attn_dense_2048/512`、`full_attn_masked_2048`（T-28） | `2*n_heads*n_pos*hd*4`（K+V 每个 q head 读一份：64 MiB / 16 MiB） | **按 q head 重复计数的逻辑读量**；GQA 32/4 下 8 个 q head 共享同一 kv head，L2 命中使有效 DRAM 流量远低于分子（唯一 K/V 仅 8 MiB），新核 GB/s（670–1700）会超过实测峰值，只能作同口径加速比读数，不能当带宽利用率 |
 
 因此：**`gemv_quant`/`mmvq`/`gemv_f32` 的 GB/s 可进 `docs/STATUS.md`**（分子=权重字节、W ≫ L2、口径明确）；
 **`fdec`/`fattn` 的 GB/s 必须带「唯一 KV 字节」口径，不能写成设备带宽利用率**，尤其是
@@ -261,6 +274,8 @@ Q8_1 量化误差已被两边抵消。另有两项独立断言覆盖量化本身
 - 量化 GEMV 的 GB/s 横向对比（如 100 vs 186）——应改报同一 33,554,432 MAC 形状下的 ms 或 ps/elem，
   并注明「没有一个量化 GEMV 打满带宽，瓶颈在内层解码循环」。
 - `PORTING.md` §4 表格与 JSON 不一致时，表格作废，以 JSON 为准。
+- `full_attn_*`（T-28）的新旧 GB/s 是「每 q head 重复读 K/V」口径（见 §4.2），新核 670–1700 GB/s 超过实测
+  峰值 392.6：只能与同口径旧核比加速（186–194× / 109×），不得写成带宽利用率或进 STATUS 带宽表。
 
 ## 5. head-dim 256 处理方式与未支持项
 
@@ -365,3 +380,58 @@ Q6_K/IQ4_NL 为 0.1952/0.1884/0.1653/0.1727/0.1482/0.4002 ms——本轮同会�
 已知限制/未做项：仅 sm_75 实测；Q4_0/Q4_K/Q5_K gemv 仍瓶颈在 nibble 解包与转换（267–313 GB/s，非带宽打满）；
 Q9_0/Q2_K 等其它 dtype 不支持；未为 mmvq 做 M>8；本轮未重新测 12-17 的 fdec/fattn/lmhead 项（probe JSON
 仍含它们，未变设计）。
+
+## 8. M7-1（T-28）FullAttn 内核重写（单遍在线 softmax + warp 并行点积）
+
+背景（T-18 实测）：2056-token 真实长上下文中 FullAttn mixer 390.35 s = 64.4%；旧 `full_attn_kernel`
+每 head 一个 block、blockDim=head_dim，每个线程对每个 pos 重复算整段 q·k 点积并做三遍遍历
+（max / denom / 加权和），计算量 3·n_pos·hd²/head，无 shared、无 warp 归约。
+
+实现（`src/kernels/gpu_ops.cu`，仅改本文件；`gpu_ops.hpp` 与契约不变）：
+
+- `full_attn_fast_kernel<VEC, FULL>`：grid=n_heads、block=512（16 warp）。每 lane 持 hd/32 个 q 分量
+  （hd<=128 用 VEC=1，128<hd<=256 用 VEC=2；FULL=hd 恰为 32*4*VEC 即 128/256 时省越界维判断），
+  K/V 用 `float4` 合并读（32 lane × 16B = 512B = 一行 hd=128），5 次 `__shfl_xor_sync` 归约得
+  `s = (q·k) * rsqrtf(hd)`。
+- 单遍在线 softmax：每个 warp 沿 `pos = warp; pos += 16` 维护自己的 `(m, l, acc[])`，一次扫过 K/V；
+  末尾写 shared（`sh_m/sh_l/sh_acc[warp*256+d]`），以 `gmax = max_w m_w` 合并：
+  `denom = Σ l_w*exp(m_w-gmax)`、`numer = Σ acc_w[d]*exp(m_w-gmax)`、`out = numer/denom`，
+  `y = out / (1 + expf(-gate))`。数学与两遍 max→sum→加权等价，仅 fp32 归约顺序不同。
+- GQA：`kh = h / (n_heads/n_kv_heads)`，行距 `n_kv_heads*head_dim`，与旧核一致。
+- pos_mask（QSA 稀疏）：warp 只看 mask 为真的 pos；若全遮罩（gmax == -inf）整块以稠密口径
+  重跑一遍（与旧核全遮罩回退同语义，避免 -inf/-inf）；该路径与直接稠密逐位相同（实测 0.000e+00）。
+- 回退 `full_attn_generic_kernel`（旧实现原样）：`head_dim % 4 != 0`、q/keys/values 未 16B 对齐、
+  或 `n_pos <= 8`。n_pos<=8 回退是为了保留既有 tiny 纯相对 1e-6 门（并行归约重排会让相消近零元素
+  的相对误差到 ~1.4e-6，绝对误差 ~1e-7）；该长度注意力耗时微不足道。
+
+pt10-probe（新增 3 条目：`full_attn_dense_2048` / `full_attn_dense_512` / `full_attn_masked_2048`；
+几何 32/4/128，masked = 64-pos 块每 4 块选 1 块 = 512/2048 位置；warmup 2、iters = max(20,50)=50）。
+命令：`CUDA_VISIBLE_DEVICES=0 ./build/src/tools/pt10-probe --iters 20 --out <json>`，四卡 0 MiB、
+独占 `/public/src/pt10-gpu.lock`。基线臂 = 改 gpu_ops.cu 前用同一新 probe 二进制（旧核）；新臂 = 重写后
+同二进制重编。各 3 轮中位（JSON 在远程 `/public/src/pt10-attn/logs/attn-probe-{baseline,new}-r{1,2,3}.json`，
+本地证据 `.context/pt10-2026-12/evidence/m7-attn/logs/`）：
+
+| 条目 | 基线中位 ms | 新中位 ms | 加速 | 新 GB/s（逻辑口径，见 §4.2） |
+|---|---:|---:|---:|---:|
+| full_attn_dense_2048 | 18.6107 | 0.0970 | **191.9×** | 691.9 |
+| full_attn_dense_512 | 4.0840 | 0.0210 | **194.5×** | 799.8 |
+| full_attn_masked_2048 | 4.2850 | 0.0393 | **109.0×** | 1707.2 |
+
+（基线三轮 18.6107/18.5446/18.6395、4.0840/4.0840/4.0841、4.2850/4.2850/4.2856；新三轮
+0.0946/0.0970/0.0991、0.0210/0.0210/0.0214、0.0393/0.0393/0.0398；两臂 peak_read：基线 r1/r2/r3 384.38 / 392.51 / 392.89、新 384.60 / 392.67 / 392.66 GB/s。
+GB/s 分子为每 q head 重复读 K/V 量 64/16 MiB，超峰值属 L2 命中，仅同口径可比。）
+
+门结果（远程 `/public/src/pt10-attn/logs/attn-test-*.log`）：`pt10_test_kernels` rc=0 PASS 0 failures；
+`pt10_test_gpu_ops` 合成 rc=77 PASS 0 failures（既有 1e-6 / 1e-3 门与容差未改，仅追加
+`test_full_attn_variants` 14 组用例 + 全遮罩逐位检查，共 9 个新断言组）；真实整模 40 层 3-token
+（单进程独占 GPU0，PT10_REAL_WEIGHTS=1）：golden 10/10、top1=4960、nan=inf=0、
+logits min/max/mean -14.3413/22.7589/-1.51971、hidden mean -0.07567 max|.|=21.2416，与 M6-3/T-27 逐项一致。
+变异 M1（fast 核 `use_mask=false` 忽略 pos_mask）被 3 组 partial-mask 用例 × out/y 共 6 处断言杀死
+（rc=1，max_abs 0.13–0.32），恢复 sha256 一致重编后 PASS。
+
+限制：仅 sm_75；fast 核 32 blocks 占 56 SM 中的 32 个（未做 split-K，n_pos 很大时仍有余量）；
+未做分块 tile 级 mask 跳块（mask 逐字节读，L1/L2 命中）；本轮未跑真实 2056-token 长上下文（T-18 的
+FullAttn 占比将随之下降，需另轮整模测）；`pt10_test_gpu_model` 真实 run 所在共享树含 T-29/T-30 在途改动
+（日志含 expert-cache 计数），故 3-token wall 1116.5 ms vs T-27 1107.1 ms 不作 T-28 归因（n_pos<=3
+本来也走通用核）。provenance：全部自写，SPDX Apache-2.0，未引入第三方代码行。
+

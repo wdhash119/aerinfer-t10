@@ -271,12 +271,27 @@ __global__ void gdn_out_norm_kernel(const float* __restrict__ v_out, const float
 
 // ---------------------------------------------------------------------------
 // FullAttention 本体（B=1 decode 单 token，GQA；model.cpp:375-425）
-// 每 block 一个 head；每线程一个 d；对 pos 顺序循环（与 CPU 一致的顺序累加）。
 // q: [n_heads, head_dim]；keys/values: [n_pos, n_kv_heads, head_dim]；
 // out: [n_heads, head_dim]（未乘 gate）；gate: [n_heads, head_dim]；y: [n_heads, head_dim]
+//
+// M7-1（T-28）重写：旧实现（full_attn_generic_kernel，保留为通用回退）每 head 一个 block、
+// blockDim=head_dim，每线程对每个 pos 重复算整段 q·k 点积并做三遍遍历（max / denom /
+// 加权和），计算量 3·n_pos·hd²/head，无共享内存与 warp 归约；T-18 长上下文 2056 token 下
+// FullAttn mixer 占整模 64.4%。
+//
+// 新实现（full_attn_fast_kernel；head_dim % 4 == 0 且 q/keys/values 16B 对齐）：
+//   - warp 并行点积：每 lane 负责 hd/32 个分量（float4 合并读，32 lane × 16B = 512B =
+//     一行 hd=128 的 K），5 次 __shfl_xor_sync 归约得到 s = (q·k) * rsqrtf(hd)；
+//   - 单遍在线 softmax：每个 warp 沿 pos 步进（pos = warp; pos += n_warps）维护自己的
+//     (m, l, acc[])；一次读 K 与 V，不再重复点积；末尾在 shared 内存按 m = max_w m_w
+//     合并（l 与 acc 各乘 exp(m_w - m)），与两遍 max→sum→加权数学等价，仅 fp32 归约
+//     顺序不同（见报告数值差）；
+//   - GQA：kh = h / (n_heads / n_kv_heads)，K/V 行按 (pos * n_kv_heads + kh) * hd 寻址；
+//   - pos_mask：每个 warp 只处理 mask 为真的 pos（null = 稠密）；若没有任何 warp 命中
+//     （全遮罩），整块以稠密口径重跑一遍（与旧核全遮罩回退语义一致，避免 -inf/-inf）。
 // ---------------------------------------------------------------------------
 
-__global__ void full_attn_kernel(const float* __restrict__ q, const float* __restrict__ keys,
+__global__ void full_attn_generic_kernel(const float* __restrict__ q, const float* __restrict__ keys,
                                  const float* __restrict__ values, long long n_pos, long long n_heads,
                                  long long n_kv_heads, long long head_dim,
                                  const unsigned char* __restrict__ pos_mask, float* __restrict__ out,
@@ -353,6 +368,159 @@ __global__ void full_attn_kernel(const float* __restrict__ q, const float* __res
   }
   out[h * head_dim + d] = acc;
   y[h * head_dim + d] = acc / (1.0f + expf(-gate[h * head_dim + d]));
+}
+
+// fast 路径：warp 并行点积 + 单遍在线 softmax + shared 合并（见上方说明）。
+// VEC = 每 lane 负责的 float4 个数（1: hd<=128；2: 128<hd<=256）；
+// FULL = head_dim 恰为 32*4*VEC（128 / 256）时省掉越界维判断。
+constexpr int kAttnWarps = 16;               // 512 线程 / block
+constexpr int kAttnThreads = kAttnWarps * 32;
+constexpr int kAttnShStride = 256;           // shared acc 每 warp 槽位（head_dim <= 256）
+
+template <int VEC, bool FULL>
+__global__ __launch_bounds__(kAttnThreads) void full_attn_fast_kernel(
+    const float* __restrict__ q, const float* __restrict__ keys,
+    const float* __restrict__ values, long long n_pos, long long n_heads, long long n_kv_heads,
+    long long head_dim, const unsigned char* __restrict__ pos_mask, float* __restrict__ out,
+    const float* __restrict__ gate, float* __restrict__ y) {
+  constexpr int kVecDim = 4 * VEC;  // 每 lane 负责的维数
+  const long long h = (long long)blockIdx.x;
+  if (h >= n_heads) return;
+  const int tid = (int)threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const long long kh = h / (n_heads / n_kv_heads);
+  const long long row_stride = n_kv_heads * head_dim;  // pos 之间（同一 kh）的步长
+  const float* qh = q + h * head_dim;
+  const float* kbase = keys + kh * head_dim;
+  const float* vbase = values + kh * head_dim;
+  const int dim_base = lane * kVecDim;
+  const bool lane_full = FULL || (dim_base + kVecDim <= (int)head_dim);
+
+  // q 分量常驻寄存器（越界维为 0，不参与点积）。
+  float qreg[kVecDim];
+  if (lane_full) {
+#pragma unroll
+    for (int j = 0; j < VEC; ++j) {
+      const float4 t = *reinterpret_cast<const float4*>(qh + dim_base + 4 * j);
+      qreg[4 * j + 0] = t.x;
+      qreg[4 * j + 1] = t.y;
+      qreg[4 * j + 2] = t.z;
+      qreg[4 * j + 3] = t.w;
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < kVecDim; ++i) {
+      const int d = dim_base + i;
+      qreg[i] = (d < (int)head_dim) ? qh[d] : 0.0f;
+    }
+  }
+
+  __shared__ float sh_m[kAttnWarps];
+  __shared__ float sh_l[kAttnWarps];
+  __shared__ float sh_acc[kAttnWarps * kAttnShStride];
+
+  const float scale = rsqrtf((float)head_dim);
+  float m = -INFINITY;
+  float l = 0.0f;
+  float acc[kVecDim];
+#pragma unroll
+  for (int i = 0; i < kVecDim; ++i) acc[i] = 0.0f;
+  // dense_only：pos_mask == nullptr 时为真；若带 mask 但全遮罩，pass 1 重跑稠密口径。
+  bool dense_only = (pos_mask == nullptr);
+  for (int pass = 0; pass < 2; ++pass) {
+    const bool use_mask = !dense_only;
+    // ---- 单遍扫描：每个 warp 处理 pos ≡ warp (mod kAttnWarps) ----
+    for (long long pos = warp; pos < n_pos; pos += kAttnWarps) {
+      if (use_mask && !pos_mask[pos]) continue;
+      const float* kk = kbase + pos * row_stride;
+      float dot = 0.0f;
+      if (lane_full) {
+#pragma unroll
+        for (int j = 0; j < VEC; ++j) {
+          const float4 kv = *reinterpret_cast<const float4*>(kk + dim_base + 4 * j);
+          dot += qreg[4 * j + 0] * kv.x;
+          dot += qreg[4 * j + 1] * kv.y;
+          dot += qreg[4 * j + 2] * kv.z;
+          dot += qreg[4 * j + 3] * kv.w;
+        }
+      } else {
+#pragma unroll
+        for (int i = 0; i < kVecDim; ++i) {
+          const int d = dim_base + i;
+          if (d < (int)head_dim) dot += qreg[i] * kk[d];
+        }
+      }
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
+      const float s = dot * scale;
+      const float m_new = fmaxf(m, s);
+      const float alpha = (m == -INFINITY) ? 0.0f : expf(m - m_new);
+      const float p = expf(s - m_new);
+      l = l * alpha + p;
+      const float* vv = vbase + pos * row_stride;
+      if (lane_full) {
+#pragma unroll
+        for (int j = 0; j < VEC; ++j) {
+          const float4 vv4 = *reinterpret_cast<const float4*>(vv + dim_base + 4 * j);
+          acc[4 * j + 0] = acc[4 * j + 0] * alpha + p * vv4.x;
+          acc[4 * j + 1] = acc[4 * j + 1] * alpha + p * vv4.y;
+          acc[4 * j + 2] = acc[4 * j + 2] * alpha + p * vv4.z;
+          acc[4 * j + 3] = acc[4 * j + 3] * alpha + p * vv4.w;
+        }
+      } else {
+#pragma unroll
+        for (int i = 0; i < kVecDim; ++i) {
+          const int d = dim_base + i;
+          if (d < (int)head_dim) acc[i] = acc[i] * alpha + p * vv[d];
+        }
+      }
+      m = m_new;
+    }
+    // ---- 汇总到 shared ----
+    if (lane == 0) {
+      sh_m[warp] = m;
+      sh_l[warp] = l;
+    }
+#pragma unroll
+    for (int i = 0; i < kVecDim; ++i) {
+      const int d = dim_base + i;
+      if (d < (int)head_dim) sh_acc[warp * kAttnShStride + d] = acc[i];
+    }
+    __syncthreads();
+    float gmax = -INFINITY;
+#pragma unroll
+    for (int w = 0; w < kAttnWarps; ++w) gmax = fmaxf(gmax, sh_m[w]);
+    if (gmax == -INFINITY && !dense_only) {
+      // 全遮罩回退：所有线程看到同一个 gmax，整块以稠密口径重跑（pass 1）。
+      dense_only = true;
+      m = -INFINITY;
+      l = 0.0f;
+#pragma unroll
+      for (int i = 0; i < kVecDim; ++i) acc[i] = 0.0f;
+      __syncthreads();  // 所有线程读完 shared 后再进入下一 pass 覆写
+      continue;
+    }
+    // ---- 合并 + 写 out / y（tid < head_dim）----
+    if (tid < (int)head_dim) {
+      const int d = tid;
+      float denom = 0.0f;
+      float numer = 0.0f;
+#pragma unroll
+      for (int w = 0; w < kAttnWarps; ++w) {
+        const float mw = sh_m[w];
+        if (mw == -INFINITY) continue;
+        const float f = expf(mw - gmax);
+        denom += sh_l[w] * f;
+        numer += sh_acc[w * kAttnShStride + d] * f;
+      }
+      const float res = numer / denom;
+      const long long off = h * head_dim + d;
+      out[off] = res;
+      y[off] = res / (1.0f + expf(-gate[off]));
+    }
+    break;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1037,9 +1205,47 @@ void gpu_full_attn(const float* q, const float* keys, const float* values, std::
     throw Error(Error::Code::InvalidArgument, "gpu_full_attn: head_dim must be <= 256");
   }
   cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
-  full_attn_kernel<<<(int)n_heads, (int)head_dim, 0, s>>>(
-      q, keys, values, (long long)n_pos, (long long)n_heads, (long long)n_kv_heads,
-      (long long)head_dim, pos_mask, out, gate, y);
+  // fast 路径：head_dim 为 4 的倍数、q/keys/values 16B 对齐、且 n_pos > 8（float4 读）；
+  // 否则走通用回退核。n_pos <= 8 回退的理由：单遍在线 softmax 的 warp 归约/合并改变了
+  // fp32 舍入顺序，在 tiny 几何（n_pos=3、输出存在相消近零元素）上纯相对误差会到
+  // ~1.4e-6（绝对误差 ~1e-7）；这种长度的注意力耗时微不足道，保留旧核（与 CPU 参考同序）
+  // 逐位语义，不改动既有 tiny 纯相对 1e-6 门。n_pos > 8 的 fast 路径由双判据（rel+abs）
+  // 对拍覆盖（test_full_attn_variants 与 16/2/256 真实几何）。
+  const auto aligned16 = [](const void* p) {
+    return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0;
+  };
+  const bool fast_ok = (head_dim % 4 == 0) && n_pos > 8 && aligned16(q) && aligned16(keys) &&
+                       aligned16(values);
+  if (!fast_ok) {
+    full_attn_generic_kernel<<<(int)n_heads, (int)head_dim, 0, s>>>(
+        q, keys, values, (long long)n_pos, (long long)n_heads, (long long)n_kv_heads,
+        (long long)head_dim, pos_mask, out, gate, y);
+    ck(cudaGetLastError(), "gpu_full_attn launch");
+    return;
+  }
+  const dim3 grid((unsigned)n_heads);
+  const dim3 block(kAttnThreads);
+  if (head_dim <= 128) {
+    if (head_dim == 128) {
+      full_attn_fast_kernel<1, true><<<grid, block, 0, s>>>(
+          q, keys, values, (long long)n_pos, (long long)n_heads, (long long)n_kv_heads,
+          (long long)head_dim, pos_mask, out, gate, y);
+    } else {
+      full_attn_fast_kernel<1, false><<<grid, block, 0, s>>>(
+          q, keys, values, (long long)n_pos, (long long)n_heads, (long long)n_kv_heads,
+          (long long)head_dim, pos_mask, out, gate, y);
+    }
+  } else {
+    if (head_dim == 256) {
+      full_attn_fast_kernel<2, true><<<grid, block, 0, s>>>(
+          q, keys, values, (long long)n_pos, (long long)n_heads, (long long)n_kv_heads,
+          (long long)head_dim, pos_mask, out, gate, y);
+    } else {
+      full_attn_fast_kernel<2, false><<<grid, block, 0, s>>>(
+          q, keys, values, (long long)n_pos, (long long)n_heads, (long long)n_kv_heads,
+          (long long)head_dim, pos_mask, out, gate, y);
+    }
+  }
   ck(cudaGetLastError(), "gpu_full_attn launch");
 }
 

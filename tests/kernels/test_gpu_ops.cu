@@ -576,6 +576,213 @@ void test_full_attn() {
 }
 
 // ---------------------------------------------------------------------------
+// 3b) FullAttention 变体（M7-1 / T-28：单遍在线 softmax fast 路径的几何 + 遮罩覆盖）
+//   覆盖：fast 路径 VEC=1/2 × FULL true/false（hd=64/100/128/132/256）、GQA group>1、
+//   n_pos 非 warp 倍数（9/17/19/33/40/64）、QSA 式稀疏 pos_mask、全遮罩回退（与稠密
+//   逐位相同）、通用回退路径（hd=6 非 4 倍数、q 指针未 16B 对齐、n_pos<=8 tiny）。
+//   容差：注意力输出存在相消近零元素，按本文件头注释不能用纯相对判据；这里用尺度感知
+//   双判据 check_close_scaled：|gpu-cpu| <= 1e-6 + 1e-4*|cpu|（近零用绝对误差兜底、
+//   O(1) 用相对误差约束）。
+// ---------------------------------------------------------------------------
+
+// 尺度感知双判据（M7-1 新增，用于 3b 变体测试）：要求
+//   |gpu - cpu| <= abs_tol + rel_tol * |cpu|
+// 对所有元素成立：近零元素由绝对误差兜底（纯相对误差在相消近零处不可用，见文件头
+// 注释），O(1) 元素由相对误差约束。输出 max|d| 与最坏 ratio（≤1 通过）。
+void check_close_scaled(const char* name, const std::vector<float>& gpu,
+                        const std::vector<float>& cpu, double rel_tol, double abs_tol) {
+  double max_abs = 0.0;
+  double worst = 0.0;
+  for (std::size_t i = 0; i < gpu.size(); ++i) {
+    const double d = std::fabs((double)gpu[i] - (double)cpu[i]);
+    max_abs = std::max(max_abs, d);
+    worst = std::max(worst, d / (abs_tol + rel_tol * std::fabs((double)cpu[i])));
+  }
+  std::printf("  %-46s n=%zu max_abs=%.3e worst_ratio=%.3f\n", name, gpu.size(), max_abs,
+              worst);
+  CHECK(worst <= 1.0, "%s: |gpu-cpu| > abs(%.0e)+rel(%.0e)*|cpu| (worst ratio %.3f, max_abs %.3e)",
+        name, abs_tol, rel_tol, worst, max_abs);
+}
+
+// CPU 参考（与 test_full_attn / test_real_geometry_ops 同构：float 顺序累加）。
+void full_attn_cpu_ref(const std::vector<float>& q, const std::vector<float>& keys,
+                       const std::vector<float>& values, std::int64_t n_pos,
+                       std::int64_t n_heads, std::int64_t n_kv_heads, std::int64_t head_dim,
+                       const std::vector<std::uint8_t>* mask, const std::vector<float>& gate,
+                       std::vector<float>* out, std::vector<float>* y) {
+  const float inv_sqrt_hd = 1.0f / std::sqrt((float)head_dim);
+  const std::int64_t group = n_heads / n_kv_heads;
+  out->assign((std::size_t)(n_heads * head_dim), 0.0f);
+  y->assign((std::size_t)(n_heads * head_dim), 0.0f);
+  std::vector<float> scores((std::size_t)n_pos, 0.0f);
+  const bool use_mask = (mask != nullptr);
+  for (std::int64_t h = 0; h < n_heads; ++h) {
+    const std::int64_t kh = h / group;
+    float max_score = -std::numeric_limits<float>::infinity();
+    for (std::int64_t pos = 0; pos < n_pos; ++pos) {
+      if (use_mask && !(*mask)[(std::size_t)pos]) continue;
+      const float* kk = keys.data() + (pos * n_kv_heads + kh) * head_dim;
+      float s = 0.0f;
+      for (std::int64_t d = 0; d < head_dim; ++d) s += q[(std::size_t)(h * head_dim + d)] * kk[d];
+      s *= inv_sqrt_hd;
+      scores[(std::size_t)pos] = s;
+      if (s > max_score) max_score = s;
+    }
+    float denom = 0.0f;
+    for (std::int64_t pos = 0; pos < n_pos; ++pos) {
+      if (use_mask && !(*mask)[(std::size_t)pos]) continue;
+      scores[(std::size_t)pos] = std::exp(scores[(std::size_t)pos] - max_score);
+      denom += scores[(std::size_t)pos];
+    }
+    for (std::int64_t d = 0; d < head_dim; ++d) {
+      float acc = 0.0f;
+      for (std::int64_t pos = 0; pos < n_pos; ++pos) {
+        if (use_mask && !(*mask)[(std::size_t)pos]) continue;
+        acc += (scores[(std::size_t)pos] / denom) *
+               values[(std::size_t)((pos * n_kv_heads + kh) * head_dim + d)];
+      }
+      const std::size_t idx = (std::size_t)(h * head_dim + d);
+      (*out)[idx] = acc;
+      (*y)[idx] = acc * sigmoid_cpu(gate[idx]);
+    }
+  }
+}
+
+struct FullAttnGpuResult {
+  std::vector<float> out;
+  std::vector<float> y;
+};
+
+FullAttnGpuResult run_full_attn_gpu(const std::vector<float>& q, const std::vector<float>& keys,
+                                    const std::vector<float>& values, std::int64_t n_pos,
+                                    std::int64_t n_heads, std::int64_t n_kv_heads,
+                                    std::int64_t head_dim, const std::vector<std::uint8_t>* mask,
+                                    const std::vector<float>& gate, bool misalign_q) {
+  const std::int64_t qn = n_heads * head_dim;
+  float* dq_alloc = nullptr;
+  float* dq = nullptr;
+  if (misalign_q) {
+    cuda_check(cudaMalloc(&dq_alloc, (std::size_t)(qn + 1) * sizeof(float)), "alloc q+1");
+    cuda_check(cudaMemcpy(dq_alloc + 1, q.data(), (std::size_t)qn * sizeof(float),
+                          cudaMemcpyHostToDevice),
+               "H2D q(offset)");
+    dq = dq_alloc + 1;  // 4B 偏移：不满足 16B 对齐 → 走通用回退核
+  } else {
+    dq = dalloc_and_copy(q);
+  }
+  float* dkeys = dalloc_and_copy(keys);
+  float* dvalues = dalloc_and_copy(values);
+  float* dgate = dalloc_and_copy(gate);
+  float* dout = nullptr;
+  float* dy = nullptr;
+  cuda_check(cudaMalloc(&dout, (std::size_t)qn * sizeof(float)), "alloc attn out");
+  cuda_check(cudaMalloc(&dy, (std::size_t)qn * sizeof(float)), "alloc attn y");
+  std::uint8_t* dmask = nullptr;
+  if (mask != nullptr) dmask = dalloc_and_copy(*mask);
+  gpu_full_attn(dq, dkeys, dvalues, n_pos, n_heads, n_kv_heads, head_dim, dout, dgate, dy, dmask);
+  cuda_check(cudaDeviceSynchronize(), "sync full_attn variant");
+  FullAttnGpuResult r;
+  r.out.resize((std::size_t)qn);
+  r.y.resize((std::size_t)qn);
+  cuda_check(cudaMemcpy(r.out.data(), dout, r.out.size() * sizeof(float),
+                        cudaMemcpyDeviceToHost),
+             "D2H out");
+  cuda_check(cudaMemcpy(r.y.data(), dy, r.y.size() * sizeof(float), cudaMemcpyDeviceToHost),
+             "D2H y");
+  cudaFree(dq_alloc != nullptr ? (void*)dq_alloc : (void*)dq);
+  cudaFree(dkeys);
+  cudaFree(dvalues);
+  cudaFree(dgate);
+  cudaFree(dout);
+  cudaFree(dy);
+  if (dmask != nullptr) cudaFree(dmask);
+  return r;
+}
+
+void test_full_attn_variants() {
+  std::printf("[test] gpu_full_attn variants (online-softmax fast path / fallbacks)\n");
+  struct Case {
+    const char* name;
+    std::int64_t n_pos, n_heads, n_kv_heads, head_dim;
+    int mask_kind;  // 0 dense(null), 1 partial (i%3!=1), 2 all-zero
+    bool misalign_q;
+  };
+  const Case cases[] = {
+      {"full_attn_v 32/4/128 n_pos=9 dense", 9, 32, 4, 128, 0, false},
+      {"full_attn_v 4/2/128 n_pos=17 dense", 17, 4, 2, 128, 0, false},
+      {"full_attn_v 32/4/128 n_pos=64 partial-mask", 64, 32, 4, 128, 1, false},
+      {"full_attn_v 2/1/64 n_pos=33 dense (VEC1 nonfull)", 33, 2, 1, 64, 0, false},
+      {"full_attn_v 12/3/100 n_pos=9 dense (VEC1 nonfull)", 9, 12, 3, 100, 0, false},
+      {"full_attn_v 8/2/128 n_pos=40 partial-mask", 40, 8, 2, 128, 1, false},
+      {"full_attn_v 4/4/128 n_pos=20 all-masked fallback", 20, 4, 4, 128, 2, false},
+      {"full_attn_v 4/2/256 n_pos=17 dense (VEC2 full)", 17, 4, 2, 256, 0, false},
+      {"full_attn_v 4/2/256 n_pos=19 partial-mask", 19, 4, 2, 256, 1, false},
+      {"full_attn_v 2/1/132 n_pos=17 dense (VEC2 nonfull)", 17, 2, 1, 132, 0, false},
+      {"full_attn_v 4/2/6 n_pos=11 dense (generic hd%4)", 11, 4, 2, 6, 0, false},
+      {"full_attn_v 4/2/6 n_pos=11 partial-mask (generic)", 11, 4, 2, 6, 1, false},
+      {"full_attn_v 2/1/128 n_pos=17 misaligned-q (generic)", 17, 2, 1, 128, 0, true},
+      {"full_attn_v 32/4/128 n_pos=3 tiny (generic n_pos<=8)", 3, 32, 4, 128, 0, false},
+  };
+  int ci = 0;
+  for (const Case& c : cases) {
+    const std::int64_t qn = c.n_heads * c.head_dim;
+    const std::int64_t kvn = c.n_pos * c.n_kv_heads * c.head_dim;
+    const std::uint32_t sd = 900u + (std::uint32_t)(ci++ * 17);
+    const std::vector<float> q = uniform_f32(qn, sd + 0);
+    const std::vector<float> keys = uniform_f32(kvn, sd + 1);
+    const std::vector<float> values = uniform_f32(kvn, sd + 2);
+    const std::vector<float> gate = uniform_f32(qn, sd + 3);
+    std::vector<std::uint8_t> mask;
+    const std::vector<std::uint8_t>* cpu_mask = nullptr;
+    if (c.mask_kind == 1) {
+      mask.assign((std::size_t)c.n_pos, 0);
+      for (std::int64_t i = 0; i < c.n_pos; ++i) mask[(std::size_t)i] = ((i % 3) != 1) ? 1 : 0;
+      cpu_mask = &mask;
+    } else if (c.mask_kind == 2) {
+      mask.assign((std::size_t)c.n_pos, 0);  // 全遮罩：期望回退稠密语义
+      cpu_mask = nullptr;                    // 参考用稠密
+    }
+    const std::vector<std::uint8_t>* gpu_mask = mask.empty() ? nullptr : &mask;
+    const FullAttnGpuResult g = run_full_attn_gpu(q, keys, values, c.n_pos, c.n_heads, c.n_kv_heads,
+                                                  c.head_dim, gpu_mask, gate, c.misalign_q);
+    // 有限性：NaN/Inf 必须为 0。
+    std::int64_t nonfinite = 0;
+    for (float v : g.out) nonfinite += std::isfinite(v) ? 0 : 1;
+    for (float v : g.y) nonfinite += std::isfinite(v) ? 0 : 1;
+    CHECK(nonfinite == 0, "%s: nonfinite outputs=%lld", c.name, (long long)nonfinite);
+    std::vector<float> cout, cy;
+    full_attn_cpu_ref(q, keys, values, c.n_pos, c.n_heads, c.n_kv_heads, c.head_dim, cpu_mask, gate,
+                      &cout, &cy);
+    check_close_scaled(c.name, g.out, cout, 1e-4, 1e-6);
+    const std::string yn = std::string(c.name) + " y";
+    check_close_scaled(yn.c_str(), g.y, cy, 1e-4, 1e-6);
+  }
+
+  // 全遮罩回退与稠密路径逐位相同（fast 路径 n_pos=20）。
+  {
+    const std::int64_t n_pos = 20, n_heads = 4, n_kv_heads = 4, head_dim = 128;
+    const std::int64_t qn = n_heads * head_dim, kvn = n_pos * n_kv_heads * head_dim;
+    const std::vector<float> q = uniform_f32(qn, 4242);
+    const std::vector<float> keys = uniform_f32(kvn, 4243);
+    const std::vector<float> values = uniform_f32(kvn, 4244);
+    const std::vector<float> gate = uniform_f32(qn, 4245);
+    const std::vector<std::uint8_t> all_zero((std::size_t)n_pos, 0);
+    const FullAttnGpuResult dense =
+        run_full_attn_gpu(q, keys, values, n_pos, n_heads, n_kv_heads, head_dim, nullptr, gate, false);
+    const FullAttnGpuResult masked = run_full_attn_gpu(q, keys, values, n_pos, n_heads, n_kv_heads,
+                                                       head_dim, &all_zero, gate, false);
+    double dout = 0.0, dy = 0.0;
+    for (std::size_t i = 0; i < dense.out.size(); ++i) {
+      dout = std::max(dout, (double)std::fabs(dense.out[i] - masked.out[i]));
+      dy = std::max(dy, (double)std::fabs(dense.y[i] - masked.y[i]));
+    }
+    std::printf("  all-masked vs dense (bitwise): out max|d|=%.3e y max|d|=%.3e\n", dout, dy);
+    CHECK(dout == 0.0, "all-masked fallback out != dense (%.3e)", dout);
+    CHECK(dy == 0.0, "all-masked fallback y != dense (%.3e)", dy);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 4) MoE 路由（索引逐位一致 + 权重误差分布）
 // ---------------------------------------------------------------------------
 
@@ -2744,6 +2951,7 @@ int main() {
   test_gdn_gate();
   test_gdn_state_and_out_norm();
   test_full_attn();
+  test_full_attn_variants();
   test_moe_route();
   test_qsa_select();
   test_hc();
