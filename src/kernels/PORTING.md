@@ -435,3 +435,57 @@ FullAttn 占比将随之下降，需另轮整模测）；`pt10_test_gpu_model` �
 （日志含 expert-cache 计数），故 3-token wall 1116.5 ms vs T-27 1107.1 ms 不作 T-28 归因（n_pos<=3
 本来也走通用核）。provenance：全部自写，SPDX Apache-2.0，未引入第三方代码行。
 
+
+## 9. M8-1（T-36）MoE 批处理内核（`src/kernels/moe_batch.cu`，additive）
+
+新增 6 个 additive API（声明追加在 `gpu_ops.hpp` 末尾，既有 API/门槛零改动）：
+`gpu_gemv_f32_multi`、`gpu_gemv_quant_multi`（Q8_0/Q4_0/Q4_K/Q5_K/Q6_K/IQ4_NL）、
+`gpu_moe_route_multi`、`gpu_gather_rows_f32`、`gpu_scatter_add_rows_f32`、`gpu_add_scaled_rows_f32`。
+布局/几何/错误码语义见 `gpu_ops.hpp` 各声明注释。
+
+数值：gemv multi 与单 token `gemv_f32` / `gemv_quant` 逐 (t,r) 归约顺序完全同构
+（同 warp 行映射、同 per-lane 8 累加器与 warp shuffle 树；token tile T=8 只复用解码后的权重），
+实测 6 种量化 dtype × m={0,1,7,8,9,63} × 3 形状 bitwise_mismatch=0，f32 同；
+`gpu_moe_route_multi` 每 token 一个 block、算法与 `moe_route_kernel` 逐行同构，与单 token 版
+逐位一致、与 CPU `compute_moe_route` 5 分支 max_rel ≤ 2.6e-7。未写槽位不修改（不写 -1，同
+`gpu_moe_route`）。gather/scatter 的 device idx 做同步 host 镜像校验：越界/重复抛
+`Error{InvalidArgument}`（失败不发射 kernel）；其余 4 个 API 纯异步。
+
+实现结构：gemv multi 每 block 512 线程（16 warp，16 行），每 warp 1 行；shared 存 [T, chunk]
+fp32 激活块（量 chunk=1024/16 KiB、f32 chunk=512，32-float 块内 XOR(5<<2) swizzle 使每个
+8-lane float4 wavefront 落在 8 个不同 bank 组），float4 编译为 LDS.U.128；权重块解码一次
+复用于 T 个 token；token tile 按 `m/T` 满 tile（`__launch_bounds__(512)` 无分支）+ 可选 1 个
+尾 tile（`Full=false`）两次 launch 处理。ptxas：quant full 核 127 regs / 0 spill / 32768 B smem，
+f32 96 regs / 0 spill / 16384 B smem。
+
+probe（新增 `gemv_quant_base_m{64,256}` 与 `gemv_quant_multi_m{64,256}` × 6 dtype；几何
+rows=8192, cols=4096；基线 bytes=m*(wbytes+cols*4)，multi bytes=wbytes+m*cols*4；warmup 3、
+iters=20；独占 GPU0，前后四卡 0 MiB）。远程日志 `/public/src/pt10-moek/logs/moek-final-probe.{log,json}`：
+
+| m | dtype | 基线 ms | multi ms | 加速 | multi 有效 GB/s |
+|---:|---|---:|---:|---:|---:|
+| 64 | Q8_0 | 6.1886 | 2.3605 | 2.62× | 15.55 |
+| 64 | Q4_0 | 4.5331 | 2.3071 | 1.97× | 8.64 |
+| 64 | Q4_K | 4.4267 | 2.3951 | 1.85× | 8.32 |
+| 64 | Q5_K | 4.7892 | 2.4493 | 1.96× | 9.85 |
+| 64 | Q6_K | 5.0289 | 2.4948 | 2.02× | 11.45 |
+| 64 | IQ4_NL | 5.2537 | 2.3215 | 2.26× | 8.58 |
+| 256 | Q8_0 | 24.7421 | 9.3292 | 2.65× | 4.27 |
+| 256 | Q4_0 | 18.0803 | 9.1351 | 1.98× | 2.53 |
+| 256 | Q4_K | 17.7173 | 9.4263 | 1.88× | 2.45 |
+| 256 | Q5_K | 19.3181 | 9.5824 | 2.02× | 2.85 |
+| 256 | Q6_K | 20.1584 | 9.9084 | 2.03× | 3.20 |
+| 256 | IQ4_NL | 21.1526 | 8.9887 | 2.35× | 2.57 |
+
+（multi 的 GB/s 为“有效字节/ms”口径，不能与 DRAM 峰值直接比较；加速比为同口径 ms 比值。
+实测 peak_read=392.72 GB/s。）
+
+限制（如实记录）：实测加速 1.85–2.65×，**未达到任务书 3–5× 目标**。主因是流量模型受寄存器
+预算约束：总字节 ≈ wbytes·m/T + rows·m·cols·4/R；逐位一致要求每 (row,token) 8 个累加器，
+T=8 已占 64 寄存器/线程（full 核 127 regs，512 线程×1 block/SM 达上限），R=16 行/block 受
+16 warp/block 限制，故 m=256/Q8_0 理论流量 3.29 GB，实测 9.33 ms ≈ 353 GB/s（接近实测峰值
+392 GB/s），呈流量受限。已实测排除/验证：T=4（流量 4.43 GB，12.9 ms，比例吻合流量比 1.35）、
+chunk 512/1024、row-major/token-major block 顺序、token tile 分组长驻（L1 放不下 16 行 Q8_0
+权重 69.6 KiB，且屏障/负载均衡变差）、权重循环 `#pragma unroll 2`（Q5_K 寄存器溢出反变慢）。
+进一步加速需更高 T·R（更多寄存器/更大 block 不可行）、改变归约顺序（放宽逐位/≤1e-6 门）或
+L1 驻留权重的调度，留待后续。

@@ -28,6 +28,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "pt10/types.hpp"
+
 namespace pt10::kernels {
 
 // ---------------------------------------------------------------------------
@@ -246,5 +248,69 @@ void gpu_f16_to_f32(const std::uint16_t* src, float* dst, std::int64_t n, void* 
 /// out [n, row_len]：out[i*row_len + c] = table[idx[i]*row_len + c]。out 不得与 table 别名。
 void gpu_gather_rows(const float* table, const int32_t* idx, std::int64_t n, std::int64_t row_len,
                      float* out, void* stream = nullptr);
+
+// ---------------------------------------------------------------------------
+// MoE 批处理内核（M8-1 additive；T-36，owner: worker-moe-kernels，实现 src/kernels/moe_batch.cu）
+//
+// 通用约定：
+//   - 全部行主布局、激活/输出 fp32；m = 批内 token 数，m == 0 一律 no-op（不发射 kernel）；
+//   - 非法几何（rows/cols/n_experts/n_group <= 0、m < 0、cols 非块对齐、不支持的 dtype 等）
+//     在 host 侧抛 Error{InvalidArgument} / {Unsupported}；发射后 ck(cudaGetLastError())
+//     与既有 gpu_ops 一致，错误抛 Error{Device}；
+//   - 除 gather/scatter 的 idx 校验外纯异步：kernel 排入 stream（nullptr = default stream），
+//     不做 H2D/D2H、不做内部同步；
+//   - gather/scatter 例外：对 device idx 做一次同步 H2D 镜像校验（见各自注释）。
+// ---------------------------------------------------------------------------
+
+/// 批量 GEMV（fp32 权重）：W[rows, cols] 行主，X[m, cols] 行主，Y[m, rows] 行主；
+/// Y[t*rows + r] = sum_c W[r*cols + c] * X[t*cols + c]。
+/// 每 warp 负责一行、一次处理连续 T=8 个 token（权重块与 float4 激活复用）；每个 (t,r) 的
+/// 逐元素 fmaf 顺序与 warp shuffle 归约树与 gemv_f32 相同 → 结果逐位一致（tests/kernels 实测）。
+void gpu_gemv_f32_multi(const float* W, std::int64_t rows, std::int64_t cols, const float* X,
+                        std::int64_t m, float* Y, void* stream = nullptr);
+
+/// 批量量化 GEMV：W 为与 gemv_quant 同布局的 raw GGUF 块量化权重（dtype 支持 Q8_0/Q4_0/
+/// Q4_K/Q5_K/Q6_K/IQ4_NL；不支持抛 Error{Unsupported}；cols 必须为块元素数整数倍，否则
+/// Error{InvalidArgument}）。X[m, cols] 行主 fp32，Y[m, rows] 行主：
+/// Y[t*rows + r] = gemv_quant(W row r, X[t])。
+/// 每块权重解码一次后复用于 T=8 个连续 token；每 token 的累加器划分与合并式同 gemv_quant，
+/// 结果与逐 token gemv_quant 逐位一致（实测；测试同时核对相对误差 <= 1e-6 门）。
+void gpu_gemv_quant_multi(const void* W, DType dtype, std::int64_t rows, std::int64_t cols,
+                          const float* X, std::int64_t m, float* Y, void* stream = nullptr);
+
+/// 批量 MoE 路由：logits[m, n_experts] 行主 -> sel_expert[m, top_k] int32 与
+/// sel_weight[m, top_k] float（行主）。单次 launch，每 token 一个 block；每 token 的语义与
+/// gpu_moe_route 逐条一致（sigmoid/softmax 打分、group 约束、top-k、同分 expert 升序 tie-break、
+/// renorm）。与 gpu_moe_route 相同：实际写出槽位数 <= top_k（group 过滤可能不足），**未写槽位
+/// 不修改**（需要 -1 哨兵时调用方预先 memset/填充）；几何限制相同：m >= 0、n_experts <= 4096、
+/// n_group <= 256、n_experts/top_k > 0，否则 Error{InvalidArgument}。m == 0 no-op。
+void gpu_moe_route_multi(const float* logits, std::int64_t m, std::int64_t n_experts,
+                         std::int64_t top_k, bool sigmoid_score, std::int64_t n_group,
+                         std::int64_t topk_group, bool renorm, std::int32_t* sel_expert,
+                         float* sel_weight, void* stream = nullptr);
+
+/// 行 gather（多 token）：Y[j*cols + c] = X[idx[j]*cols + c]，j in [0, m)，c in [0, cols)；
+/// idx 为 device int32 数组（长度 m），允许重复。**同步校验**：函数把 idx 镜像到 host
+/// （stream 有序 cudaMemcpyAsync + cudaStreamSynchronize）并检查 0 <= idx[j] < n_rows，
+/// 越界抛 Error{InvalidArgument}（不发射 kernel）；通过后发射异步 kernel。m == 0 no-op
+/// （不做校验）；n_rows/cols <= 0 或 m < 0 抛 InvalidArgument。X 不得与 Y 别名。
+void gpu_gather_rows_f32(const float* X, std::int64_t n_rows, std::int64_t cols,
+                         const int32_t* idx, std::int64_t m, float* Y, void* stream = nullptr);
+
+/// 行加权 scatter-add：Y[idx[j]*cols + c] += scale[j] * X[j*cols + c]（__fmul_rn/__fadd_rn，
+/// 同 gpu_add_scaled_dev 口径）。要求**同一调用内 idx 互不重复**（MoE 每专家 segment 天然满足），
+/// 因此无需原子操作、写冲突不存在。**同步校验**（同 gather）：把 device idx 镜像到 host，
+/// 任一 idx 越出 [0, n_rows) **或出现重复** 抛 Error{InvalidArgument}（不发射 kernel）；
+/// 通过后发射异步 kernel。scale 为 device fp32 数组（长度 m）。m == 0 no-op；n_rows/cols <= 0
+/// 或 m < 0 抛 InvalidArgument。Y 可与 X 别名（逐元素读后写，但需要 idx 唯一性仍成立）。
+void gpu_scatter_add_rows_f32(float* Y, std::int64_t n_rows, std::int64_t cols, const float* X,
+                              const int32_t* idx, const float* scale, std::int64_t m,
+                              void* stream = nullptr);
+
+/// 行加权累加：Y[j*cols + c] += scale[j] * X[j*cols + c]（__fmul_rn/__fadd_rn）；
+/// Y/X [m, cols] 行主，scale [m] device fp32。Y 可与 X 别名。纯异步、无 idx 校验。
+/// m == 0 no-op；cols <= 0 或 m < 0 抛 InvalidArgument。
+void gpu_add_scaled_rows_f32(float* Y, std::int64_t m, std::int64_t cols, const float* X,
+                             const float* scale, void* stream = nullptr);
 
 }  // namespace pt10::kernels

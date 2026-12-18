@@ -6,6 +6,7 @@ set(PT10_KERNEL_SOURCES
   device_cuda.cu
   dot_gemv.cu
   gpu_ops.cu
+  moe_batch.cu
   mmq_gemv.cu
   fdec_int8tc_sm75.cu
   fattn_q8_sm75.cu

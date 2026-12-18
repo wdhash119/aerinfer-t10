@@ -2942,6 +2942,731 @@ void test_additive_small_ops() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// M8-1（T-36）MoE 批处理内核：gemv multi / route multi / gather / scatter / add_scaled
+// ---------------------------------------------------------------------------
+
+std::vector<std::uint8_t> make_quant_weight_bytes(DType dt, std::int64_t nblocks,
+                                                  std::mt19937& rng) {
+  const std::vector<std::uint16_t> kHalfTable = {0x2400, 0x2800, 0x2C00, 0x3000,
+                                                 0x3400, 0x3800, 0x3C00, 0xB400};
+  const std::size_t bb = gemv_block_bytes(dt);
+  std::vector<std::uint8_t> out((std::size_t)nblocks * bb);
+  auto rbyte = [&]() { return (std::uint8_t)(rng() & 0xFF); };
+  auto rscale = [&]() { return kHalfTable[rng() % kHalfTable.size()]; };
+  for (std::int64_t b = 0; b < nblocks; ++b) {
+    std::uint8_t* p = out.data() + (std::size_t)b * bb;
+    if (dt == DType::Q8_0) {
+      BlockQ8_0 blk{};
+      blk.d = rscale();
+      for (int i = 0; i < 32; ++i) blk.qs[i] = (std::int8_t)((int)(rng() % 255) - 127);
+      std::memcpy(p, &blk, sizeof(blk));
+    } else if (dt == DType::Q4_0) {
+      BlockQ4_0 blk{};
+      blk.d = rscale();
+      for (int i = 0; i < 16; ++i) blk.qs[i] = rbyte();
+      std::memcpy(p, &blk, sizeof(blk));
+    } else if (dt == DType::Q4_K) {
+      BlockQ4_K blk{};
+      blk.d = rscale();
+      blk.dmin = kHalfTable[rng() % 4];
+      for (int i = 0; i < 12; ++i) blk.scales[i] = rbyte();
+      for (int i = 0; i < 128; ++i) blk.qs[i] = rbyte();
+      std::memcpy(p, &blk, sizeof(blk));
+    } else if (dt == DType::Q5_K) {
+      BlockQ5_K blk{};
+      blk.d = rscale();
+      blk.dmin = kHalfTable[rng() % 4];
+      for (int i = 0; i < 12; ++i) blk.scales[i] = rbyte();
+      for (int i = 0; i < 32; ++i) blk.qh[i] = rbyte();
+      for (int i = 0; i < 128; ++i) blk.qs[i] = rbyte();
+      std::memcpy(p, &blk, sizeof(blk));
+    } else if (dt == DType::Q6_K) {
+      BlockQ6_K blk{};
+      for (int i = 0; i < 128; ++i) blk.ql[i] = rbyte();
+      for (int i = 0; i < 64; ++i) blk.qh[i] = rbyte();
+      for (int i = 0; i < 16; ++i) blk.scales[i] = (std::int8_t)((int)(rng() % 33) - 16);
+      blk.d = rscale();
+      std::memcpy(p, &blk, sizeof(blk));
+    } else if (dt == DType::IQ4_NL) {
+      BlockIQ4_NL blk{};
+      blk.d = rscale();
+      for (int i = 0; i < 16; ++i) blk.qs[i] = rbyte();
+      std::memcpy(p, &blk, sizeof(blk));
+    }
+  }
+  return out;
+}
+
+std::size_t bitwise_mismatch_f32(const std::vector<float>& a, const std::vector<float>& b) {
+  const std::size_t n = std::min(a.size(), b.size());
+  std::size_t mism = 0;
+  for (std::size_t i = 0; i < n; ++i) {
+    std::uint32_t ba = 0, bb = 0;
+    std::memcpy(&ba, &a[i], 4);
+    std::memcpy(&bb, &b[i], 4);
+    if (ba != bb) ++mism;
+  }
+  return mism + (a.size() > n ? a.size() - n : b.size() - n);
+}
+
+template <typename Fn>
+bool throws_code(Fn fn, Error::Code want) {
+  try {
+    fn();
+  } catch (const Error& e) {
+    return e.code() == want;
+  } catch (...) {
+    return false;
+  }
+  return false;
+}
+
+void test_moe_batch_gemv_f32_multi() {
+  std::printf("[test] gpu_gemv_f32_multi\n");
+  struct Shape {
+    std::int64_t rows, cols;
+  };
+  const Shape shapes[] = {{9, 13}, {17, 64}, {512, 2048}, {2048, 512}};
+  const int ms[] = {0, 1, 7, 8, 9, 63};
+  float* dummy = nullptr;
+  cuda_check(cudaMalloc(&dummy, 64 * sizeof(float)), "alloc dummy");
+  cuda_check(cudaMemset(dummy, 0, 64 * sizeof(float)), "zero dummy");
+  for (const Shape& sh : shapes) {
+    const std::vector<float> W =
+        uniform_f32(sh.rows * sh.cols, 7100u + (std::uint32_t)(sh.rows * 31 + sh.cols));
+    float* dW = dalloc_and_copy(W);
+    for (int m : ms) {
+      const std::int64_t mm = std::max(1, m);
+      const std::vector<float> Xv =
+          uniform_f32((std::int64_t)mm * sh.cols, 7200u + (std::uint32_t)(m + sh.rows));
+      const std::vector<float> Yinit((std::size_t)((std::int64_t)mm * sh.rows), 123.5f);
+      float* dX = dalloc_and_copy(Xv);
+      float* dY = dalloc_and_copy(Yinit);
+      gpu_gemv_f32_multi(dW, sh.rows, sh.cols, dX, m, dY, nullptr);
+      cuda_check(cudaDeviceSynchronize(), "sync gemv_f32_multi");
+      std::vector<float> gy(Yinit.size());
+      cuda_check(cudaMemcpy(gy.data(), dY, gy.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                 "D2H gemv_f32_multi");
+      if (m == 0) {
+        CHECK(bitwise_mismatch_f32(gy, Yinit) == 0, "gemv_f32_multi m=0 modified Y");
+      } else {
+        std::vector<float> ref((std::size_t)((std::int64_t)m * sh.rows));
+        float* dYr = nullptr;
+        cuda_check(cudaMalloc(&dYr, (std::size_t)sh.rows * sizeof(float)), "alloc ref y");
+        for (int t = 0; t < m; ++t) {
+          gemv_f32(dW, dX + (std::size_t)t * (std::size_t)sh.cols, sh.rows, sh.cols, dYr, nullptr);
+          cuda_check(cudaDeviceSynchronize(), "sync ref gemv_f32");
+          cuda_check(cudaMemcpy(ref.data() + (std::size_t)t * (std::size_t)sh.rows, dYr,
+                                (std::size_t)sh.rows * sizeof(float), cudaMemcpyDeviceToHost),
+                     "D2H ref gemv_f32");
+        }
+        cudaFree(dYr);
+        const std::size_t mism = bitwise_mismatch_f32(gy, ref);
+        CHECK(mism == 0, "gpu_gemv_f32_multi %lldx%lld m=%d bitwise mismatch=%zu",
+              (long long)sh.rows, (long long)sh.cols, m, mism);
+      }
+      cudaFree(dX);
+      cudaFree(dY);
+    }
+    cudaFree(dW);
+  }
+  std::printf("  gpu_gemv_f32_multi: m={0,1,7,8,9,63} x 4 shapes bitwise vs per-token gemv_f32 OK\n");
+  CHECK(throws_code([&] { gpu_gemv_f32_multi(dummy, 0, 4, dummy, 1, dummy); },
+                    Error::Code::InvalidArgument),
+        "gemv_f32_multi rows=0 should throw InvalidArgument");
+  CHECK(throws_code([&] { gpu_gemv_f32_multi(dummy, 4, 0, dummy, 1, dummy); },
+                    Error::Code::InvalidArgument),
+        "gemv_f32_multi cols=0 should throw InvalidArgument");
+  CHECK(throws_code([&] { gpu_gemv_f32_multi(dummy, 4, 4, dummy, -1, dummy); },
+                    Error::Code::InvalidArgument),
+        "gemv_f32_multi m=-1 should throw InvalidArgument");
+  cudaFree(dummy);
+}
+
+void test_moe_batch_gemv_quant_multi() {
+  std::printf("[test] gpu_gemv_quant_multi\n");
+  const DType dts[] = {DType::Q8_0, DType::Q4_0, DType::Q4_K,
+                       DType::Q5_K, DType::Q6_K, DType::IQ4_NL};
+  auto dt_label = [](DType dt) {
+    switch (dt) {
+      case DType::Q8_0: return "Q8_0";
+      case DType::Q4_0: return "Q4_0";
+      case DType::Q4_K: return "Q4_K";
+      case DType::Q5_K: return "Q5_K";
+      case DType::Q6_K: return "Q6_K";
+      case DType::IQ4_NL: return "IQ4_NL";
+      default: return "?";
+    }
+  };
+  struct Shape {
+    std::int64_t rows, cols;
+  };
+  const Shape shapes[] = {{7, 256}, {512, 2048}, {2048, 512}};
+  const int ms[] = {0, 1, 7, 8, 9, 63};
+  for (DType dt : dts) {
+    const std::size_t bb = gemv_block_bytes(dt);
+    const std::int64_t be = gemv_block_elements(dt);
+    std::size_t total_mism = 0;
+    double worst_rel = 0.0, worst_norm = 0.0, worst_abs = 0.0;
+    for (const Shape& sh : shapes) {
+      std::mt19937 rng(7300u + (unsigned)dt * 100u + (unsigned)sh.rows);
+      const std::int64_t nblocks = sh.rows * (sh.cols / be);
+      const std::vector<std::uint8_t> W = make_quant_weight_bytes(dt, nblocks, rng);
+      CHECK((std::int64_t)W.size() == nblocks * (std::int64_t)bb, "weight size mismatch");
+      void* dW = dalloc_and_copy(W);
+      for (int m : ms) {
+        const std::int64_t mm = std::max(1, m);
+        const std::vector<float> Xv =
+            uniform_f32((std::int64_t)mm * sh.cols, 7400u + (std::uint32_t)(m + sh.rows));
+        const std::vector<float> Yinit((std::size_t)((std::int64_t)mm * sh.rows), 321.25f);
+        float* dX = dalloc_and_copy(Xv);
+        float* dY = dalloc_and_copy(Yinit);
+        gpu_gemv_quant_multi(dW, dt, sh.rows, sh.cols, dX, m, dY, nullptr);
+        cuda_check(cudaDeviceSynchronize(), "sync gemv_quant_multi");
+        std::vector<float> gy(Yinit.size());
+        cuda_check(cudaMemcpy(gy.data(), dY, gy.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                   "D2H gemv_quant_multi");
+        if (m == 0) {
+          CHECK(bitwise_mismatch_f32(gy, Yinit) == 0, "gemv_quant_multi %s m=0 modified Y",
+                dt_label(dt));
+        } else {
+          std::vector<float> ref((std::size_t)((std::int64_t)m * sh.rows));
+          float* dYr = nullptr;
+          cuda_check(cudaMalloc(&dYr, (std::size_t)sh.rows * sizeof(float)), "alloc ref y");
+          for (int t = 0; t < m; ++t) {
+            gemv_quant(dW, dt, sh.rows, sh.cols, dX + (std::size_t)t * (std::size_t)sh.cols, dYr,
+                       nullptr);
+            cuda_check(cudaDeviceSynchronize(), "sync ref gemv_quant");
+            cuda_check(cudaMemcpy(ref.data() + (std::size_t)t * (std::size_t)sh.rows, dYr,
+                                  (std::size_t)sh.rows * sizeof(float), cudaMemcpyDeviceToHost),
+                       "D2H ref gemv_quant");
+          }
+          cudaFree(dYr);
+          total_mism += bitwise_mismatch_f32(gy, ref);
+          double ref_max = 0.0;
+          for (std::size_t i = 0; i < ref.size(); ++i) {
+            const double d = std::fabs((double)gy[i] - (double)ref[i]);
+            const double ar = std::fabs((double)ref[i]);
+            if (d > worst_abs) worst_abs = d;
+            if (d / std::max(ar, 1e-12) > worst_rel) worst_rel = d / std::max(ar, 1e-12);
+            if (ar > ref_max) ref_max = ar;
+          }
+          if (ref_max > 0.0) worst_norm = std::max(worst_norm, worst_abs / ref_max);
+          CHECK(worst_rel <= 1e-6, "gpu_gemv_quant_multi %s rel err %.3e > 1e-6", dt_label(dt),
+                worst_rel);
+        }
+        cudaFree(dX);
+        cudaFree(dY);
+      }
+      cudaFree(dW);
+    }
+    CHECK(total_mism == 0, "gpu_gemv_quant_multi %s not bitwise (mismatch=%zu)", dt_label(dt),
+          total_mism);
+    std::printf("  gpu_gemv_quant_multi %-6s m={0,1,7,8,9,63} x 3 shapes: bitwise_mismatch=%zu "
+                "max_abs=%.3e max_rel=%.3e norm_rel=%.3e\n",
+                dt_label(dt), total_mism, worst_abs, worst_rel, worst_norm);
+  }
+  float* dummy = nullptr;
+  cuda_check(cudaMalloc(&dummy, 256 * sizeof(float)), "alloc dummy");
+  cuda_check(cudaMemset(dummy, 0, 256 * sizeof(float)), "zero dummy");
+  CHECK(throws_code([&] { gpu_gemv_quant_multi(dummy, DType::F16, 4, 32, dummy, 1, dummy); },
+                    Error::Code::Unsupported),
+        "gemv_quant_multi F16 should throw Unsupported");
+  CHECK(throws_code([&] { gpu_gemv_quant_multi(dummy, DType::Q8_0, 4, 48, dummy, 1, dummy); },
+                    Error::Code::InvalidArgument),
+        "gemv_quant_multi cols=48 not block multiple should throw InvalidArgument");
+  CHECK(throws_code([&] { gpu_gemv_quant_multi(dummy, DType::Q8_0, 0, 32, dummy, 1, dummy); },
+                    Error::Code::InvalidArgument),
+        "gemv_quant_multi rows=0 should throw InvalidArgument");
+  CHECK(throws_code([&] { gpu_gemv_quant_multi(dummy, DType::Q8_0, 4, 32, dummy, -2, dummy); },
+                    Error::Code::InvalidArgument),
+        "gemv_quant_multi m=-2 should throw InvalidArgument");
+  cudaFree(dummy);
+}
+
+void test_moe_batch_route_multi() {
+  std::printf("[test] gpu_moe_route_multi\n");
+  struct Case {
+    std::int64_t n_experts, top_k, n_group, topk_group;
+    bool sigmoid, renorm;
+    const char* tag;
+  };
+  const Case cases[] = {
+      {10, 8, 2, 1, false, true, "softmax+group2/1+renorm"},
+      {10, 8, 0, 0, true, true, "sigmoid+nogroup+renorm"},
+      {10, 8, 0, 0, false, false, "softmax+nogroup+norenorm"},
+      {8, 8, 2, 1, false, true, "eligible<topk sentinel"},
+      {20, 4, 4, 2, true, false, "sigmoid+group4/2"},
+  };
+  const int ms[] = {0, 1, 7, 8, 9, 63};
+  for (const Case& c : cases) {
+    for (int m : ms) {
+      const std::int64_t mm = std::max(1, m);
+      std::vector<float> L = uniform_f32((std::int64_t)mm * c.n_experts,
+                                         7500u + (std::uint32_t)(c.n_experts * 10 + m));
+      // 人工平局：每 token 把 0/1 两个专家设成相同 logit（覆盖 tie-break 同分 expert 升序）。
+      for (std::int64_t t = 0; t < mm; ++t) {
+        L[(std::size_t)(t * c.n_experts + 0)] = 0.25f;
+        L[(std::size_t)(t * c.n_experts + 1)] = 0.25f;
+      }
+      float* dL = dalloc_and_copy(L);
+      const std::size_t sl = (std::size_t)(mm * c.top_k);
+      std::int32_t* dE = nullptr;
+      float* dW = nullptr;
+      cuda_check(cudaMalloc(&dE, sl * sizeof(std::int32_t)), "alloc sel_expert");
+      cuda_check(cudaMalloc(&dW, sl * sizeof(float)), "alloc sel_weight");
+      cuda_check(cudaMemset(dE, 0xFF, sl * sizeof(std::int32_t)), "memset expert sentinel");
+      const std::vector<float> Wsent(sl, 123.25f);
+      cuda_check(cudaMemcpy(dW, Wsent.data(), sl * sizeof(float), cudaMemcpyHostToDevice),
+                 "sentinel weights");
+      gpu_moe_route_multi(dL, m, c.n_experts, c.top_k, c.sigmoid, c.n_group, c.topk_group,
+                          c.renorm, dE, dW, nullptr);
+      cuda_check(cudaDeviceSynchronize(), "sync route_multi");
+      std::vector<std::int32_t> gE(sl);
+      std::vector<float> gW(sl);
+      cuda_check(cudaMemcpy(gE.data(), dE, sl * sizeof(std::int32_t), cudaMemcpyDeviceToHost),
+                 "D2H expert multi");
+      cuda_check(cudaMemcpy(gW.data(), dW, sl * sizeof(float), cudaMemcpyDeviceToHost),
+                 "D2H weight multi");
+      if (m == 0) {
+        bool unchanged = true;
+        for (std::size_t i = 0; i < sl; ++i) {
+          if (gE[i] != -1 || gW[i] != 123.25f) unchanged = false;
+        }
+        CHECK(unchanged, "route_multi m=0 modified outputs (%s)", c.tag);
+      } else {
+        // 参考：逐 token 调 gpu_moe_route（同哨兵初始化），全字段逐位比对。
+        std::int32_t* dEr = nullptr;
+        float* dWr = nullptr;
+        cuda_check(cudaMalloc(&dEr, (std::size_t)c.top_k * sizeof(std::int32_t)), "alloc refE");
+        cuda_check(cudaMalloc(&dWr, (std::size_t)c.top_k * sizeof(float)), "alloc refW");
+        std::vector<std::int32_t> refE(sl, -1);
+        std::vector<float> refW(sl, 123.25f);
+        for (int t = 0; t < m; ++t) {
+          cuda_check(cudaMemset(dEr, 0xFF, (std::size_t)c.top_k * sizeof(std::int32_t)),
+                     "memset ref sentinel");
+          cuda_check(cudaMemcpy(dWr, Wsent.data(), (std::size_t)c.top_k * sizeof(float),
+                                cudaMemcpyHostToDevice),
+                     "ref W sentinel");
+          gpu_moe_route(dL + (std::size_t)t * (std::size_t)c.n_experts, c.n_experts, c.top_k,
+                        c.sigmoid, c.n_group, c.topk_group, c.renorm, dEr, dWr, nullptr);
+          cuda_check(cudaDeviceSynchronize(), "sync ref route");
+          cuda_check(cudaMemcpy(refE.data() + (std::size_t)t * (std::size_t)c.top_k, dEr,
+                                (std::size_t)c.top_k * sizeof(std::int32_t), cudaMemcpyDeviceToHost),
+                     "D2H refE");
+          cuda_check(cudaMemcpy(refW.data() + (std::size_t)t * (std::size_t)c.top_k, dWr,
+                                (std::size_t)c.top_k * sizeof(float), cudaMemcpyDeviceToHost),
+                     "D2H refW");
+        }
+        cudaFree(dEr);
+        cudaFree(dWr);
+        bool exp_ok = true;
+        for (std::size_t i = 0; i < sl; ++i) {
+          if (gE[i] != refE[i]) exp_ok = false;
+        }
+        const std::size_t wmism = bitwise_mismatch_f32(gW, refW);
+        CHECK(exp_ok, "route_multi expert mismatch (%s m=%d)", c.tag, m);
+        CHECK(wmism == 0, "route_multi weight bitwise mismatch=%zu (%s m=%d)", wmism, c.tag, m);
+      }
+      cudaFree(dL);
+      cudaFree(dE);
+      cudaFree(dW);
+    }
+  }
+  // CPU 参考全分支抽查（ops.cpp compute_moe_route；m=9 每 case）。
+  for (const Case& c : cases) {
+    const int m = 9;
+    const std::int64_t mm = m;
+    std::vector<float> L = uniform_f32((std::int64_t)mm * c.n_experts, 7700u + (std::uint32_t)c.top_k);
+    for (std::int64_t t = 0; t < mm; ++t) {
+      L[(std::size_t)(t * c.n_experts + 2)] = 0.5f;
+      L[(std::size_t)(t * c.n_experts + 3)] = 0.5f;
+    }
+    float* dL = dalloc_and_copy(L);
+    const std::size_t sl = (std::size_t)(mm * c.top_k);
+    std::int32_t* dE = nullptr;
+    float* dW = nullptr;
+    cuda_check(cudaMalloc(&dE, sl * sizeof(std::int32_t)), "alloc sel_expert 2");
+    cuda_check(cudaMalloc(&dW, sl * sizeof(float)), "alloc sel_weight 2");
+    cuda_check(cudaMemset(dE, 0xFF, sl * sizeof(std::int32_t)), "memset expert sentinel 2");
+    gpu_moe_route_multi(dL, m, c.n_experts, c.top_k, c.sigmoid, c.n_group, c.topk_group,
+                        c.renorm, dE, dW, nullptr);
+    cuda_check(cudaDeviceSynchronize(), "sync route_multi cpu-check");
+    std::vector<std::int32_t> gE(sl);
+    std::vector<float> gW(sl);
+    cuda_check(cudaMemcpy(gE.data(), dE, sl * sizeof(std::int32_t), cudaMemcpyDeviceToHost),
+               "D2H expert 2");
+    cuda_check(cudaMemcpy(gW.data(), dW, sl * sizeof(float), cudaMemcpyDeviceToHost), "D2H weight 2");
+    arch::MoeDesc moe;
+    moe.n_experts = (std::uint32_t)c.n_experts;
+    moe.experts_per_token = (std::uint32_t)c.top_k;
+    moe.n_group = (std::uint32_t)c.n_group;
+    moe.topk_group = (std::uint32_t)c.topk_group;
+    moe.renormalize = c.renorm;
+    moe.score_function = c.sigmoid ? "sigmoid" : "softmax";
+    double max_rel = 0.0;
+    for (int t = 0; t < m; ++t) {
+      const std::vector<float> lt(L.begin() + (std::size_t)t * (std::size_t)c.n_experts,
+                                  L.begin() + (std::size_t)(t + 1) * (std::size_t)c.n_experts);
+      const std::vector<MoeRouteEntry> route = compute_moe_route(moe, lt);
+      std::size_t written = 0;
+      for (std::int64_t k = 0; k < c.top_k; ++k) {
+        if (gE[(std::size_t)(t * c.top_k + k)] != -1) ++written;
+      }
+      CHECK(written == route.size(), "route_multi cpu written %zu != route %zu (%s)", written,
+            route.size(), c.tag);
+      for (std::size_t k = 0; k < route.size() && k < (std::size_t)c.top_k; ++k) {
+        CHECK(route[k].expert == (std::uint32_t)gE[(std::size_t)(t * c.top_k + k)],
+              "route_multi cpu expert mismatch (%s)", c.tag);
+        const double rw = route[k].weight;
+        const double rel = std::fabs((double)gW[(std::size_t)(t * c.top_k + k)] - rw) /
+                           std::max(std::fabs(rw), 1e-12);
+        if (rel > max_rel) max_rel = rel;
+      }
+    }
+    CHECK(max_rel <= 1e-6, "route_multi cpu weight rel %.3e > 1e-6 (%s)", max_rel, c.tag);
+    std::printf("  gpu_moe_route_multi %-28s vs CPU m=9 max_rel=%.3e\n", c.tag, max_rel);
+    cudaFree(dL);
+    cudaFree(dE);
+    cudaFree(dW);
+  }
+  float* dummy = nullptr;
+  cuda_check(cudaMalloc(&dummy, 64 * sizeof(float)), "alloc dummy r");
+  cuda_check(cudaMemset(dummy, 0, 64 * sizeof(float)), "zero dummy r");
+  CHECK(throws_code([&] {
+          gpu_moe_route_multi(dummy, 1, 0, 4, false, 0, 0, false,
+                              reinterpret_cast<std::int32_t*>(dummy), dummy);
+        },
+        Error::Code::InvalidArgument),
+        "route_multi n_experts=0 should throw InvalidArgument");
+  CHECK(throws_code([&] {
+          gpu_moe_route_multi(dummy, 1, 8, 0, false, 0, 0, false,
+                              reinterpret_cast<std::int32_t*>(dummy), dummy);
+        },
+        Error::Code::InvalidArgument),
+        "route_multi top_k=0 should throw InvalidArgument");
+  CHECK(throws_code([&] {
+          gpu_moe_route_multi(dummy, 1, 4097, 4, false, 0, 0, false,
+                              reinterpret_cast<std::int32_t*>(dummy), dummy);
+        },
+        Error::Code::InvalidArgument),
+        "route_multi n_experts=4097 should throw InvalidArgument");
+  CHECK(throws_code([&] {
+          gpu_moe_route_multi(dummy, 1, 8, 4, false, 257, 1, false,
+                              reinterpret_cast<std::int32_t*>(dummy), dummy);
+        },
+        Error::Code::InvalidArgument),
+        "route_multi n_group=257 should throw InvalidArgument");
+  CHECK(throws_code([&] {
+          gpu_moe_route_multi(dummy, -1, 8, 4, false, 0, 0, false,
+                              reinterpret_cast<std::int32_t*>(dummy), dummy);
+        },
+        Error::Code::InvalidArgument),
+        "route_multi m=-1 should throw InvalidArgument");
+  cudaFree(dummy);
+}
+
+void test_moe_batch_rows_ops() {
+  std::printf("[test] gpu_gather_rows_f32 / gpu_scatter_add_rows_f32 / gpu_add_scaled_rows_f32\n");
+  // ---- gather：含重复 idx、边界 0 / n_rows-1、m=0、越界异常、非默认 stream 顺序 ----
+  {
+    const std::int64_t n_rows = 10, cols = 13, m = 6;
+    const std::vector<float> X = uniform_f32(n_rows * cols, 7801);
+    const std::vector<std::int32_t> idx = {7, 0, 3, 9, 1, 1};
+    float* dX = dalloc_and_copy(X);
+    std::int32_t* dIdx = dalloc_and_copy(idx);
+    float* dY = nullptr;
+    cuda_check(cudaMalloc(&dY, (std::size_t)(m * cols) * sizeof(float)), "alloc gather Y");
+    cuda_check(cudaMemset(dY, 0x5A, (std::size_t)(m * cols) * sizeof(float)), "memset gather Y");
+    gpu_gather_rows_f32(dX, n_rows, cols, dIdx, m, dY, nullptr);
+    cuda_check(cudaDeviceSynchronize(), "sync gather_rows_f32");
+    std::vector<float> gy((std::size_t)(m * cols), -999.0f), cy((std::size_t)(m * cols));
+    cuda_check(cudaMemcpy(gy.data(), dY, gy.size() * sizeof(float), cudaMemcpyDeviceToHost),
+               "D2H gather");
+    for (std::int64_t j = 0; j < m; ++j) {
+      for (std::int64_t c = 0; c < cols; ++c) {
+        cy[(std::size_t)(j * cols + c)] = X[(std::size_t)(idx[(std::size_t)j] * cols + c)];
+      }
+    }
+    CHECK(bitwise_mismatch_f32(gy, cy) == 0, "gpu_gather_rows_f32 bitwise mismatch");
+    // m = 0：不修改 Y
+    const std::vector<float> sentinel = {42.5f};
+    cuda_check(cudaMemcpy(dY, sentinel.data(), sizeof(float), cudaMemcpyHostToDevice),
+               "gather sentinel");
+    gpu_gather_rows_f32(dX, n_rows, cols, dIdx, 0, dY, nullptr);
+    cuda_check(cudaDeviceSynchronize(), "sync gather m=0");
+    float back = 0.0f;
+    cuda_check(cudaMemcpy(&back, dY, sizeof(float), cudaMemcpyDeviceToHost), "read sentinel");
+    CHECK(back == 42.5f, "gather m=0 modified Y");
+    // 真实形状 512x2048 m=64（含重复 idx）
+    {
+      const std::int64_t nr = 512, nc = 2048, mm = 64;
+      std::vector<float> X2 = uniform_f32(nr * nc, 7802);
+      std::vector<std::int32_t> idx2((std::size_t)mm);
+      std::mt19937 rng(7803);
+      for (std::int64_t j = 0; j < mm; ++j) idx2[(std::size_t)j] = (std::int32_t)(rng() % nr);
+      idx2[0] = 0;
+      idx2[1] = (std::int32_t)(nr - 1);
+      float* dX2 = dalloc_and_copy(X2);
+      std::int32_t* dIdx2 = dalloc_and_copy(idx2);
+      float* dY2 = nullptr;
+      cuda_check(cudaMalloc(&dY2, (std::size_t)(mm * nc) * sizeof(float)), "alloc gather2");
+      gpu_gather_rows_f32(dX2, nr, nc, dIdx2, mm, dY2, nullptr);
+      cuda_check(cudaDeviceSynchronize(), "sync gather2");
+      std::vector<float> gy2((std::size_t)(mm * nc)), cy2((std::size_t)(mm * nc));
+      cuda_check(cudaMemcpy(gy2.data(), dY2, gy2.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                 "D2H gather2");
+      for (std::int64_t j = 0; j < mm; ++j) {
+        std::memcpy(cy2.data() + (std::size_t)j * (std::size_t)nc,
+                    X2.data() + (std::size_t)idx2[(std::size_t)j] * (std::size_t)nc,
+                    (std::size_t)nc * sizeof(float));
+      }
+      CHECK(bitwise_mismatch_f32(gy2, cy2) == 0, "gpu_gather_rows_f32 512x2048 bitwise mismatch");
+      cudaFree(dX2);
+      cudaFree(dIdx2);
+      cudaFree(dY2);
+    }
+    // 非默认 stream：idx 先在该 stream 上 H2D，校验与 kernel 都必须看到新值。
+    {
+      cudaStream_t st = nullptr;
+      cuda_check(cudaStreamCreate(&st), "stream create");
+      std::int32_t* dIdx3 = nullptr;
+      float* dY3 = nullptr;
+      cuda_check(cudaMalloc(&dIdx3, 2 * sizeof(std::int32_t)), "alloc idx3");
+      cuda_check(cudaMalloc(&dY3, (std::size_t)(2 * cols) * sizeof(float)), "alloc Y3");
+      const std::vector<std::int32_t> idx3 = {4, 2};
+      cuda_check(cudaMemcpyAsync(dIdx3, idx3.data(), 2 * sizeof(std::int32_t),
+                                 cudaMemcpyHostToDevice, st),
+                 "async H2D idx3");
+      gpu_gather_rows_f32(dX, n_rows, cols, dIdx3, 2, dY3, st);
+      cuda_check(cudaStreamSynchronize(st), "stream sync gather3");
+      std::vector<float> gy3((std::size_t)(2 * cols));
+      cuda_check(cudaMemcpy(gy3.data(), dY3, gy3.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                 "D2H gather3");
+      bool ok = true;
+      for (int j = 0; j < 2; ++j) {
+        for (std::int64_t c = 0; c < cols; ++c) {
+          if (gy3[(std::size_t)(j * cols + c)] !=
+              X[(std::size_t)(idx3[(std::size_t)j] * cols + c)])
+            ok = false;
+        }
+      }
+      CHECK(ok, "gpu_gather_rows_f32 non-default stream ordering mismatch");
+      cudaFree(dIdx3);
+      cudaFree(dY3);
+      cuda_check(cudaStreamDestroy(st), "stream destroy");
+    }
+    // 越界 / 几何异常
+    const std::vector<std::int32_t> bad_neg = {2, -1, 3, 0, 1, 1};
+    const std::vector<std::int32_t> bad_hi = {2, 10, 3, 0, 1, 1};
+    std::int32_t* dBadNeg = dalloc_and_copy(bad_neg);
+    std::int32_t* dBadHi = dalloc_and_copy(bad_hi);
+    CHECK(throws_code([&] { gpu_gather_rows_f32(dX, n_rows, cols, dBadNeg, m, dY, nullptr); },
+                      Error::Code::InvalidArgument),
+          "gather idx=-1 should throw InvalidArgument");
+    CHECK(throws_code([&] { gpu_gather_rows_f32(dX, n_rows, cols, dBadHi, m, dY, nullptr); },
+                      Error::Code::InvalidArgument),
+          "gather idx=n_rows should throw InvalidArgument");
+    CHECK(throws_code([&] { gpu_gather_rows_f32(dX, 0, cols, dIdx, m, dY, nullptr); },
+                      Error::Code::InvalidArgument),
+          "gather n_rows=0 should throw InvalidArgument");
+    CHECK(throws_code([&] { gpu_gather_rows_f32(dX, n_rows, 0, dIdx, m, dY, nullptr); },
+                      Error::Code::InvalidArgument),
+          "gather cols=0 should throw InvalidArgument");
+    CHECK(throws_code([&] { gpu_gather_rows_f32(dX, n_rows, cols, dIdx, -1, dY, nullptr); },
+                      Error::Code::InvalidArgument),
+          "gather m=-1 should throw InvalidArgument");
+    cudaFree(dBadNeg);
+    cudaFree(dBadHi);
+    cudaFree(dX);
+    cudaFree(dIdx);
+    cudaFree(dY);
+  }
+  // ---- scatter_add：逐元素与 CPU (__fmul_rn/__fadd_rn 同序) 逐位比对 ----
+  {
+    const std::int64_t n_rows = 10, cols = 13, m = 4;
+    const std::vector<float> X = uniform_f32(m * cols, 7811);
+    const std::vector<float> Y0 = uniform_f32(n_rows * cols, 7812);
+    const std::vector<std::int32_t> idx = {7, 0, 3, 9};
+    const std::vector<float> scale = {0.5f, -1.25f, 2.0f, 0.0f};
+    float* dX = dalloc_and_copy(X);
+    float* dY = dalloc_and_copy(Y0);
+    std::int32_t* dIdx = dalloc_and_copy(idx);
+    float* dScale = dalloc_and_copy(scale);
+    gpu_scatter_add_rows_f32(dY, n_rows, cols, dX, dIdx, dScale, m, nullptr);
+    cuda_check(cudaDeviceSynchronize(), "sync scatter_add");
+    std::vector<float> gy((std::size_t)(n_rows * cols));
+    cuda_check(cudaMemcpy(gy.data(), dY, gy.size() * sizeof(float), cudaMemcpyDeviceToHost),
+               "D2H scatter");
+    std::vector<float> cy = Y0;
+    for (std::int64_t j = 0; j < m; ++j) {
+      const std::int64_t dst = idx[(std::size_t)j];
+      for (std::int64_t c = 0; c < cols; ++c) {
+        const float prod = scale[(std::size_t)j] * X[(std::size_t)(j * cols + c)];
+        cy[(std::size_t)(dst * cols + c)] = cy[(std::size_t)(dst * cols + c)] + prod;
+      }
+    }
+    CHECK(bitwise_mismatch_f32(gy, cy) == 0, "gpu_scatter_add_rows_f32 bitwise mismatch");
+    // m = 0：不修改 Y
+    {
+      std::vector<float> Ys = {9.25f};
+      float* dYs = dalloc_and_copy(Ys);
+      gpu_scatter_add_rows_f32(dYs, n_rows, cols, dX, dIdx, dScale, 0, nullptr);
+      cuda_check(cudaDeviceSynchronize(), "sync scatter m=0");
+      float v = 0.0f;
+      cuda_check(cudaMemcpy(&v, dYs, sizeof(float), cudaMemcpyDeviceToHost), "read scatter m=0");
+      CHECK(v == 9.25f, "scatter_add m=0 modified Y");
+      cudaFree(dYs);
+    }
+    // 重复 idx / 越界 抛 InvalidArgument
+    const std::vector<std::int32_t> dup_idx = {7, 0, 7, 9};
+    const std::vector<std::int32_t> oor_idx = {7, 0, 10, 9};
+    std::int32_t* dDup = dalloc_and_copy(dup_idx);
+    std::int32_t* dOor = dalloc_and_copy(oor_idx);
+    CHECK(throws_code([&] {
+            gpu_scatter_add_rows_f32(dY, n_rows, cols, dX, dDup, dScale, m, nullptr);
+          },
+          Error::Code::InvalidArgument),
+          "scatter duplicate idx should throw InvalidArgument");
+    CHECK(throws_code([&] {
+            gpu_scatter_add_rows_f32(dY, n_rows, cols, dX, dOor, dScale, m, nullptr);
+          },
+          Error::Code::InvalidArgument),
+          "scatter out-of-range idx should throw InvalidArgument");
+    CHECK(throws_code([&] {
+            gpu_scatter_add_rows_f32(dY, 0, cols, dX, dIdx, dScale, m, nullptr);
+          },
+          Error::Code::InvalidArgument),
+          "scatter n_rows=0 should throw InvalidArgument");
+    CHECK(throws_code([&] {
+            gpu_scatter_add_rows_f32(dY, n_rows, cols, dX, dIdx, dScale, -1, nullptr);
+          },
+          Error::Code::InvalidArgument),
+          "scatter m=-1 should throw InvalidArgument");
+    // 真实形状：512x2048，m=200 唯一随机 idx
+    {
+      const std::int64_t nr = 512, nc = 2048, mm = 200;
+      const std::vector<float> X2 = uniform_f32(mm * nc, 7813);
+      const std::vector<float> Y02 = uniform_f32(nr * nc, 7814);
+      std::vector<std::int32_t> idx2((std::size_t)mm);
+      std::vector<float> sc2((std::size_t)mm);
+      std::mt19937 rng(7815);
+      std::uniform_real_distribution<float> sdist(-1.0f, 1.0f);
+      std::vector<std::int32_t> perm((std::size_t)nr);
+      for (std::int64_t i = 0; i < nr; ++i) perm[(std::size_t)i] = (std::int32_t)i;
+      std::shuffle(perm.begin(), perm.end(), rng);
+      for (std::int64_t j = 0; j < mm; ++j) {
+        idx2[(std::size_t)j] = perm[(std::size_t)j];
+        sc2[(std::size_t)j] = sdist(rng);
+      }
+      float* dX2 = dalloc_and_copy(X2);
+      float* dY2 = dalloc_and_copy(Y02);
+      std::int32_t* dIdx2 = dalloc_and_copy(idx2);
+      float* dSc2 = dalloc_and_copy(sc2);
+      gpu_scatter_add_rows_f32(dY2, nr, nc, dX2, dIdx2, dSc2, mm, nullptr);
+      cuda_check(cudaDeviceSynchronize(), "sync scatter2");
+      std::vector<float> gy2((std::size_t)(nr * nc));
+      cuda_check(cudaMemcpy(gy2.data(), dY2, gy2.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                 "D2H scatter2");
+      std::vector<float> cy2 = Y02;
+      for (std::int64_t j = 0; j < mm; ++j) {
+        const std::int64_t dst = idx2[(std::size_t)j];
+        for (std::int64_t c = 0; c < nc; ++c) {
+          const float prod = sc2[(std::size_t)j] * X2[(std::size_t)(j * nc + c)];
+          cy2[(std::size_t)(dst * nc + c)] = cy2[(std::size_t)(dst * nc + c)] + prod;
+        }
+      }
+      CHECK(bitwise_mismatch_f32(gy2, cy2) == 0, "scatter_add 512x2048 bitwise mismatch");
+      cudaFree(dX2);
+      cudaFree(dY2);
+      cudaFree(dIdx2);
+      cudaFree(dSc2);
+    }
+    cudaFree(dX);
+    cudaFree(dY);
+    cudaFree(dIdx);
+    cudaFree(dScale);
+    cudaFree(dDup);
+    cudaFree(dOor);
+  }
+  // ---- add_scaled_rows：m={0,1,8,9,63}、cols=13/512、Y 与 X 别名 ----
+  {
+    const int ms[] = {0, 1, 8, 9, 63};
+    for (std::int64_t cols : {(std::int64_t)13, (std::int64_t)512}) {
+      for (int m : ms) {
+        const std::int64_t mm = std::max(1, m);
+        const std::vector<float> X = uniform_f32((std::int64_t)mm * cols, 7820u + (std::uint32_t)m);
+        const std::vector<float> Y0 = uniform_f32((std::int64_t)mm * cols,
+                                                  7821u + (std::uint32_t)(m + cols));
+        const std::vector<float> scale =
+            uniform_f32((std::int64_t)mm, 7822u + (std::uint32_t)(m + cols));
+        float* dX = dalloc_and_copy(X);
+        float* dY = dalloc_and_copy(Y0);
+        float* dS = dalloc_and_copy(scale);
+        gpu_add_scaled_rows_f32(dY, m, cols, dX, dS, nullptr);
+        cuda_check(cudaDeviceSynchronize(), "sync add_scaled_rows");
+        std::vector<float> gy((std::size_t)((std::int64_t)mm * cols));
+        cuda_check(cudaMemcpy(gy.data(), dY, gy.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                   "D2H add_scaled");
+        if (m == 0) {
+          CHECK(bitwise_mismatch_f32(gy, Y0) == 0, "add_scaled_rows m=0 modified Y");
+        } else {
+          std::vector<float> cy = Y0;
+          for (int j = 0; j < m; ++j) {
+            for (std::int64_t c = 0; c < cols; ++c) {
+              const std::size_t off = (std::size_t)((std::int64_t)j * cols + c);
+              const float prod = scale[(std::size_t)j] * X[off];
+              cy[off] = cy[off] + prod;
+            }
+          }
+          CHECK(bitwise_mismatch_f32(gy, cy) == 0, "add_scaled_rows bitwise mismatch m=%d cols=%lld",
+                m, (long long)cols);
+        }
+        cudaFree(dX);
+        cudaFree(dY);
+        cudaFree(dS);
+      }
+    }
+    // 别名：Y == X（原地 Y += scale*Y）
+    {
+      const std::int64_t m = 8, cols = 13;
+      const std::vector<float> Y0 = uniform_f32(m * cols, 7830);
+      const std::vector<float> scale = uniform_f32(m, 7831);
+      float* dBuf = dalloc_and_copy(Y0);
+      float* dS = dalloc_and_copy(scale);
+      gpu_add_scaled_rows_f32(dBuf, m, cols, dBuf, dS, nullptr);
+      cuda_check(cudaDeviceSynchronize(), "sync add_scaled alias");
+      std::vector<float> gy((std::size_t)(m * cols));
+      cuda_check(cudaMemcpy(gy.data(), dBuf, gy.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                 "D2H add_scaled alias");
+      std::vector<float> cy = Y0;
+      for (std::int64_t j = 0; j < m; ++j) {
+        for (std::int64_t c = 0; c < cols; ++c) {
+          const std::size_t off = (std::size_t)(j * cols + c);
+          const float prod = scale[(std::size_t)j] * Y0[off];
+          cy[off] = cy[off] + prod;
+        }
+      }
+      CHECK(bitwise_mismatch_f32(gy, cy) == 0, "add_scaled_rows alias Y==X bitwise mismatch");
+      cudaFree(dBuf);
+      cudaFree(dS);
+    }
+    float* dummy = nullptr;
+    cuda_check(cudaMalloc(&dummy, 64 * sizeof(float)), "alloc dummy a");
+    cuda_check(cudaMemset(dummy, 0, 64 * sizeof(float)), "zero dummy a");
+    CHECK(throws_code([&] { gpu_add_scaled_rows_f32(dummy, 4, 0, dummy, dummy, nullptr); },
+                      Error::Code::InvalidArgument),
+          "add_scaled_rows cols=0 should throw InvalidArgument");
+    CHECK(throws_code([&] { gpu_add_scaled_rows_f32(dummy, -1, 4, dummy, dummy, nullptr); },
+                      Error::Code::InvalidArgument),
+          "add_scaled_rows m=-1 should throw InvalidArgument");
+    cudaFree(dummy);
+  }
+  std::printf("  gpu_gather/scatter_add/add_scaled_rows_f32: bitwise vs CPU OK "
+              "(incl. boundaries/OOB/dup_idx/alias/stream)\n");
+}
+
 int main() {
   std::printf("pt10_test_gpu_ops start\n");
   test_elementwise();
@@ -2958,6 +3683,10 @@ int main() {
   test_embedding_finalnorm_lmhead();
   test_real_geometry_ops();
   test_additive_small_ops();
+  test_moe_batch_gemv_f32_multi();
+  test_moe_batch_gemv_quant_multi();
+  test_moe_batch_route_multi();
+  test_moe_batch_rows_ops();
   test_fused_layers();
   // 退出码语义：合成路径有失败 → 1（优先，不被 SKIP 掩盖）；
   // 合成路径全过且真实 gate 被跳过 → 77（ctest SKIP_RETURN_CODE）；全过 → 0。

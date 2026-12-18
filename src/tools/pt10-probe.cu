@@ -211,6 +211,43 @@ int main(int argc, char** argv) {
   }
 
 
+  // ---- 4b) M8-1（T-36）gpu_gemv_quant_multi vs 逐 token gemv_quant 基线 ----
+  // 口径：base_m = m 次逐 token gemv_quant 顺序调用，bytes = m*(wbytes + cols*4)
+  //       （m 次重复读整份权重 + m 行激活的物理字节）；multi_m = 单次 gpu_gemv_quant_multi，
+  //       bytes = wbytes + m*cols*4（有效字节：权重只读一次，激活 m 行）。
+  //       gbps 为各自口径的字节/ms；加速比 = base_ms / multi_ms（由两行 ms 直接相除）。
+  for (int m : {64, 256}) {
+    for (DType dt : dts) {
+      const long long be = gemv_block_elements(dt);
+      const std::size_t bb = gemv_block_bytes(dt);
+      const std::size_t wbytes = (std::size_t)(rows * (cols / be)) * bb;
+      void* dw = nullptr;
+      float* dx = nullptr;
+      float* dy = nullptr;
+      ck(cudaMalloc(&dw, wbytes), "w");
+      ck(cudaMalloc(&dx, (size_t)m * cols * sizeof(float)), "x");
+      ck(cudaMalloc(&dy, (size_t)m * rows * sizeof(float)), "y");
+      ck(cudaMemset(dw, 0, wbytes), "z");
+      ck(cudaMemset(dx, 0, (size_t)m * cols * sizeof(float)), "z");
+      const double base_ms = time_ms(
+          [&] {
+            for (int t = 0; t < m; ++t)
+              gemv_quant(dw, dt, rows, cols, dx + (size_t)t * cols, dy + (size_t)t * rows, nullptr);
+          },
+          3, iters);
+      const std::string tag = std::to_string(m);
+      add_entry("gemv_quant_base_m" + tag, dt_name(dt),
+                (double)m * ((double)wbytes + (double)cols * 4.0), base_ms);
+      const double multi_ms = time_ms(
+          [&] { gpu_gemv_quant_multi(dw, dt, rows, cols, dx, m, dy, nullptr); }, 3, iters);
+      add_entry("gemv_quant_multi_m" + tag, dt_name(dt),
+                (double)wbytes + (double)m * cols * 4.0, multi_ms);
+      ck(cudaFree(dw), "f");
+      ck(cudaFree(dx), "f");
+      ck(cudaFree(dy), "f");
+    }
+  }
+
   // ---- 5) fdec_int8tc_sm75（shale MIT 移植）----
   {
     struct Cfg { int dim, n_head, kv_heads, n, pos; const char* name; };
