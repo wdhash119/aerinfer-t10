@@ -4,14 +4,36 @@
 
 ## 一、启动与路由
 
-`pt10-serve` 是 v0 的 HTTP 前端。当前唯一可用引擎是 `MockEngine`（`--mock-model`），真实引擎接入由 T-6/T-8 完成；没有 `--gguf` 时服务使用内置字节分词器（每字节一个 token、ChatML 风格模板），仅用于 `--mock-model` 联调。
+`pt10-serve` 是 v0 的 HTTP 前端，支持两条引擎路径：
+
+- **真实 Engine**（M2-5，提交 `68c329e`）：传 `--gguf <bundle>` 且**不加** `--mock-model` 时，
+  `pt10-serve` 调 `Engine::create`（`pt10_engine`）打开真实 Qwen4-35B-A3B bundle（`.gguf-bundle` manifest /
+  含分片的目录 / 单个 `.gguf`），同时加载真实分词器并注册真实引擎；`--gguf` 既是模型路径也是分词器来源。
+  前向由环境变量 `PT10_ENGINE_BACKEND=cpu|gpu|auto` 选择（大小写不敏感，未设/空/未知值 = `auto`：
+  构建里编入 GPU 整模前向 `src/model/gpu_model.cu` 就用 GPU（`info().topology=="gpu-model"`），
+  否则退回 CPU 参考（`"cpu-reference"`）；显式 `gpu` 但未编入 GPU 前向时 `create` 抛 `Unsupported`）。
+  **单 rank / 单卡**：`TopologyHandle` 在真实路径里尚未消费（多 rank TP 设计见 `docs/ENGINE_TP.md`）。
+- **MockEngine**（`--mock-model`，或既不给 `--gguf` 也不给 `--mock-model`）：降级/回归路径，按
+  `--mock-pieces` 输出固定片段；此时 `--gguf` **只**替换分词器（GGUF metadata 的 BPE + chat template）。
+  没有 `--gguf` 时用内置字节分词器（每字节一个 token、ChatML 风格模板），仅用于 `--mock-model` 联调。
+
+性能口径（M2 正确性优先基线，来源 `D:\workspace\ninfer\.context\pt10-2026-12\handoff-m3.md`；
+本文档整理时未重测）：单卡 GPU 40 层 3-token（prompt `{1,2,3}`）墙钟 **144.3 s**、GPU 峰值 2077 MiB，
+对照 M2-1 golden top-10 10/10、`max|Δlogit|≈0.005`；单卡 HTTP 端到端 1 token（输出 `" greetings"`）
+prefill 180.7 s。该前向是「逐算子 H2D/sync/D2H + 每层全量 F32 解码」的朴素实现，M3 正在重构，
+上述数字不是性能目标值。
 
 ```bash
-# 起服务（无鉴权，随机端口）
+# 1) 真实 Engine（--gguf 指向 bundle manifest / 目录 / 单个 .gguf；不加 --mock-model）
+PT10_ENGINE_BACKEND=gpu ./build/src/serve/pt10-serve \
+    --gguf /path/to/Qwen4-35B-A3B-OpenUncensored.gguf-bundle \
+    --model-id pt10-real --port 8080
+
+# 2) MockEngine（无鉴权，随机端口）
 ./build/src/serve/pt10-serve --mock-model --model-id mock-model \
     --mock-pieces Hello,' world' --port 8080
 
-# 放真实分词器（GGUF metadata 的 BPE + chat template；需要链接 pt10_gguf）
+# 3) MockEngine + 真实分词器（GGUF metadata 的 BPE + chat template；需要链接 pt10_gguf）
 ./build/src/serve/pt10-serve --mock-model --gguf /path/to/model.gguf \
     --model-id qwen4 --port 8080 --api-key secret
 ```
@@ -148,6 +170,7 @@ curl -s http://127.0.0.1:8080/v1/messages/count_tokens \
 8. **请求体传输**：仅按 `Content-Length` 读取；`Transfer-Encoding: chunked` 未解码（curl `-d` 正常）。`Expect: 100-continue` 已支持。请求体超过 `max_body_bytes`（默认 32 MiB）→ 413。
 9. **并发**：`ModelRegistry::lease` 按 `Engine::Info::max_concurrency` 限流，默认单实例串行；排队超过 30 秒返回 503（OpenAI `server_error` / Anthropic `overloaded_error`）。
 10. **Jinja 模板子集**：只实现目标模型模板实际用到的构造（见第六节）；不支持的模板构造不会静默假装成功，而会收集到 `Tokenizer::Status::unsupported_template_constructs`，调用方需检查 `status()`。
+11. **连接与会话**：每个 HTTP/1.1 连接只处理一个请求，响应固定带 `Connection: close`（未实现 keep-alive）。服务端不缓存会话状态：多轮会话由客户端每轮带完整 `messages` 历史重新请求；引擎在每次 `generate` 入口 reset 前向状态（`position` 归零、KV/GDN 状态清零），同一历史重复请求得到相同结果。
 
 ## 五、错误码表
 
@@ -174,16 +197,24 @@ curl -s http://127.0.0.1:8080/v1/messages/count_tokens \
 
 ## 七、bundle 形态与模型注册
 
-HTTP 层只通过 `ModelRegistry`（别名 → `Engine`）工作，不直接解析 GGUF/bundle。GGUF 直读与 bundle 形态（单文件、`-of-` 分片目录、普通 gguf 目录、`.gguf-bundle` manifest JSON）由 T-2（`docs/BUNDLE-QWEN4.md`）负责。`pt10-serve` 的 `--gguf` 仅用于加载分词器；真实引擎由 T-6/T-8 接入后，`HttpServer::create` 的同一个 `ModelRegistry` 可直接注册多个别名与拓扑实例。
+HTTP 层只通过 `ModelRegistry`（别名 → `Engine`）工作，不直接解析 GGUF/bundle。GGUF 直读与 bundle 形态（单文件、`-of-` 分片目录、普通 gguf 目录、`.gguf-bundle` manifest JSON）由 T-2（`docs/BUNDLE-QWEN4.md`）负责。`pt10-serve` 的 `--gguf` 有两个角色：
+
+- **模型路径 + 分词器来源**（不带 `--mock-model`）：`Engine::create` 识别 `.gguf` / `.gguf-bundle` / 目录，走 `engine::create_real_engine`（`src/engine/real_engine.hpp`）：`GgufWeightTable` 按需解码权重，前向按 `PT10_ENGINE_BACKEND` 选 GPU 整模（`gpu_forward_hc`）或 CPU 参考（`CpuReferenceModel`）。成功时启动日志打印 `engine: real bundle ... (kind=..., vocab=..., context=..., topology=..., model=...)`。
+- **只做分词器来源**（带 `--mock-model`）：`GgufFile::open` → `Tokenizer::from_gguf`，引擎仍为 `MockEngine`。
+
+当前限制：真实引擎是**单 rank / 单卡单进程**，`Engine::create` 的 `TopologyHandle` 参数被忽略；多 rank TP 前向（`gpu_forward_hc_tp` / `TpWeightProvider` / `RankRuntime`）已有模型层入口与合成/真实验证，但尚未接入 Engine 进程编排与 HTTP，设计见 `docs/ENGINE_TP.md`。`HttpServer::create` 的同一个 `ModelRegistry` 可注册多个别名；真实引擎路径下 `info().devices` 为空（暂无 per-device 遥测）。
 
 ## 八、测试入口
 
-- `pt10_test_server`（`tests/server/test_server.cpp`）：真 socket 起服务，覆盖 `/health`、`/v1/models`、两族非流式/流式事件序列（含 Anthropic `ping` 与 OpenAI `[DONE]`/`include_usage`）、`/v1/completions` 文本流、`count_tokens`、401/400/404 两族错误体、客户端断开触发 `stats.cancelled`。
+- `pt10_test_server`（`tests/server/test_server.cpp`）：真 socket 起服务，覆盖 `/health`、`/v1/models`、两族非流式/流式事件序列（含 Anthropic `ping` 与 OpenAI `[DONE]`/`include_usage`）、`/v1/completions` 文本流、`count_tokens`、连续多轮会话与错误插入后恢复（`t_multi_turn`）、401/400/404 两族错误体、客户端断开触发 `stats.cancelled`。
 - `pt10_test_tokenizer`（`tests/tokenizer/test_tokenizer.cpp`）：合成词表 BPE/特殊 token/UTF-8 续接/不支持构造收集；Qwen4 模板 fixture 渲染；`PT10_QWEN4_GGUF` 指向真实 GGUF 时执行 20 条中英样本往返（实测 20/20）与真模板渲染断言（无该环境变量时自动跳过真实词表部分）。
+- `pt10_test_engine`（`tests/engine/test_engine.cpp`，离线、合成 Profile/权重/分词器）：`Engine::create` 选路、贪心/采样边界、stop 序列、取消、eos、Usage/Telemetry，以及多步 decode 与多轮 `generate` 的 reset/position 语义（`test_multi_step_and_multi_turn`：增量 decode 与逐步重新 prefill 等价、换不同长度 prompt 后结果与全新实例一致、`kv_tokens_committed` 不跨调用累计、stop 截断后下一次调用从干净状态开始）。
+- `pt10_test_engine_real`（`tests/engine/test_engine_real.cpp`，**opt-in**）：真实 bundle 打开 + 真实分词器 + `dry_run` 结构检查；bundle 不存在或未设 `PT10_REAL_ENGINE=1` 时 SKIP（退出码 77），整模前向一次很贵（M2 单卡 GPU 3-token 144.3 s，CPU 参考 40 层约 9 分钟），不属常规快路。
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
-cmake --build build -j 8 --target pt10_test_server pt10_test_tokenizer pt10-serve
+cmake --build build -j 8 --target pt10_test_server pt10_test_tokenizer pt10_test_engine pt10_test_engine_real pt10-serve
 ./build/tests/server/pt10_test_server
+./build/tests/engine/pt10_test_engine
 PT10_QWEN4_GGUF=/path/to/Qwen4-text-UD-Q4_K_XL.gguf ./build/tests/tokenizer/pt10_test_tokenizer
 ```

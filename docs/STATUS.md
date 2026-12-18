@@ -23,6 +23,13 @@
 manifest 的 `text` 组件，`:24-28` 说的是另一种形态的 `-NNNNN-of-MMMMM.gguf` 分片目录，不是同一文件）；
 该文档本身自洽，本轮未改它。
 
+第三轮（w-engine / 看板 T-4，M3-4，2026-12-18）文档收口：
+⑨ `docs/API.md` 与本文的 mock-only 旧句（§1.5 末句、§2 表、§3 第 1/5 项）改为当前事实：真实 Engine 路径
+（`pt10-serve --gguf <bundle>` 且不带 `--mock-model`）、`PT10_ENGINE_BACKEND=cpu|gpu|auto`、mock 路径保留、
+单 rank 限制；新增 §1.8 收拢 M2-5/M2-2b/M2-6 的移交记录（M3 交接 `handoff-m3.md`，本轮未重测那些整模耗时）
+与本轮离线 Engine/HTTP 测试读数。
+⑩ 新建 `docs/ENGINE_TP.md`（Engine 多 rank TP 集成设计，**未实现边界**已标清）；本轮不改 Engine 代码。
+
 ## 0. 环境与负载基线
 
 - 远程主机 WS-DEVGUET（192.168.71.50，用户 `devixtreme`），远程副本 `/public/src/pt10-w-<name>`。
@@ -241,7 +248,8 @@ manifest 的 `text` 组件，`:24-28` 说的是另一种形态的 `-NNNNN-of-MMM
   「这里故意**不用 weak**」——weak 会在 stub 与 `pt10_engine` 同时存在时静默胜出、把真 Engine 遮掉；
   去掉 weak 后两边同时进入链接就是 duplicate symbol 链接错误。verifier-api2 核过链接产物：
   `build.ninja` 中 `engine_stub` 计数 0、`pt10_server.dir` 仅 `http_server.cpp.o` + `mock_engine.cpp.o`、
-  两个可执行里 `pt10::Engine::Engine()` 均为 `T`。**API 接真 Engine（`pt10_engine`）仍未接**（属 M2）。
+  两个可执行里 `pt10::Engine::Engine()` 均为 `T`。**API 接真 Engine 已由 M2-5（`68c329e`）完成**：
+  `pt10-serve --gguf <bundle>`（不带 `--mock-model`）走 `Engine::create` 真引擎，见 §1.8。
 
 ### 1.6 T-8 TP：主机侧离线 + `cuda_exchange` 2-rank / 4-rank 实测（w-tp；**已 done**，看板 M-31；TP 独立验收 T-8 = PASS）
 
@@ -299,6 +307,40 @@ manifest 的 `text` 组件，`:24-28` 说的是另一种形态的 `-NNNNN-of-MMM
 - 仍未接：RK4V4 `encode/decode` 按 v1 计划抛 `Unsupported`；PLE 表尚未进入前向
   （`grep src/model|engine|serve` 无 `PleTable`/`ple::` 引用）。
 
+### 1.8 M2 收口：真实 Engine 接 HTTP / 单卡与 4 卡真权重前向（移交记录 + T-4 本轮核对）
+
+本节分两类：标「移交记录」的数字来自 `D:\workspace\ninfer\.context\pt10-2026-12\handoff-m3.md`（M3 交接，
+2026-12-18 11:05），本轮 T-4（w-engine）**未重测**那些整模耗时；标「本轮实测」的是本轮在
+`/public/src/pt10-engine`（`sync_remote.py --name engine` + `remote_build.py --name engine --target pt10_test_engine
+--target pt10_test_engine_real --target pt10_test_server --cuda yes --lock-name engine`）跑出的快测试读数。
+
+**移交记录（来源 handoff-m3.md，提交链 `68c329e` / `2b744b7` / `36017d7`）**：
+- M2-5（`68c329e`）：`Engine::create` 识别真实 bundle；`PT10_ENGINE_BACKEND=cpu|gpu|auto`；
+  `pt10-serve --gguf <bundle>` 起真 Engine；单卡 HTTP 端到端 1 token 输出 `" greetings"`（prefill 180.7 s，无持久日志）。
+- M2-1 golden（prompt `{1,2,3}`，无 PLE 的 CPU 参考）：logits `nan=0 inf=0 min=-14.3417 max=22.7628 mean=-1.51982`；
+  top-10 = `4960 25 4406 535 77340 6964 2879 39381 35760 14964`；hidden mean=-0.0757 max=21.24。
+- M2-2b（`2b744b7`）单卡 GPU 40 层 3-token：top-10 10/10、`max|Δlogit|≈0.005`、墙钟 **144.3 s**、GPU 峰值 2077 MiB。
+- M2-6（`36017d7`）4 卡 TP4：top-10 10/10、top-1=4960、`rounds=154`、`4,505,088 B/rank`、墙钟 **260.19 s**、每卡 1513 MiB。
+- 现状口径（handoff-m3.md）：这是「正确性优先」朴素实现（逐算子 H2D→launch→sync→D2H、每层全量 F32 解码），
+  144.3 s 不是目标值；M3（T-1/T-2）正在重构，目标与轮廓见 handoff-m3.md。
+
+**本轮实测（T-4，2026-12-18，`/public/src/pt10-engine`，`--cuda yes` 构建 56/56 链接通过、无失败）**：
+- `pt10_test_engine`：**1151 passed, 0 failed**（基线 `36017d7` 实测 **1105**，本轮新增
+  `test_multi_step_and_multi_turn` 贡献 **+46 条**；基线读数由 verifier-ops 独立复测。旧记账的「1101 passed」
+  只是 T-7 当时的历史记录，**不作差值归因**）：多步 decode 与逐步重新 prefill 等价、换不同长度 prompt 后与全新实例一致、
+  `kv_tokens_committed` 不跨调用累计、stop 截断后下一次调用从干净状态开始。
+- `pt10_test_server`：**160 passed, 0 failed**（基线 `36017d7` 实测 **133**，本轮新增 `t_multi_turn` 贡献 **+27 条**；
+  基线读数由 verifier-ops 独立复测。旧记账的「109 passed」只是 T-10 当时的历史记录，**不作差值归因**）：
+  连续多轮会话历史、OpenAI/Anthropic 两族对同一历史渲染出相同 `input_tokens`、错误请求插在中间后恢复、
+  非流式→流式交替、`stats.requests/errors/sse_streams` 计数断言。
+- `pt10_test_engine_real`：`17 passed, 0 failed (SKIP e2e)`，退出码 77（opt-in；bundle 缺失或 `PT10_REAL_ENGINE`
+  未设时 SKIP），其中 `dry_run` 读真实 bundle 报结构 `vocab=248320 context=1048576 topology=gpu-model`，
+  非 `dry_run` 的 `Engine::create` 构造（GPU 后端）成功，**未跑**整模前向。
+- ctest `-R '^(engine|engine_real|server)$'`：3 项中 2 Passed + 1 Skipped（engine_real），0 failed；耗时 3.06 s。
+- 日志：`/public/src/pt10-engine/logs/m3-engine-{test_engine,test_server,test_engine_real,ctest}.log`。
+- Engine 代码本轮**未改**（核对结论：`generate()` 入口 `backend_->reset()` 已保证 position/KV 语义，见
+  `src/engine/engine.cpp:252-254`、`:355-360`；`GpuRunner::step` 校验 `start_pos == state_.position`）。
+
 ---
 
 ## 2. 未验（无实测结果 / 仍缺实现，禁止当成已完成）
@@ -307,11 +349,10 @@ manifest 的 `text` 组件，`:24-28` 说的是另一种形态的 `-NNNNN-of-MMM
 |---|---|---|
 | ~~T-8 TP 4 卡~~ | **已关闭**：`cuda_exchange` 2-rank / 4-rank 均已 GPU 实测（见 §1.6；verifier-tp T-8 = PASS，含 5 Hz 独占窗口采样与 12 方向 peer 探针）。仍开口：2TP+2PP 的 send/recv 选 A 推迟到 M2（协调器裁决） | — |
 | T-9 模型前向：M-40 语义修正 + HC 多流 | **已 done**：`pt10_test_model` **668 passed** / `pt10_test_engine` **1101 passed**（0 failed），verifier-model 独立 clean 复跑读数一致。`tests/model/`、`tests/engine/` **已落盘**。HC **已纳入 v0 建模**（`src/model/model.cpp:568` 走多流残差栈，宽度 `hc_count*hidden`；旧「v0 不建模 HC、`has_hc()` 为真须抛 `Unsupported`」的 M-33 裁决**已被 2026-12-17 改判推翻**，见 `include/pt10/arch.hpp:108-113`）。QSA `compress_ratio` 固定为 **4**（来源 `qwen4exp.attention.compress_ratios=4`；旧「应为 32」的推算已撤回，见 §3） | — |
-| 单层真权重前向（GPU 前向 vs CPU 参考）的完整数值门 | 模型前向本身已 668/1101 过（合成 Profile）；**真实权重的单层 GPU 前向误差分布仍未测**（依赖 `pt10_engine` 接真权重） | w-model（M2） |
-| 单层真权重前向数值门（GPU vs CPU 误差分布） | 依赖 T-6 CPU 参考与 T-3 内核（fattn d256/gdn/lmhead_prune）；Phase 1 只覆盖到单张量解码 | w-model + w-kernel |
-| 35B 四卡端到端出 token（M2 目标） | 未开始：依赖真实权重单层前向数值门、PLE 接前向、2TP+2PP（均推迟到 M2）。前置依赖已清：TP 2/4-rank 已验、shale 内核已全部移植并实测、`--gguf` 真实 tokenizer 已端到端验 | 全体，属 M2 |
+| ~~单层真权重前向数值门~~ | **已由整模门覆盖（移交记录，§1.8）**：M2-1 golden（CPU 参考 40 层 3-token）→ 单卡 GPU 前向 top-10 10/10、`max|Δlogit|≈0.005`（`2b744b7`）、4 卡 TP4 top-10 10/10、top-1=4960（`36017d7`）。逐层误差分布仍未单独测（低优先级，整模门已覆盖主风险）；模型/引擎离线测试 `tests/model` 668（T-7 记录）/ `tests/engine` 基线 `36017d7` 实测 1105、T-4 新增 +46 后 **1151 passed, 0 failed**（旧记账 1101 仅为历史记录，见 §1.8） | — |
+| ~~35B 四卡端到端出 token（M2 目标）~~ | **已完成（移交记录，§1.8）**：M2-6 `36017d7` 4 卡 TP4 真实 bundle 40 层 3-token top-10 10/10、top-1=4960、`rounds=154`、`4,505,088 B/rank`、墙钟 260.19 s、每卡 1513 MiB；单卡同口径 144.3 s / 2077 MiB（`2b744b7`）。M3 目标是性能重构（144.3 s → ≤15 s），不属未验 | — |
 | ~~tokenizer `--gguf` 真实路径~~ | **已关闭**：T-17 已落盘 `Tokenizer::from_gguf`，verifier-api2 真实 `--gguf` 起服并跑通两族 API（见 §1.5） | — |
-| API 接真 Engine（`pt10_engine`） | `src/engine/engine.cpp:24` 已有 `Engine::Engine() = default` 强定义，`pt10::Engine` 在两个可执行里均为 `T`；但 server 仍跑 MockEngine，**真 Engine 未接入 HTTP 层** | w-api + w-model（M2） |
+| ~~API 接真 Engine（`pt10_engine`）~~ | **已关闭（M2-5 `68c329e`，移交记录见 §1.8）**：`pt10-serve --gguf <bundle>`（不带 `--mock-model`）走 `Engine::create` 真引擎，前向由 `PT10_ENGINE_BACKEND=cpu|gpu|auto` 选择；`--mock-model` 路径保留。本轮 T-4 补测：`pt10_test_engine` 1151 passed、`pt10_test_server` 160 passed、`pt10_test_engine_real` dry_run/构造 17 passed 后 SKIP 77。仍开口：**多 rank TP Engine 未接**（`TopologyHandle` 被忽略，设计见 `docs/ENGINE_TP.md`） | 后续里程碑 |
 | PLE 表接入前向 | `open_from_bundle` **已接真 `GgufBundle`**（T-6 / w-kvple2：`src/ple/ple_table.cpp:623` open、`:635` `parts()[part_index].path()`，旧的按文件名猜路径已删），verifier-loader 实测 parts=2 / part_index=1 / rows=160,003,584 / cols=128 / entry=136 / file=21,760,487,616。**仍未接前向**（`grep src/model|engine|serve` 无 `PleTable`/`ple::` 引用） | w-model |
 | ~~T-2 `upload()`/`load_layer()` GPU 路径~~ | **已关闭**：`PT10_GGUF_GPU_SMOKE=1` 实测 3507/0（+51 站点），真实 Q4_K 3-D 144 MiB 上卡头/尾各 1 MiB + 4608 B 行切片逐字节一致（见 §1.3；verifier-loader T-5 = PASS） | — |
 | `split.tensors.count` 一致性校验 | **v0 有意不做**（协调器裁决）。观测：text 片无任何 `split.*` 键（911 张量），ple 片声明 `split.count=2/no=1/tensors.count=912`（实有 1 张量），bundle 合计 912 = 911+1。正确口径需跨片求和，本层无此契约 | 已登记缺口（见 §1.3） |
@@ -325,15 +366,16 @@ manifest 的 `text` 组件，`:24-28` 说的是另一种形态的 `-NNNNN-of-MMM
 
 ---
 
-## 3. M2 开口项清单（真实权重前向数值门 + API 接真 Engine）
+## 3. M2 开口项清单（M2 收口后剩余开口）
 
 Phase 1 的阻塞项已基本清完（看板 T-1/T-2/T-3/T-5/T-6/T-8/T-9/T-10 均 **done**）。
-下面只留仍影响 M2 的开口，已关闭的项保留删除线供追溯。
+M2 收口后（§1.8，M2-5/M2-2b/M2-6 移交记录）：真实权重整模前向与 API 接真 Engine 均已关闭，下面保留删除线供追溯；
+仍开口的只剩 PLE 接前向、2TP+2PP send/recv、`split.tensors.count`、契约 additive（T-7）、多 rank TP Engine 等。
 
-1. **真实权重的单层前向数值门**（仍开口）：CPU 参考前向与 decode 循环已落地并自测
-   （`tests/model` 668 passed、`tests/engine` 1101 passed），但跑的是**合成 Profile**；
-   真实权重的单层 GPU 前向误差分布仍无实测。权重加载接线本身已验（`Profile` + `ArchAdapter::tensor_name`
-   在 Phase 1 验证 required 639/639 命中，layer 0 GDN / layer 3 FullAttn / layer 1 PLE 张量名全部可定位）。
+1. ~~**真实权重的单层前向数值门**~~ → **已由整模门覆盖（移交记录，§1.8）**：M2-1 golden（CPU 参考 40 层
+   3-token）与单卡 GPU 前向 top-10 10/10、`max|Δlogit|≈0.005`（`2b744b7`）、4 卡 TP4 top-10 10/10、
+   top-1=4960（`36017d7`）。逐层误差分布仍未单独测量（整模门已覆盖主风险）。模型/引擎离线自测：
+   `tests/model` 668（T-7 记录）/ `tests/engine` 基线 `36017d7` 实测 1105、T-4 新增 +46 后 **1151 passed, 0 failed**（见 §1.8）。
 2. ~~**HC 语义裁决**~~ → **已改判并实现**（旧「v0 不建模 HC、`has_hc()` 为真须抛 `Unsupported`」已撤回）：
    `src/model/model.cpp:566-568` 在 `profile.has_hc()` 为真时走多流残差栈（宽度 `hc_count*hidden`），
    仅 `has_hc()==false` 的合成 Profile 走单流残差；`src/model/weights.cpp:101-106` 与 `model.cpp:570`
@@ -347,8 +389,10 @@ Phase 1 的阻塞项已基本清完（看板 T-1/T-2/T-3/T-5/T-6/T-8/T-9/T-10 �
    断言该常量恒为 4 且不随 head 数变）。冻结 Profile 没有 `compress_ratios` 字段，故仍为私有常量。
 4. ~~**shale 内核移植**~~ → **已全部落盘并实测**（见 §1.4）；仍开口：`fattn` head-dim 64 与 QSA 稀疏路径
    按设计返回 false（Unsupported）。
-5. **API 接真 Engine**（仍开口，属 M2）：`src/engine/engine.cpp:24` 已有 `Engine::Engine() = default` 强定义，
-   但 server 仍跑 MockEngine。桥接方式已改（`src/server/engine_stub.cpp:4-6` 明确不用 weak）。
+5. ~~**API 接真 Engine**~~ → **已完成（M2-5 `68c329e`，移交记录见 §1.8）**：`pt10-serve --gguf <bundle>`
+   （不带 `--mock-model`）走 `Engine::create` 真路径，前向由 `PT10_ENGINE_BACKEND=cpu|gpu|auto` 选择；
+   `--mock-model` 路径保留。仍开口：**多 rank TP Engine**——`TopologyHandle` 在真实路径里被忽略
+   （`src/engine/engine.cpp:529`），设计见 `docs/ENGINE_TP.md`（未实现）。
 6. **PLE 接入前向**（仍开口）：`open_from_bundle` 已接真 `GgufBundle`（见 §1.7），但表本身尚未进入前向。
    需要 Profile 侧表维度/hash 参数：`ple.table_rows/cols` 从 text 分片读出恒为 0，
    表维度只能从 ple 分片的 `per_layer_token_embd.weight` 目录取（cols=128、rows=160,003,584、entry=136 B）。

@@ -435,6 +435,93 @@ void test_eos() {
   CHECK(eng->last_telemetry().finish_reason == "eos");
 }
 
+// -------------------- 多步 decode 与多轮 generate（reset / position / prefill 语义） --------------------
+// 覆盖：
+//   1) prefill 后逐 token 多步 decode 的状态推进：第 k 个贪心 token 与「把前 k-1 个 token
+//      追加回 prompt 后重新 prefill」的第一个 token 一致（decode 步进的 KV/GDN 状态与一次性
+//      prefill 等价，state.position 每步只前进 1）；
+//   2) 每次 generate 入口 reset：同一实例先跑一段生成，再换一个不同长度的 prompt，结果必须与
+//      全新实例逐字一致，usage.kv_tokens_committed 只反映本次调用（不跨调用累计）；
+//   3) 提前结束（stop 截断）的 generate 之后，下一次 generate 仍从 position=0 干净状态开始。
+void test_multi_step_and_multi_turn() {
+  SyntheticTokenizer tok(-1);
+  const arch::ModelKind kind = arch::ModelKind::Qwen4ExpMoE;
+  const std::uint64_t weight_seed = 7;
+  const arch::Profile prof = model::default_synthetic_profile(kind);
+  const std::vector<int> prompt = {3, 5, 8};
+  const std::uint32_t kSteps = 8;
+  const auto full_tokens = reference_greedy(prof, weight_seed, prompt, kSteps, -1);
+  CHECK(full_tokens.size() == kSteps);
+  const std::string full_text = pieces_of(tok, full_tokens);
+
+  auto eng = make_engine(tok, kind, weight_seed);
+  const std::string text = eng->generate(prompt, greedy_params(kSteps), nullptr, nullptr);
+  CHECK(text == full_text);
+  {
+    // 3 个 prompt token prefill + 前 7 个生成 token 回流 decode；最后一个 token 达成
+    // max_tokens 后不再回流（完成循环前 break）。
+    const Usage u = eng->last_usage();
+    CHECK(u.prompt_tokens == prompt.size());
+    CHECK(u.completion_tokens == kSteps);
+    CHECK(u.kv_tokens_committed == prompt.size() + kSteps - 1);
+  }
+
+  // 1) 多步 decode 与逐步重新 prefill 等价
+  for (std::uint32_t k = 2; k <= kSteps; ++k) {
+    std::vector<int> prefix = prompt;
+    for (std::uint32_t j = 0; j + 1 < k; ++j) prefix.push_back(static_cast<int>(full_tokens[j]));
+    const std::string one = eng->generate(prefix, greedy_params(1), nullptr, nullptr);
+    const std::vector<std::uint32_t> want = {full_tokens[k - 1]};
+    CHECK(one == pieces_of(tok, want));
+    const Usage u = eng->last_usage();
+    CHECK(u.prompt_tokens == prefix.size());
+    CHECK(u.completion_tokens == 1);
+    // max_tokens=1：prefill 后 sample 出该 token 就结束，不回流，位置=prefix 长度
+    CHECK(u.kv_tokens_committed == prefix.size());
+  }
+
+  // 2) 多轮 generate：同一实例换不同长度 prompt，结果与全新实例一致（reset 把 position 归零）
+  const std::vector<int> prompt_b = {9, 4, 7, 2, 6};
+  const auto exp_b = reference_greedy(prof, weight_seed, prompt_b, 5, -1);
+  CHECK(exp_b.size() == 5);
+  const std::string exp_b_text = pieces_of(tok, exp_b);
+  {
+    auto fresh = make_engine(tok, kind, weight_seed);
+    const std::string from_fresh =
+        fresh->generate(prompt_b, greedy_params(5), nullptr, nullptr);
+    CHECK(from_fresh == exp_b_text);
+    // eng 此刻的 session 留着上一次调用的 KV/GDN 状态（prefix 长度 10），generate 入口必须 reset
+    const std::string reused = eng->generate(prompt_b, greedy_params(5), nullptr, nullptr);
+    CHECK(reused == from_fresh);
+    const Usage u = eng->last_usage();
+    CHECK(u.prompt_tokens == prompt_b.size());
+    CHECK(u.completion_tokens == 5);
+    CHECK(u.kv_tokens_committed == prompt_b.size() + 4);
+  }
+
+  // 2b) 同一实例两轮不同问题各自可复现：轮 1 再跑一次仍与参考一致
+  {
+    const std::string again =
+        eng->generate(prompt_b, greedy_params(5), nullptr, nullptr);
+    CHECK(again == exp_b_text);
+    const std::string back = eng->generate(prompt, greedy_params(kSteps), nullptr, nullptr);
+    CHECK(back == full_text);
+  }
+
+  // 3) 被 stop 提前截断后，下一次 generate 仍从干净状态开始
+  {
+    SamplingParams sp = greedy_params(kSteps);
+    sp.stop = {pieces_of(tok, {full_tokens[0]})};
+    const std::string cut = eng->generate(prompt, sp, nullptr, nullptr);
+    CHECK(cut.empty());
+    CHECK(eng->last_usage().finish_reason == "stop");
+    CHECK(eng->last_usage().completion_tokens == 1);
+    CHECK(eng->last_usage().kv_tokens_committed == prompt.size());
+    const std::string after = eng->generate(prompt, greedy_params(kSteps), nullptr, nullptr);
+    CHECK(after == full_text);
+  }
+}
+
 // -------------------- 采样器边界 --------------------
 void test_sampler_boundaries() {
   std::mt19937_64 rng(42);
@@ -605,6 +692,8 @@ int main() {
   test_streaming_pieces();
   std::fprintf(stderr, "[engine] stop_sequence\n");
   test_stop_sequence();
+  std::fprintf(stderr, "[engine] multi_step_and_multi_turn\n");
+  test_multi_step_and_multi_turn();
   std::fprintf(stderr, "[engine] cancel\n");
   test_cancel();
   std::fprintf(stderr, "[engine] eos\n");

@@ -435,6 +435,103 @@ void t_count_tokens(Fixture& fx) {
         static_cast<long long>(fx.prompt_tokens));
 }
 
+// 连续多请求 / 多轮会话：同一服务实例上接续会话历史（轮 1 → 带 assistant 回复的轮 2），
+// 两族协议交叉、非流式→流式交替、错误请求插在中间；断言 prompt_tokens 随历史增长、
+// 两族对同一历史渲染出相同 input_tokens、错误不计入 requests 且不破坏后续请求。
+void t_multi_turn(Fixture& fx) {
+  const pt10::api::HttpServer::Stats before = fx.server->stats();
+
+  // 轮 1：单轮会话（system + user）
+  auto r1 = do_request(fx.port, "POST", "/v1/chat/completions", bearer(),
+                       openai_chat_body(false, false, 5));
+  CHECK(r1.status == 200);
+  auto j1 = Value::parse(r1.body);
+  CHECK_EQ_STR(j1.find("choices")->as_array()[0].find("message")->find("content")->as_string(),
+               kStopText);
+  CHECK(j1.find("usage")->find("prompt_tokens")->as_integer() ==
+        static_cast<long long>(fx.prompt_tokens));
+  CHECK(j1.find("usage")->find("completion_tokens")->as_integer() == 5);
+
+  // 轮 2：把轮 1 的 assistant 回复带回历史（user → assistant → user）
+  std::vector<pt10::Message> history = {{"system", "You are helpful.", ""},
+                                         {"user", "hi", ""},
+                                         {"assistant", kStopText, ""},
+                                         {"user", "again", ""}};
+  const std::string rendered2 = fx.tok->apply_chat_template(history, true);
+  const long long expect_prompt2 =
+      static_cast<long long>(fx.tok->encode(rendered2, false, true).size());
+  CHECK(expect_prompt2 > static_cast<long long>(fx.prompt_tokens));
+
+  const std::string turn2 =
+      R"({"model":"mock-model","messages":[{"role":"system","content":"You are helpful."},)"
+      R"({"role":"user","content":"hi"},{"role":"assistant","content":")" + kStopText +
+      R"("},{"role":"user","content":"again"}],"max_tokens":5,"stop":["."]})";
+  auto r2 = do_request(fx.port, "POST", "/v1/chat/completions", bearer(), turn2);
+  CHECK(r2.status == 200);
+  auto j2 = Value::parse(r2.body);
+  CHECK_EQ_STR(j2.find("choices")->as_array()[0].find("message")->find("content")->as_string(),
+               kStopText);
+  CHECK_EQ_STR(j2.find("choices")->as_array()[0].find("finish_reason")->as_string(), "stop");
+  CHECK(j2.find("usage")->find("prompt_tokens")->as_integer() == expect_prompt2);
+  CHECK(j2.find("usage")->find("completion_tokens")->as_integer() == 5);
+
+  // 轮 3：Anthropic 族同一份会话历史（顶层 system + 3 条 messages），input_tokens 应一致
+  const std::string anth_turn =
+      R"({"model":"mock-model","max_tokens":5,"system":"You are helpful.",)"
+      R"("stop_sequences":["."],"messages":[{"role":"user","content":"hi"},)"
+      R"({"role":"assistant","content":")" + kStopText +
+      R"("},{"role":"user","content":"again"}]})";
+  auto r3 = do_request(fx.port, "POST", "/v1/messages", xkey(), anth_turn);
+  CHECK(r3.status == 200);
+  auto j3 = Value::parse(r3.body);
+  CHECK_EQ_STR(j3.find("content")->as_array()[0].find("text")->as_string(), kStopText);
+  CHECK_EQ_STR(j3.find("stop_reason")->as_string(), "end_turn");
+  CHECK(j3.find("usage")->find("input_tokens")->as_integer() == expect_prompt2);
+  CHECK(j3.find("usage")->find("output_tokens")->as_integer() == 5);
+
+  // 错误请求插在中间：400 计入 errors、不计入 requests，且不影响后续会话
+  auto bad = do_request(fx.port, "POST", "/v1/chat/completions", bearer(), R"({"model":)");
+  CHECK(bad.status == 400);
+  auto r4 = do_request(fx.port, "POST", "/v1/chat/completions", bearer(),
+                       openai_chat_body(false, false, 5));
+  CHECK(r4.status == 200);
+  auto j4 = Value::parse(r4.body);
+  CHECK_EQ_STR(j4.find("choices")->as_array()[0].find("message")->find("content")->as_string(),
+               kStopText);
+  CHECK(j4.find("usage")->find("prompt_tokens")->as_integer() ==
+        static_cast<long long>(fx.prompt_tokens));
+
+  // 轮 5：多轮会话后接流式请求：仍完整输出到 [DONE]
+  auto r5 = do_request(fx.port, "POST", "/v1/chat/completions", bearer(),
+                       openai_chat_body(true, true, 5));
+  CHECK(r5.status == 200);
+  CHECK(!r5.events.empty() && r5.events.back().data == "[DONE]");
+  std::string full;
+  bool saw_usage = false;
+  for (const auto& ev : r5.events) {
+    if (ev.data == "[DONE]") continue;
+    auto j5 = Value::parse(ev.data);
+    if (j5.find("usage") && j5.find("usage")->is_object()) {
+      saw_usage = true;
+      CHECK(j5.find("usage")->find("prompt_tokens")->as_integer() ==
+            static_cast<long long>(fx.prompt_tokens));
+    }
+    const auto& ch = j5.find("choices")->as_array()[0];
+    if (const auto* c = ch.find("delta")->find("content"); c && c->is_string()) {
+      full += c->as_string();
+    }
+  }
+  CHECK_EQ_STR(full, kFullText);
+  CHECK(saw_usage);
+
+  // 计数：5 次成功生成（r1..r5，含 r3 的 count 口径不同但同为 200 生成）才计 requests；
+  // 400 只计 errors。sse_streams 比 before 多 1（r5）。
+  const pt10::api::HttpServer::Stats after = fx.server->stats();
+  CHECK(after.requests == before.requests + 5);
+  CHECK(after.errors == before.errors + 1);
+  CHECK(after.sse_streams == before.sse_streams + 1);
+}
+
 void t_errors(Fixture& fx) {
   // 401：两族错误体形状
   auto r = do_request(fx.port, "POST", "/v1/chat/completions", {}, openai_chat_body(false));
@@ -729,6 +826,7 @@ int main() {
   t_openai_completions(fx);
   t_anthropic(fx);
   t_count_tokens(fx);
+  t_multi_turn(fx);
   t_errors(fx);
   t_cancel(fx);
   t_stats(fx);
