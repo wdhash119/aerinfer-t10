@@ -1583,6 +1583,203 @@ void test_synthetic_moe_batch() {
 }
 
 // ---------------------------------------------------------------------------
+// M10-1（T-55）：批量 MoE 专家切片异步 H2D（pinned staging + 非阻塞 copy stream）与
+// 无 host 校验 gather 的等价性/计数不变量测试。
+//   1) 批处理 vs 旧路径在奇偶 token 数（9/12/17）逐位对拍（无校验 gather + 异步上传）。
+//   2) 小 expert 预算（0.08 MiB）连续两次 batch 调用（混合命中/未命中/回退/驱逐）：
+//      logits/hidden/state 与禁用缓存参考逐位一致；缓存/统计账满足：
+//      hits+misses==expert_slices、inserted_bytes == (Δentry + evicted_bytes) == inserted*slice_bytes、
+//      fallback_bytes == fallbacks*slice_bytes、hits*slice_bytes == bytes_saved。
+// ---------------------------------------------------------------------------
+void test_synthetic_moe_batch_async() {
+  const int fail_before = g_fail;
+  std::printf("[synthetic-moe-batch-async] 异步专家上传 + 无校验 gather 等价与缓存账测试\n");
+  arch::Profile p = default_synthetic_profile(arch::ModelKind::Qwen4ExpMoE);
+  p.hc_count = 4;
+  p.hc_lowrank = p.hidden / 8;
+  if (!p.has_hc()) return;
+  const GpuModelGeom g = gpu_model_geom(p);
+  auto adapter = arch::create_adapter(p.kind);
+  SyntheticWeights weights(53, p, *adapter);
+  EnvGuard env;
+  env.save("PT10_GPU_MOE_BATCH");
+  env.save("PT10_GPU_EXPERT_CACHE_MB");
+
+  auto make_toks = [](int n, int start) {
+    std::vector<int> ts;
+    for (int i = 0; i < n; ++i) ts.push_back(1 + ((start + i) % 50));
+    return ts;
+  };
+  auto run_cmp = [&](const std::vector<int>& ts) {
+    env.set("PT10_GPU_MOE_BATCH", "0");
+    GpuModelState s0;
+    init_synth_state(p, g, s0);
+    std::vector<float> h0, l0;
+    gpu_forward_hc(g, p, weights, ts, s0, &h0, &l0);
+    env.set("PT10_GPU_MOE_BATCH", "1");
+    gpu_moe_batch_reset_stats();
+    GpuModelState s1;
+    init_synth_state(p, g, s1);
+    std::vector<float> h1, l1;
+    gpu_forward_hc(g, p, weights, ts, s1, &h1, &l1);
+    const GpuMoeBatchInfo bi = gpu_moe_batch_info();
+    const double dl = max_abs_diff(l0, l1), dh = max_abs_diff(h0, h1);
+    const double ds = synth_state_diff(p, g, s0, s1);
+    std::printf("[synthetic-moe-batch-async] ntok=%zu force1 vs 0: diff logits=%.3e hidden=%.3e "
+                "state=%.3e experts=%llu slices=%llu\n",
+                ts.size(), dl, dh, ds, (unsigned long long)bi.batch_experts,
+                (unsigned long long)bi.expert_slices);
+    CHECK(dl == 0.0 && dh == 0.0 && ds == 0.0,
+          "batch-async ntok=%zu diverge: logits=%.3e hidden=%.3e state=%.3e", ts.size(), dl, dh,
+          ds);
+    CHECK(bi.batch_layers == p.n_layers && bi.batch_experts > 0 &&
+              bi.expert_slices == 3 * bi.batch_experts,
+          "batch-async ntok=%zu counters: layers=%llu experts=%llu slices=%llu", ts.size(),
+          (unsigned long long)bi.batch_layers, (unsigned long long)bi.batch_experts,
+          (unsigned long long)bi.expert_slices);
+  };
+  for (int nt : {9, 12, 17}) run_cmp(make_toks(nt, 0));
+
+  // M10-1（T-55）第二批：ntok>=512 的批处理预填 expert-cache bypass：
+  //   - bypass 不 lookup/不 digest/不分配/不插入/不改已有 cache（entries/entry_bytes/slab/
+  //     evictions 不变，hits 增量 0，misses/fallbacks 增量=3*batch_experts，fallback_bytes
+  //     增量=misses*slice_bytes）；
+  //   - 数值与旧逐 token 路径逐位一致。
+  {
+    env.set("PT10_GPU_MOE_BATCH", "1");
+    env.unset("PT10_GPU_EXPERT_CACHE_MB");
+    const GpuExpertCacheInfo eb = gpu_expert_cache_info();
+    gpu_moe_batch_reset_stats();
+    GpuModelState sb;
+    init_synth_state(p, g, sb);
+    std::vector<float> hb, lb;
+    const std::vector<int> toks512 = make_toks(512, 0);
+    gpu_forward_hc(g, p, weights, toks512, sb, &hb, &lb);
+    const GpuMoeBatchInfo bi = gpu_moe_batch_info();
+    const GpuExpertCacheInfo ea = gpu_expert_cache_info();
+    const std::size_t slice_bytes_b =
+        static_cast<std::size_t>(p.moe.intermediate) * p.hidden * sizeof(float);
+    const std::size_t d_miss = ea.misses - eb.misses;
+    const std::size_t d_fb = ea.fallbacks - eb.fallbacks;
+    const std::size_t d_fbb = ea.fallback_bytes - eb.fallback_bytes;
+    const std::size_t d_hit = ea.hits - eb.hits;
+    const std::size_t d_ev = ea.evictions - eb.evictions;
+    std::printf("[synthetic-moe-batch-async] bypass ntok=512: batch_layers=%llu experts=%llu "
+                "slices=%llu cache_delta(entries=%zu->%zu bytes=%zu->%zu slab=%zu->%zu) "
+                "hits_d=%zu misses_d=%zu fb_d=%zu fbytes_d=%zu evict_d=%zu\n",
+                (unsigned long long)bi.batch_layers, (unsigned long long)bi.batch_experts,
+                (unsigned long long)bi.expert_slices, eb.entry_count, ea.entry_count,
+                eb.entry_bytes, ea.entry_bytes, eb.slab_bytes, ea.slab_bytes, d_hit, d_miss, d_fb,
+                d_fbb, d_ev);
+    CHECK(bi.batch_layers == p.n_layers && bi.batch_experts > 0 &&
+              bi.expert_slices == 3 * bi.batch_experts,
+          "bypass ntok=512 counters: layers=%llu experts=%llu slices=%llu",
+          (unsigned long long)bi.batch_layers, (unsigned long long)bi.batch_experts,
+          (unsigned long long)bi.expert_slices);
+    CHECK(ea.entry_count == eb.entry_count && ea.entry_bytes == eb.entry_bytes &&
+              ea.slab_bytes == eb.slab_bytes && d_ev == 0 && d_hit == 0,
+          "bypass ntok=512 touched existing cache: entries %zu->%zu bytes %zu->%zu slab "
+          "%zu->%zu evict_d=%zu hit_d=%zu",
+          eb.entry_count, ea.entry_count, eb.entry_bytes, ea.entry_bytes, eb.slab_bytes,
+          ea.slab_bytes, d_ev, d_hit);
+    CHECK(d_miss == bi.expert_slices && d_fb == bi.expert_slices &&
+              d_fbb == d_miss * slice_bytes_b,
+          "bypass ntok=512 cache accounting: misses_d=%zu fb_d=%zu fbytes_d=%zu expected=%zu",
+          d_miss, d_fb, d_fbb, bi.expert_slices * slice_bytes_b);
+    env.set("PT10_GPU_MOE_BATCH", "0");
+    GpuModelState sr512;
+    init_synth_state(p, g, sr512);
+    std::vector<float> hr512, lr512;
+    gpu_forward_hc(g, p, weights, toks512, sr512, &hr512, &lr512);
+    const double dl = max_abs_diff(lb, lr512), dh = max_abs_diff(hb, hr512);
+    const double ds = synth_state_diff(p, g, sb, sr512);
+    std::printf("[synthetic-moe-batch-async] bypass ntok=512 force1 vs 0: diff logits=%.3e "
+                "hidden=%.3e state=%.3e\n", dl, dh, ds);
+    CHECK(dl == 0.0 && dh == 0.0 && ds == 0.0,
+          "bypass ntok=512 diverge: logits=%.3e hidden=%.3e state=%.3e", dl, dh, ds);
+  }
+
+  // 小预算两次调用：用独立新表（避免上面 run_cmp 已把旧表全部切片填入缓存 → 全命中）。
+  // 参考（禁用缓存 + force0）。
+  const std::vector<int> toks = make_toks(12, 0);
+  SyntheticWeights w_small(59, p, *adapter);
+  env.set("PT10_GPU_EXPERT_CACHE_MB", "0");
+  env.set("PT10_GPU_MOE_BATCH", "0");
+  GpuModelState sref;
+  init_synth_state(p, g, sref);
+  std::vector<float> href, lref;
+  gpu_forward_hc(g, p, w_small, toks, sref, &href, &lref);
+
+  const std::size_t slice_bytes =
+      static_cast<std::size_t>(p.moe.intermediate) * p.hidden * sizeof(float);
+  env.set("PT10_GPU_EXPERT_CACHE_MB", "0.08");
+  env.set("PT10_GPU_MOE_BATCH", "1");
+  gpu_expert_cache_reset_stats();
+  const GpuExpertCacheInfo a0 = gpu_expert_cache_info();
+  GpuExpertCacheInfo prev = a0;
+  for (int step = 0; step < 2; ++step) {
+    gpu_moe_batch_reset_stats();
+    GpuModelState st;
+    init_synth_state(p, g, st);
+    std::vector<float> h, l;
+    gpu_forward_hc(g, p, w_small, toks, st, &h, &l);
+    const GpuMoeBatchInfo bi = gpu_moe_batch_info();
+    const GpuExpertCacheInfo ai = gpu_expert_cache_info();
+    const double dl = max_abs_diff(lref, l), dh = max_abs_diff(href, h);
+    const std::size_t d_hits = ai.hits - prev.hits;
+    const std::size_t d_misses = ai.misses - prev.misses;
+    const std::size_t d_fb = ai.fallbacks - prev.fallbacks;
+    const std::size_t d_fbb = ai.fallback_bytes - prev.fallback_bytes;
+    const std::size_t d_saved = ai.bytes_saved - prev.bytes_saved;
+    const std::size_t d_ev = ai.evictions - prev.evictions;
+    const std::size_t d_evb = ai.evicted_bytes - prev.evicted_bytes;
+    const std::int64_t d_entry =
+        static_cast<std::int64_t>(ai.entry_bytes) - static_cast<std::int64_t>(prev.entry_bytes);
+    const std::size_t inserted_bytes =
+        static_cast<std::size_t>(d_entry + static_cast<std::int64_t>(d_evb));
+    const std::size_t inserted_cnt = d_misses - d_fb;
+    std::printf("[synthetic-moe-batch-async] small-budget step=%d: hits=%zu misses=%zu fb=%zu "
+                "evict=%zu(%zu B) entry=%.1f KB slab=%.1f KB saved=%zu B slices=%llu "
+                "diff logits=%.3e hidden=%.3e\n",
+                step, d_hits, d_misses, d_fb, d_ev, d_evb,
+                static_cast<double>(ai.entry_bytes) / 1024.0,
+                static_cast<double>(ai.slab_bytes) / 1024.0, d_saved,
+                (unsigned long long)bi.expert_slices, dl, dh);
+    CHECK(dl == 0.0 && dh == 0.0,
+          "batch-async small budget step=%d diverge: logits=%.3e hidden=%.3e", step, dl, dh);
+    CHECK(d_hits + d_misses == bi.expert_slices && bi.expert_slices == 3 * bi.batch_experts,
+          "batch-async step=%d hits+misses=%zu/%zu slices=%llu", step, d_hits, d_misses,
+          (unsigned long long)bi.expert_slices);
+    CHECK(inserted_bytes == inserted_cnt * slice_bytes,
+          "batch-async step=%d inserted_bytes=%zu expected=%zu (cnt=%zu)", step, inserted_bytes,
+          inserted_cnt * slice_bytes, inserted_cnt);
+    CHECK(d_fbb == d_fb * slice_bytes,
+          "batch-async step=%d fallback_bytes=%zu expected=%zu", step, d_fbb, d_fb * slice_bytes);
+    CHECK(d_saved == d_hits * slice_bytes,
+          "batch-async step=%d bytes_saved=%zu expected=%zu", step, d_saved, d_hits * slice_bytes);
+    CHECK(ai.slab_bytes <= ai.budget_bytes,
+          "batch-async step=%d slab=%zu > budget=%zu", step, ai.slab_bytes, ai.budget_bytes);
+    if (step == 0) {
+      CHECK(d_hits == 0 && d_misses == bi.expert_slices && d_fb > 0,
+            "batch-async step0 expect all misses with fallback: hits=%zu misses=%zu fb=%zu",
+            d_hits, d_misses, d_fb);
+    } else {
+      CHECK(d_hits > 0 && d_misses > 0 && d_fb > 0,
+            "batch-async step1 expect mixed hit/miss/fallback: hits=%zu misses=%zu fb=%zu",
+            d_hits, d_misses, d_fb);
+    }
+    prev = ai;
+  }
+  if (g_fail == fail_before) {
+    std::printf("[synthetic-moe-batch-async] PASS\n");
+  } else {
+    std::printf("[synthetic-moe-batch-async] FAILED (%d new failures)\n", g_fail - fail_before);
+  }
+  env.unset("PT10_GPU_MOE_BATCH");
+  env.unset("PT10_GPU_EXPERT_CACHE_MB");
+}
+
+// ---------------------------------------------------------------------------
 // M9-1（T-48）：单卡长上下文预填批处理（HC/GDN/FullAttn 跨 token 批处理 + 权重复用）。
 // 覆盖 ntok=16/32 强制 on/off 逐位对拍、chunked 续算（16+16 vs 32）、QSA 稀疏小合成。
 // PLE batch 与 dense 层的批处理等价性由既有 test_synthetic_ple / test_synthetic_moe_batch (h) 覆盖。
@@ -2449,6 +2646,7 @@ int main() {
   test_synthetic_weight_cache();
   test_synthetic_expert_cache();
   test_synthetic_moe_batch();
+  test_synthetic_moe_batch_async();
   test_synthetic_prefill_batch();
   test_synthetic_qsa_sparse();
   test_synthetic_dense_ffn();

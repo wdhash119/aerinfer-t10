@@ -248,12 +248,19 @@ constexpr std::size_t kStateCacheBudgetBytes = 768ull << 20;    // 768 MiB（设
 constexpr std::size_t kEmbdRowCacheBudgetBytes = 8ull << 20;    // 8 MiB（embedding 行缓存上限）
 constexpr std::size_t kWeightCacheDefaultBudgetBytes = 4096ull << 20;   // 4 GiB
 constexpr std::size_t kExpertCacheDefaultBudgetBytes = 6144ull << 20;  // 6 GiB（routed expert 切片）
-constexpr std::size_t kWeightSlabMaxBytes = 64ull << 20;               // 64 MiB
+constexpr std::size_t kWeightSlabMaxBytes = 64ull << 20;               // 64 MiB 逻辑 slab 容量
+constexpr std::size_t kWeightArenaChunkBytes = 512ull << 20;           // 512 MiB 物理 chunk（切 8 个 slab）
 constexpr std::size_t kWeightSlabAlign = 256;
 
 /// M8-2（T-37）MoE/FFN 预填批处理开关与阈值。PT10_GPU_MOE_BATCH：未设/auto →
 /// ntok_ >= kMoeBatchMinTokens 走批处理；0 强制旧逐 token 路径；1 强制批处理（合成对拍）。
 constexpr std::size_t kMoeBatchMinTokens = 8;
+/// M10-1（T-55 第二道纠偏）：大批量批处理预填的 expert cache bypass 阈值。批处理预填中
+/// 每 (层, 专家) 只使用一次，缓存 6 GiB 切片对一次性长上下文 prefill 无跨调用复用价值；
+/// ntok >= 512 时 routed 专家切片直接走 lpool fallback 异步上传（不做 cache lookup/digest/
+/// slab 分配/插入，不改/不清已有 cache），保留 decode 与普通小 ntok（含合成测试 ntok<=32）
+/// 的缓存语义与计数断言。阈值可避免短序列合成/回归路径行为变化。
+constexpr std::size_t kMoeBatchCacheBypassMinTokens = 512;
 enum class MoeBatchMode { kAuto, kOff, kOn };
 
 /// 进程级批处理统计累积器（与 weight/expert cache 统计同样只增不减，reset 清零）。
@@ -283,28 +290,60 @@ inline std::size_t expert_cache_budget_bytes() {
   return cache_budget_bytes_from_env("PT10_GPU_EXPERT_CACHE_MB", kExpertCacheDefaultBudgetBytes);
 }
 
-inline std::uint64_t fnv1a_update(const void* data, std::size_t n, std::uint64_t h) {
-  const unsigned char* p = static_cast<const unsigned char*>(data);
-  for (std::size_t i = 0; i < n; ++i) {
-    h ^= static_cast<std::uint64_t>(p[i]);
-    h *= 1099511628211ull;
+inline std::uint64_t mix64_final(std::uint64_t z) {
+  z ^= z >> 30;
+  z *= 0xbf58476d1ce4e5b9ull;
+  z ^= z >> 27;
+  z *= 0x94d049bb133111ebull;
+  return z ^ (z >> 31);
+}
+
+/// M10-1（T-55）：按 64-bit 字处理的双累加器摘要更新（覆盖与旧 FNV 相同的字节范围；
+/// 摘要值本身不是外部契约，仅用于区分地址复用/内容改写）。
+inline void digest_update(const unsigned char* p, std::size_t n, std::uint64_t& a,
+                          std::uint64_t& b) {
+  constexpr std::uint64_t kMul1 = 0x9e3779b185ebca87ull;
+  constexpr std::uint64_t kMul2 = 0xc2b2ae3d27d4eb4full;
+  std::size_t i = 0;
+  for (; i + 16 <= n; i += 16) {
+    std::uint64_t w1, w2;
+    std::memcpy(&w1, p + i, 8);
+    std::memcpy(&w2, p + i + 8, 8);
+    a = (a ^ w1) * kMul1;
+    b = (b ^ w2) * kMul2;
   }
-  return h;
+  for (; i + 8 <= n; i += 8) {
+    std::uint64_t w;
+    std::memcpy(&w, p + i, 8);
+    a = (a ^ w) * kMul1;
+  }
+  if (i < n) {
+    std::uint64_t tail = 0;
+    const std::size_t rem = n - i;
+    for (std::size_t k = 0; k < rem; ++k) {
+      tail |= static_cast<std::uint64_t>(p[i + k]) << (8 * k);
+    }
+    b = (b ^ tail ^ (static_cast<std::uint64_t>(rem) << 56)) * kMul2;
+  }
 }
 
 /// 权重内容抽样摘要：<=4 KB 全量，否则等距 32×64 B。用于区分地址复用但内容不同的表。
 inline std::uint64_t host_weight_digest(const void* data, std::size_t n_bytes) {
-  std::uint64_t h = 1469598103934665603ull;
-  if (data == nullptr || n_bytes == 0) return h;
+  std::uint64_t a = 0x9e3779b97f4a7c15ull;
+  std::uint64_t b = 0x243f6a8885a308d3ull;
+  if (data == nullptr || n_bytes == 0) return mix64_final(a ^ b);
   const unsigned char* p = static_cast<const unsigned char*>(data);
-  if (n_bytes <= 4096) return fnv1a_update(p, n_bytes, h);
-  constexpr std::size_t kChunk = 64;
-  constexpr std::size_t kSamples = 32;
-  for (std::size_t i = 0; i < kSamples; ++i) {
-    const std::size_t off = (n_bytes - kChunk) * i / (kSamples - 1);
-    h = fnv1a_update(p + off, kChunk, h);
+  if (n_bytes <= 4096) {
+    digest_update(p, n_bytes, a, b);
+  } else {
+    constexpr std::size_t kChunk = 64;
+    constexpr std::size_t kSamples = 32;
+    for (std::size_t i = 0; i < kSamples; ++i) {
+      const std::size_t off = (n_bytes - kChunk) * i / (kSamples - 1);
+      digest_update(p + off, kChunk, a, b);
+    }
   }
-  return h;
+  return mix64_final(a * 0x9e3779b185ebca87ull ^ (b * 0xc2b2ae3d27d4eb4full) ^ n_bytes);
 }
 
 inline int current_cuda_device() {
@@ -335,14 +374,39 @@ struct WeightCacheEntry {
   std::uint64_t last_epoch = 0;
   std::uint64_t last_touch = 0;
   std::uint32_t pins = 0;  ///< 正在使用的调用数（epoch 之外的第二重保护）
+  // M10-1（T-55）：侵入式 LRU 链（head=最小 last_touch；touch/插入移到 tail；O(1) 驱逐）。
+  WeightCacheEntry* lru_prev = nullptr;
+  WeightCacheEntry* lru_next = nullptr;
+  bool in_lru = false;
 };
 
 struct WeightCache {
   std::recursive_mutex mu;
   int device = -1;
   std::list<WeightSlab> slabs;
-  std::list<WeightCacheEntry> entries;
-  // M7-2：key → entry 的 O(1) 命中索引（std::list 元素指针稳定）。expert 缓存可积累上万个
+  // M10-1（T-55）：条目改为堆分配 + 侵入式 LRU 链（lru_head 最旧 / lru_tail 最新），
+  // 驱逐查找 O(1)（unpinned==0 时直接无 victim；否则从 head 起跳过 pin/本 epoch 即得
+  // 最小 last_touch，与旧全表扫描的 victim 选择逐项等价）。entry_count 替代 entries.size()。
+  WeightCacheEntry* lru_head = nullptr;
+  WeightCacheEntry* lru_tail = nullptr;
+  std::size_t entry_count = 0;
+  std::size_t unpinned = 0;  ///< pins==0 的条目数（alloc 快路径：0 则无可驱逐项）
+  // M10-1：slab 物理块池（512MiB chunk 切 64MiB 逻辑 slab；slab 释放回到 free_blocks
+  // 复用，避免每次 cudaMalloc/cudaFree 设备同步；逻辑 slab 容量/布局/字节计数语义不变）。
+  struct ArenaChunk {
+    void* ptr = nullptr;
+    std::size_t size = 0;
+    std::size_t used = 0;
+    int device = -1;
+  };
+  struct FreeBlock {
+    void* ptr = nullptr;
+    std::size_t size = 0;
+    int device = -1;
+  };
+  std::vector<ArenaChunk> chunks;
+  std::vector<FreeBlock> free_blocks;
+  // M7-2：key → entry 的 O(1) 命中索引（条目指针稳定）。expert 缓存可积累上万个
   // 切片条目，原先对 entries 线性扫描会使每次查找变成 O(N)（实测 decode 每步 +25–35 ms），
   // 故所有实例统一走哈希索引；insert 登记、remove 注销（仅当指回本条目时）。
   std::unordered_map<std::string, WeightCacheEntry*> by_key;
@@ -374,37 +438,61 @@ inline std::size_t weight_slab_align(std::size_t bytes) {
   return (bytes + kWeightSlabAlign - 1) / kWeightSlabAlign * kWeightSlabAlign;
 }
 
-/// 释放一个 slab（调用方持锁）。设备不同时切到 slab 所属设备再 cudaFree。
+/// M10-1（T-55）：LRU 链操作（O(1)）。
+inline void weight_lru_unlink(WeightCache& c, WeightCacheEntry* e) {
+  if (!e->in_lru) return;
+  if (e->lru_prev != nullptr) e->lru_prev->lru_next = e->lru_next;
+  else c.lru_head = e->lru_next;
+  if (e->lru_next != nullptr) e->lru_next->lru_prev = e->lru_prev;
+  else c.lru_tail = e->lru_prev;
+  e->lru_prev = nullptr;
+  e->lru_next = nullptr;
+  e->in_lru = false;
+}
+
+inline void weight_lru_append(WeightCache& c, WeightCacheEntry* e) {
+  e->lru_prev = c.lru_tail;
+  e->lru_next = nullptr;
+  if (c.lru_tail != nullptr) c.lru_tail->lru_next = e;
+  else c.lru_head = e;
+  c.lru_tail = e;
+  e->in_lru = true;
+}
+
+/// 释放一个 slab（调用方持锁）：把其物理块放回 free_blocks（不立即 cudaFree，避免同步）；
+/// 逻辑容量记账与旧实现一致。
 inline void weight_slab_free_locked(WeightCache& c, std::list<WeightSlab>::iterator sit,
                                     int cur_dev) {
+  (void)cur_dev;
   WeightSlab& s = *sit;
   if (s.ptr != nullptr) {
-    const bool sw = (s.device >= 0 && cur_dev >= 0 && s.device != cur_dev);
-    if (sw) cudaSetDevice(s.device);
-    cudaFree(s.ptr);
-    if (sw) cudaSetDevice(cur_dev);
+    c.free_blocks.push_back(WeightCache::FreeBlock{s.ptr, s.capacity, s.device});
     s.ptr = nullptr;
   }
-  if (c.slab_bytes >= s.capacity) c.slab_bytes -= s.capacity; else c.slab_bytes = 0;
+  if (c.slab_bytes >= s.capacity) c.slab_bytes -= s.capacity;
+  else c.slab_bytes = 0;
   c.slabs.erase(sit);
 }
 
 /// 移除并释放一个条目；若其 slab 已无 live 条目则顺带释放 slab（调用方持锁）。
-inline void weight_cache_remove_locked(WeightCache& c, std::list<WeightCacheEntry>::iterator it,
-                                       int cur_dev) {
-  WeightCacheEntry& e = *it;
+inline void weight_cache_remove_locked(WeightCache& c, WeightCacheEntry* e, int cur_dev) {
   {
-    auto kit = c.by_key.find(e.key);
-    if (kit != c.by_key.end() && kit->second == &e) c.by_key.erase(kit);
+    auto kit = c.by_key.find(e->key);
+    if (kit != c.by_key.end() && kit->second == e) c.by_key.erase(kit);
   }
-  if (c.entry_bytes >= e.bytes) c.entry_bytes -= e.bytes; else c.entry_bytes = 0;
-  if (e.is_layer) {
-    if (c.layer_entry_bytes >= e.bytes) c.layer_entry_bytes -= e.bytes; else c.layer_entry_bytes = 0;
+  if (c.entry_bytes >= e->bytes) c.entry_bytes -= e->bytes;
+  else c.entry_bytes = 0;
+  if (e->is_layer) {
+    if (c.layer_entry_bytes >= e->bytes) c.layer_entry_bytes -= e->bytes;
+    else c.layer_entry_bytes = 0;
   }
-  if (e.slab != nullptr) {
-    e.slab->live_entries -= 1;
-    if (e.slab->live_entries == 0) {
-      WeightSlab* sp = e.slab;
+  if (e->pins == 0 && c.unpinned > 0) c.unpinned -= 1;
+  weight_lru_unlink(c, e);
+  if (c.entry_count > 0) c.entry_count -= 1;
+  if (e->slab != nullptr) {
+    e->slab->live_entries -= 1;
+    if (e->slab->live_entries == 0) {
+      WeightSlab* sp = e->slab;
       for (auto sit = c.slabs.begin(); sit != c.slabs.end(); ++sit) {
         if (&*sit == sp) {
           weight_slab_free_locked(c, sit, cur_dev);
@@ -413,21 +501,21 @@ inline void weight_cache_remove_locked(WeightCache& c, std::list<WeightCacheEntr
       }
     }
   }
-  c.entries.erase(it);
+  delete e;
 }
 
 /// 设备切换：释放未在用的条目/slab；在用（有 pin）的标记 orphaned 待 unpin 时释放。
 inline void weight_cache_sync_device_locked(WeightCache& c, int dev) {
   if (c.device == dev) return;
   const int cur = current_cuda_device();
-  for (auto it = c.entries.begin(); it != c.entries.end();) {
-    if (it->pins == 0) {
-      auto curit = it++;
-      weight_cache_remove_locked(c, curit, cur);
+  for (WeightCacheEntry* e = c.lru_head; e != nullptr;) {
+    WeightCacheEntry* next = e->lru_next;
+    if (e->pins == 0) {
+      weight_cache_remove_locked(c, e, cur);
     } else {
-      it->orphaned = true;
-      ++it;
+      e->orphaned = true;
     }
+    e = next;
   }
   for (auto sit = c.slabs.begin(); sit != c.slabs.end();) {
     if (sit->live_entries == 0) {
@@ -451,7 +539,10 @@ inline bool weight_cache_lookup_locked(WeightCache& c, const std::string& key,
   if (e->orphaned) return false;
   e->last_epoch = epoch;
   e->last_touch = ++c.clock;
+  if (e->pins == 0 && c.unpinned > 0) c.unpinned -= 1;
   e->pins += 1;
+  weight_lru_unlink(c, e);
+  weight_lru_append(c, e);
   c.hits += 1;
   c.bytes_saved += e->source_bytes;
   if (is_layer) {
@@ -460,6 +551,18 @@ inline bool weight_cache_lookup_locked(WeightCache& c, const std::string& key,
   }
   *out = e;
   return true;
+}
+
+/// M10-1（T-55）：O(1) 快路径 + LRU 头查找驱逐对象。旧实现在「本 epoch 全 pin、无 victim」
+/// 时仍线性扫 10,152 条；现在 unpinned==0 直接返回 nullptr，否则从 LRU 头（最小 last_touch）
+/// 跳过 pin/当前 epoch 条目后取第一个，等价于旧 min-last_touch 选择（clock 唯一无平局）。
+inline WeightCacheEntry* weight_cache_lru_victim_locked(WeightCache& c, std::uint64_t epoch) {
+  if (c.unpinned == 0) return nullptr;
+  for (WeightCacheEntry* e = c.lru_head; e != nullptr; e = e->lru_next) {
+    if (e->pins > 0 || e->last_epoch == epoch) continue;
+    return e;
+  }
+  return nullptr;
 }
 
 /// 为新条目分配槽位（调用方持锁）：优先复用已有 slab 剩余空间，否则在预算内分配新 slab
@@ -471,15 +574,10 @@ inline bool weight_cache_alloc_locked(WeightCache& c, std::size_t bytes, std::ui
   if (aligned > budget) return false;
   // 预算被下调到已分配容量之下：先按 LRU 驱逐旧条目/释放 slab 直到满足预算。
   while (c.slab_bytes > budget) {
-    auto victim = c.entries.end();
-    for (auto it = c.entries.begin(); it != c.entries.end(); ++it) {
-      if (it->pins > 0 || it->last_epoch == epoch) continue;
-      if (victim == c.entries.end() || it->last_touch < victim->last_touch) victim = it;
-    }
-    if (victim == c.entries.end()) break;
+    WeightCacheEntry* victim = weight_cache_lru_victim_locked(c, epoch);
+    if (victim == nullptr) break;
     const std::size_t vb = victim->bytes;
-    const int cur = current_cuda_device();
-    weight_cache_remove_locked(c, victim, cur);
+    weight_cache_remove_locked(c, victim, dev);
     c.evictions += 1;
     c.evicted_bytes += vb;
   }
@@ -498,12 +596,8 @@ inline bool weight_cache_alloc_locked(WeightCache& c, std::size_t bytes, std::ui
     if (cap > budget || cap < aligned) cap = aligned;
     for (;;) {
       if (c.slab_bytes + cap <= budget) break;
-      auto victim = c.entries.end();
-      for (auto it = c.entries.begin(); it != c.entries.end(); ++it) {
-        if (it->pins > 0 || it->last_epoch == epoch) continue;
-        if (victim == c.entries.end() || it->last_touch < victim->last_touch) victim = it;
-      }
-      if (victim == c.entries.end()) {
+      WeightCacheEntry* victim = weight_cache_lru_victim_locked(c, epoch);
+      if (victim == nullptr) {
         if (cap > aligned) {
           cap = aligned;
           if (c.slab_bytes + cap <= budget) break;
@@ -511,15 +605,46 @@ inline bool weight_cache_alloc_locked(WeightCache& c, std::size_t bytes, std::ui
         return false;
       }
       const std::size_t vb = victim->bytes;
-      const int cur = current_cuda_device();
-      weight_cache_remove_locked(c, victim, cur);
+      weight_cache_remove_locked(c, victim, dev);
       c.evictions += 1;
       c.evicted_bytes += vb;
     }
     void* ptr = nullptr;
-    if (cudaMalloc(&ptr, cap) != cudaSuccess) {
-      (void)cudaGetLastError();
-      return false;
+    // 1) 复用已释放 slab 的物理块（同设备、容量足够，取最小合适块；多余部分继续留池）。
+    std::size_t best = c.free_blocks.size();
+    for (std::size_t i = 0; i < c.free_blocks.size(); ++i) {
+      const auto& fb = c.free_blocks[i];
+      if (fb.device != dev || fb.size < cap) continue;
+      if (best == c.free_blocks.size() || fb.size < c.free_blocks[best].size) best = i;
+    }
+    if (best != c.free_blocks.size()) {
+      const WeightCache::FreeBlock fb = c.free_blocks[best];
+      c.free_blocks[best] = c.free_blocks.back();
+      c.free_blocks.pop_back();
+      ptr = fb.ptr;
+      if (fb.size > cap) {
+        c.free_blocks.push_back(WeightCache::FreeBlock{
+            static_cast<unsigned char*>(fb.ptr) + cap, fb.size - cap, dev});
+      }
+    } else {
+      // 2) 从已有大 chunk 切一块；否则按 min(512MiB, budget) 申请新 chunk。
+      for (auto& ch : c.chunks) {
+        if (ch.device != dev || ch.size - ch.used < cap) continue;
+        ptr = static_cast<unsigned char*>(ch.ptr) + ch.used;
+        ch.used += cap;
+        break;
+      }
+      if (ptr == nullptr) {
+        std::size_t chunk_bytes = std::min<std::size_t>(kWeightArenaChunkBytes, budget);
+        if (chunk_bytes < cap) chunk_bytes = cap;
+        chunk_bytes = weight_slab_align(chunk_bytes);
+        cudaError_t cerr = cudaMalloc(&ptr, chunk_bytes);
+        if (cerr != cudaSuccess) {
+          (void)cudaGetLastError();
+          return false;
+        }
+        c.chunks.push_back(WeightCache::ArenaChunk{ptr, chunk_bytes, cap, dev});
+      }
     }
     WeightSlab s;
     s.ptr = ptr;
@@ -561,24 +686,29 @@ inline WeightCacheEntry* weight_cache_insert_locked(WeightCache& c, const std::s
                                                     std::size_t source_bytes, bool is_layer,
                                                     std::uint64_t epoch, WeightSlab* slab,
                                                     std::size_t offset) {
-  WeightCacheEntry e;
-  e.key = key;
-  e.slab = slab;
-  e.offset = offset;
-  e.w = w;
-  e.bytes = bytes;
-  e.source_bytes = source_bytes;
-  e.is_layer = is_layer;
-  e.last_epoch = epoch;
-  e.last_touch = ++c.clock;
-  e.pins = 1;
+  WeightCacheEntry* ptr = new WeightCacheEntry();
+  ptr->key = key;
+  ptr->slab = slab;
+  ptr->offset = offset;
+  ptr->w = w;
+  ptr->bytes = bytes;
+  ptr->source_bytes = source_bytes;
+  ptr->is_layer = is_layer;
+  ptr->last_epoch = epoch;
+  ptr->last_touch = ++c.clock;
+  ptr->pins = 1;
+  try {
+    c.by_key[ptr->key] = ptr;
+  } catch (...) {
+    delete ptr;
+    throw;
+  }
+  weight_lru_append(c, ptr);
+  ++c.entry_count;
   c.entry_bytes += bytes;
   if (is_layer) c.layer_entry_bytes += bytes;
   c.misses += 1;
   if (is_layer) c.layer_misses += 1;
-  c.entries.push_back(std::move(e));
-  WeightCacheEntry* ptr = &c.entries.back();
-  c.by_key[ptr->key] = ptr;
   return ptr;
 }
 
@@ -588,13 +718,11 @@ inline void weight_cache_unpin_all(WeightCache& c, std::vector<WeightCacheEntry*
   std::lock_guard<std::recursive_mutex> lk(c.mu);
   const int cur = current_cuda_device();
   for (WeightCacheEntry* e : pins) {
-    if (e->pins > 0) e->pins -= 1;
-    if (e->pins == 0 && e->orphaned) {
-      for (auto it = c.entries.begin(); it != c.entries.end(); ++it) {
-        if (&*it == e) {
-          weight_cache_remove_locked(c, it, cur);
-          break;
-        }
+    if (e->pins > 0) {
+      e->pins -= 1;
+      if (e->pins == 0) {
+        c.unpinned += 1;
+        if (e->orphaned) weight_cache_remove_locked(c, e, cur);
       }
     }
   }
@@ -923,6 +1051,122 @@ struct MoeW {
 // ---------------------------------------------------------------------------
 // GPU 驻留前向实现
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// M10-1（T-55）：批处理 MoE 专家切片异步 H2D（pinned staging + 非阻塞 copy stream）。
+//
+// 主机线程把 mmap 源切片 memcpy 到 pinned 环形槽位（CPU），再在 copy_stream 上
+// cudaMemcpyAsync 到设备目标；每个有上传的专家解析完记录一个 done event，主计算 stream
+// 在使用该专家权重前 cudaStreamWaitEvent。目标地址生命周期由调用方保证：缓存命中/新插入
+// 条目在本次调用全程 pin（epoch+pin 保护，不会被驱逐/设备切换释放）；回退条目在层窗口
+// lpool_（下一次 lpool_.reset 之前不会被复用，且每层 MoE 路由的 D2H+stream sync 在专家
+// 处理前已排空主 stream，所以跨层复用不与在途 DMA 重叠）。
+// 语义：每个切片的字节、enqueue 顺序以及缓存查找/分配/插入/驱逐/回退/统计行为与同步
+// h2d 路径完全一致；只是把 H2D 与主 stream 计算重叠。Slots 环形复用，复用前等待该槽位
+// 上一次 DMA 完成。析构/shutdown 先同步 copy stream 再释放 pinned 缓冲与事件/流。
+// ---------------------------------------------------------------------------
+class MoeExpertUploader {
+ public:
+  static constexpr std::size_t kSlots = 6;
+  static constexpr std::size_t kDoneRing = 64;
+
+  MoeExpertUploader() = default;
+  ~MoeExpertUploader() { shutdown(); }
+  MoeExpertUploader(const MoeExpertUploader&) = delete;
+  MoeExpertUploader& operator=(const MoeExpertUploader&) = delete;
+
+  void ensure_init() {
+    if (ready_) return;
+    ck(cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking),
+       "moe expert upload stream create");
+    for (std::size_t i = 0; i < kSlots; ++i) {
+      ck(cudaEventCreateWithFlags(&slots_[i].done, cudaEventDisableTiming),
+         "moe expert upload slot event");
+    }
+    for (std::size_t i = 0; i < kDoneRing; ++i) {
+      ck(cudaEventCreateWithFlags(&done_ev_[i], cudaEventDisableTiming),
+         "moe expert upload done event");
+    }
+    ready_ = true;
+  }
+
+  /// 入队一次异步 H2D（host_src 在调用返回后可复用；dst 由调用方保护生命周期）。
+  void enqueue(void* dst, const void* src, std::size_t bytes, const char* what) {
+    ensure_init();
+    Slot& s = slots_[next_];
+    next_ = (next_ + 1) % kSlots;
+    if (s.pending) {
+      ck(cudaEventSynchronize(s.done), what);
+      s.pending = false;
+    }
+    if (s.cap < bytes) {
+      if (s.buf != nullptr) {
+        cudaFreeHost(s.buf);
+        s.buf = nullptr;
+        s.cap = 0;
+      }
+      ck(cudaHostAlloc(&s.buf, bytes, cudaHostAllocDefault), what);
+      s.cap = bytes;
+    }
+    std::memcpy(s.buf, src, bytes);
+    cudaError_t err = cudaMemcpyAsync(dst, s.buf, bytes, cudaMemcpyHostToDevice, copy_stream_);
+    if (err != cudaSuccess) throw Error(Error::Code::Device, what, cudaGetErrorString(err));
+    err = cudaEventRecord(s.done, copy_stream_);
+    if (err != cudaSuccess) {
+      (void)cudaStreamSynchronize(copy_stream_);
+      throw Error(Error::Code::Device, what, cudaGetErrorString(err));
+    }
+    s.pending = true;
+  }
+
+  void record_done(std::size_t ring_slot) {
+    ck(cudaEventRecord(done_ev_[ring_slot], copy_stream_), "moe expert upload event record");
+  }
+  void wait_on_main(std::size_t ring_slot) {
+    ck(cudaStreamWaitEvent(0, done_ev_[ring_slot], 0), "moe expert upload event wait");
+  }
+  void shutdown() {
+    if (!ready_) return;
+    (void)cudaStreamSynchronize(copy_stream_);
+    for (std::size_t i = 0; i < kSlots; ++i) {
+      if (slots_[i].buf != nullptr) {
+        (void)cudaFreeHost(slots_[i].buf);
+        slots_[i].buf = nullptr;
+      }
+      if (slots_[i].done != nullptr) {
+        (void)cudaEventDestroy(slots_[i].done);
+        slots_[i].done = nullptr;
+      }
+      slots_[i].cap = 0;
+      slots_[i].pending = false;
+    }
+    for (std::size_t i = 0; i < kDoneRing; ++i) {
+      if (done_ev_[i] != nullptr) {
+        (void)cudaEventDestroy(done_ev_[i]);
+        done_ev_[i] = nullptr;
+      }
+    }
+    if (copy_stream_ != nullptr) {
+      (void)cudaStreamDestroy(copy_stream_);
+      copy_stream_ = nullptr;
+    }
+    next_ = 0;
+    ready_ = false;
+  }
+
+ private:
+  struct Slot {
+    void* buf = nullptr;
+    std::size_t cap = 0;
+    cudaEvent_t done = nullptr;
+    bool pending = false;
+  };
+  Slot slots_[kSlots];
+  cudaEvent_t done_ev_[kDoneRing] = {};
+  cudaStream_t copy_stream_ = nullptr;
+  std::size_t next_ = 0;
+  bool ready_ = false;
+};
+
 class FastForward {
  public:
   FastForward(const GpuModelGeom& g, const arch::Profile& p, const WeightSource& src,
@@ -939,6 +1183,8 @@ class FastForward {
         adapter_(arch::create_adapter(p.kind)) {}
 
   ~FastForward() {
+    // M10-1（T-55）：先排空异步专家上传 copy stream，再释放缓存 pin / 存储。
+    uploader_.shutdown();
     if (!pinned_entries_.empty()) {
       weight_cache_unpin_all(weight_cache(), pinned_entries_);
       pinned_entries_.clear();
@@ -1008,6 +1254,16 @@ class FastForward {
   const void* expert_slice(const RawExps& r, std::uint64_t e,
                            std::unordered_map<std::uint64_t, const void*>& cache,
                            const char* what);
+  template <bool kAsync>
+  const void* expert_slice_impl(const RawExps& r, std::uint64_t e,
+                                std::unordered_map<std::uint64_t, const void*>& cache,
+                                const char* what, bool* did_upload, bool bypass_cache);
+  /// M10-1（T-55）：批量路径专用，缓存语义与 expert_slice 逐项相同，miss 的 H2D 走 pinned
+  /// 异步 staging（did_upload 返回本调用是否实际 enqueue 了上传）。bypass_cache=true 时
+  /// 不查/不写 expert cache，直接走 lpool fallback 上传（仅计入 miss/fallback 计数）。
+  const void* expert_slice_async(const RawExps& r, std::uint64_t e,
+                                 std::unordered_map<std::uint64_t, const void*>& cache,
+                                 const char* what, bool* did_upload, bool bypass_cache);
   void finish();
 
   const GpuModelGeom& g_;
@@ -1126,6 +1382,7 @@ class FastForward {
     std::vector<std::int32_t> h_sel_e;
     std::vector<float> h_sel_w;
     std::vector<std::uint32_t> counts, offsets;
+    std::vector<std::size_t> expert_order;  ///< M10-1：非空专家按 token 序首次出现排序
     std::vector<std::int32_t> h_assign_t;
     std::vector<std::int32_t> h_assign_row;
     std::vector<float> h_wslot;
@@ -1159,6 +1416,7 @@ class FastForward {
   };
   MoeBatchBufs batch_;
   PrefillBufs pre_;
+  MoeExpertUploader uploader_;  ///< M10-1：批处理专家切片异步 H2D（仅批量路径使用）
   bool moe_batch_on_ = false;
   MoeBatchMode moe_batch_mode_ = MoeBatchMode::kAuto;
   const char* moe_batch_mode_name_ = "auto";
@@ -1796,6 +2054,11 @@ void FastForward::moe_batch_step(std::uint32_t l) {
   // host 按 expert 分组：counts/offsets[n_experts+1]、assign_tok/assign_row[total]。
   // 跳过 e<0 槽位；越界 expert 报 Contract（与旧 moe_step 同）。tokens 按 t 升序、槽位 i 升序。
   bb.counts.assign(n_experts, 0);
+  bb.expert_order.clear();
+  // M10-1（T-55）：expert_order = 非空专家按 token-major 槽位序（t 升序、i 升序）首次出现
+  // 的顺序，与旧逐 token 路径的 expert_slice 调用顺序完全一致（逐位/缓存等价）。这使首次
+  // 预填后的 expert cache 成员/LRU 顺序与旧路径一致，修复长上下文批处理预填后 decode 的
+  // 缓存命中/驱逐差异；数值与集合不变。
   for (std::size_t idx = 0; idx < total_slots; ++idx) {
     const std::int32_t e = bb.h_sel_e[idx];
     if (e < 0) continue;
@@ -1803,7 +2066,9 @@ void FastForward::moe_batch_step(std::uint32_t l) {
       throw Error(Error::Code::Contract, "gpu_model: moe batch route expert out of range",
                   std::to_string(e));
     }
-    bb.counts[static_cast<std::size_t>(e)] += 1;
+    const std::size_t eu = static_cast<std::size_t>(e);
+    if (bb.counts[eu] == 0) bb.expert_order.push_back(eu);
+    bb.counts[eu] += 1;
   }
   bb.offsets.assign(n_experts + 1, 0);
   for (std::size_t e = 0; e < n_experts; ++e) {
@@ -1838,28 +2103,62 @@ void FastForward::moe_batch_step(std::uint32_t l) {
      "moe batch yslot zero");
   ck(cudaMemsetAsync(bb.out, 0, ntok * hidden * sizeof(float), 0), "moe batch out zero");
 
-  std::size_t nonempty = 0;
-  for (std::size_t e = 0; e < n_experts; ++e) {
-    const std::size_t cnt = bb.counts[e];
-    if (cnt == 0) continue;
-    ++nonempty;
-    const std::size_t off = bb.offsets[e];
+  // M10-1（T-55）：专家流水线。主机按 expert_order 顺序解析 cache 目标与异步上传，GPU 在
+  // copy event 之后计算当前专家；resolve(k+1) 在发射 compute(k) 之后进行，从而让下一专家
+  // 的 H2D 与本专家计算重叠。resolve 顺序（以及其缓存查找/插入/驱逐/回退/统计副作用）与
+  // 旧逐 token 路径的首次出现顺序严格一致。gather 使用无 host 校验的设备 kernel（idx 由
+  // 上面的 host 分组循环构造，保证 token ∈ [0, ntok)），逐位等价且不再每专家 D2H+sync。
+  const std::size_t n_active = bb.expert_order.size();
+  const bool bypass_cache = ntok >= kMoeBatchCacheBypassMinTokens;
+  struct ExpertPtrs {
+    const void* g;
+    const void* u;
+    const void* d;
+  };
+  auto resolve_expert = [&](std::size_t k, ExpertPtrs& p, bool& has_ev, std::size_t& ev_slot) {
+    const std::size_t e = bb.expert_order[k];
     const std::uint64_t ue = static_cast<std::uint64_t>(e);
-    const void* dg = expert_slice(m.gate_exps, ue, m.cache_gate, "exp_gate");
-    const void* du = expert_slice(m.up_exps, ue, m.cache_up, "exp_up");
-    const void* dd = expert_slice(m.down_exps, ue, m.cache_down, "exp_down");
-    kernels::gpu_gather_rows_f32(bb.xb, static_cast<std::int64_t>(ntok),
-                                 static_cast<std::int64_t>(hidden), bb.assign_t + off,
-                                 static_cast<std::int64_t>(cnt), bb.xg, nullptr);
-    slice_gemv_multi(m.gate_exps, dg, bb.xg, cnt, bb.ge);
-    slice_gemv_multi(m.up_exps, du, bb.xg, cnt, bb.ue);
+    bool ug = false, uu = false, ud = false;
+    p.g = expert_slice_async(m.gate_exps, ue, m.cache_gate, "exp_gate", &ug, bypass_cache);
+    p.u = expert_slice_async(m.up_exps, ue, m.cache_up, "exp_up", &uu, bypass_cache);
+    p.d = expert_slice_async(m.down_exps, ue, m.cache_down, "exp_down", &ud, bypass_cache);
+    has_ev = (ug || uu || ud);
+    if (has_ev) {
+      ev_slot = k % MoeExpertUploader::kDoneRing;
+      uploader_.record_done(ev_slot);
+    }
+  };
+  ExpertPtrs cur{nullptr, nullptr, nullptr};
+  bool cur_has_ev = false;
+  std::size_t cur_ev = 0;
+  if (n_active > 0) resolve_expert(0, cur, cur_has_ev, cur_ev);
+  for (std::size_t k = 0; k < n_active; ++k) {
+    if (cur_has_ev) uploader_.wait_on_main(cur_ev);
+    const std::size_t e = bb.expert_order[k];
+    const std::size_t cnt = bb.counts[e];
+    const std::size_t off = bb.offsets[e];
+    prefill::gather_rows_f32_unchecked(bb.xb, static_cast<long long>(ntok),
+                                       static_cast<long long>(hidden), bb.assign_t + off,
+                                       static_cast<long long>(cnt), bb.xg, nullptr);
+    slice_gemv_multi(m.gate_exps, cur.g, bb.xg, cnt, bb.ge);
+    slice_gemv_multi(m.up_exps, cur.u, bb.xg, cnt, bb.ue);
     glue::silu_mul(bb.ge, bb.ue, bb.pe, static_cast<std::int64_t>(cnt * m.exp_w), nullptr);
-    slice_gemv_multi(m.down_exps, dd, bb.pe, cnt, bb.ye);
+    slice_gemv_multi(m.down_exps, cur.d, bb.pe, cnt, bb.ye);
     // M8-5：专家输出暂存到 slot-major Yslot[slot*ntok + token]；combine 按 slot 顺序再做。
     glue::scatter_store_rows(bb.ye, bb.yslot, bb.assign_row + off,
                              static_cast<std::int64_t>(cnt),
                              static_cast<std::int64_t>(hidden), nullptr);
+    if (k + 1 < n_active) {
+      ExpertPtrs nxt{nullptr, nullptr, nullptr};
+      bool nxt_has_ev = false;
+      std::size_t nxt_ev = 0;
+      resolve_expert(k + 1, nxt, nxt_has_ev, nxt_ev);
+      cur = nxt;
+      cur_has_ev = nxt_has_ev;
+      cur_ev = nxt_ev;
+    }
   }
+  const std::size_t nonempty = n_active;
   // M8-5（T-44）slot 顺序累积：与旧 moe_step 的 `for i: out += w_i * y_e` 同顺序
   // （i = 0..top_k-1）且同一 FFMA 口径（glue::add_scaled_rows_dev = fmaf(s, x, y)，对齐
   // add_scaled_dev_kernel 在 -fmad=true 下的 FFMA）→ 逐位一致；无效槽位 w=0 且 Yslot 行清零
@@ -1912,18 +2211,45 @@ void FastForward::moe_batch_step(std::uint32_t l) {
 //     lpool_ 上传（与改动前逐字节同语义，记账计入 expert_fallbacks/expert_fallback_bytes）。
 //   * 在用保护：hit/insert 都会 pin（FastForward 析构统一 unpin）且 last_epoch==当次 epoch，
 //     本调用内不会被驱逐/设备切换释放；跨调用条目才可被 LRU 驱逐。
-const void* FastForward::expert_slice(const RawExps& r, std::uint64_t e,
-                                      std::unordered_map<std::uint64_t, const void*>& cache,
-                                      const char* what) {
+template <bool kAsync>
+const void* FastForward::expert_slice_impl(
+    const RawExps& r, std::uint64_t e,
+    std::unordered_map<std::uint64_t, const void*>& cache, const char* what,
+    bool* did_upload, bool bypass_cache) {
+  if (did_upload != nullptr) *did_upload = false;
   auto it = cache.find(e);
   if (it != cache.end()) return it->second;
   const std::size_t bytes = r.expert_bytes();
   const std::uint8_t* host_src = r.data + e * bytes;
   void* d = nullptr;
   bool need_upload = true;
+  WeightCache& ec = expert_cache();
+  if (bypass_cache) {
+    // M10-1：大批量预填 bypass。保留与预算=0/回退口径一致的统计计数（misses/fallbacks/
+    // fallback_bytes 自洽），不碰已有缓存条目/slab/LRU/evictions；目标入本次调用 lpool_。
+    {
+      std::lock_guard<std::recursive_mutex> lk(ec.mu);
+      ec.misses += 1;
+      ec.fallbacks += 1;
+      ec.fallback_bytes += bytes;
+    }
+    ++expert_misses_;
+    ++expert_fallbacks_;
+    expert_fallback_bytes_ += bytes;
+    d = lpool_.alloc(bytes, what);
+    if constexpr (kAsync) {
+      uploader_.enqueue(d, host_src, bytes, what);
+      bytes_uploaded_ += bytes;
+    } else {
+      h2d(d, host_src, bytes, what);
+    }
+    if (did_upload != nullptr) *did_upload = true;
+    cache.emplace(e, d);
+    ++expert_slices_;
+    return d;
+  }
   const int dev = current_cuda_device();
   const std::size_t budget = expert_cache_budget_bytes();
-  WeightCache& ec = expert_cache();
   {
     std::lock_guard<std::recursive_mutex> lk(ec.mu);
     if (dev < 0 || budget == 0) {
@@ -1951,11 +2277,17 @@ const void* FastForward::expert_slice(const RawExps& r, std::uint64_t e,
         void* dst = nullptr;
         if (weight_cache_alloc_locked(ec, bytes, epoch_, budget, dev, &slab, &off, &dst)) {
           try {
-            h2d(dst, host_src, bytes, what);
+            if constexpr (kAsync) {
+              uploader_.enqueue(dst, host_src, bytes, what);
+              bytes_uploaded_ += bytes;
+            } else {
+              h2d(dst, host_src, bytes, what);
+            }
           } catch (...) {
             weight_cache_slot_rollback_locked(ec, slab, off, current_cuda_device());
             throw;
           }
+          if (did_upload != nullptr) *did_upload = true;
           DevWeight w;
           w.raw = dst;
           w.dtype = r.dtype;
@@ -1981,11 +2313,30 @@ const void* FastForward::expert_slice(const RawExps& r, std::uint64_t e,
   }
   if (need_upload) {
     d = lpool_.alloc(bytes, what);
-    h2d(d, host_src, bytes, what);
+    if constexpr (kAsync) {
+      uploader_.enqueue(d, host_src, bytes, what);
+      bytes_uploaded_ += bytes;
+    } else {
+      h2d(d, host_src, bytes, what);
+    }
+    if (did_upload != nullptr) *did_upload = true;
   }
   cache.emplace(e, d);
   ++expert_slices_;
   return d;
+}
+
+const void* FastForward::expert_slice(const RawExps& r, std::uint64_t e,
+                                      std::unordered_map<std::uint64_t, const void*>& cache,
+                                      const char* what) {
+  return expert_slice_impl<false>(r, e, cache, what, nullptr, false);
+}
+
+const void* FastForward::expert_slice_async(const RawExps& r, std::uint64_t e,
+                                            std::unordered_map<std::uint64_t, const void*>& cache,
+                                            const char* what, bool* did_upload,
+                                            bool bypass_cache) {
+  return expert_slice_impl<true>(r, e, cache, what, did_upload, bypass_cache);
 }
 
 // ---- embedding：默认只上传 token 行（行缓存跨调用命中）；PT10_GPU_CACHE_EMBD=1 时整表缓存 ----
@@ -3205,7 +3556,7 @@ GpuWeightCacheInfo gpu_weight_cache_info() {
   info.layer_entry_bytes = c.layer_entry_bytes;
   info.slab_bytes = c.slab_bytes;
   info.budget_bytes = weight_cache_budget_bytes();
-  info.entry_count = c.entries.size();
+  info.entry_count = c.entry_count;
   return info;
 }
 
@@ -3232,7 +3583,7 @@ GpuExpertCacheInfo gpu_expert_cache_info() {
   info.fallback_bytes = c.fallback_bytes;
   info.slab_bytes = c.slab_bytes;
   info.budget_bytes = expert_cache_budget_bytes();
-  info.entry_count = c.entries.size();
+  info.entry_count = c.entry_count;
   return info;
 }
 

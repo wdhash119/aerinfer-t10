@@ -9,6 +9,7 @@
 #define PT10_MODEL_GPU_PREFILL_BATCH_HPP
 
 #include <cstddef>
+#include <cstdint>
 
 namespace pt10::model::prefill {
 
@@ -69,6 +70,13 @@ void rope_batch(float* base, long long token_stride, long long rows_per_token, l
                 void* stream);
 
 /// 批 deinterleave qgate：src [ntok, 2*q_dim] → q/gate [ntok, q_dim]（q_dim=heads*head_dim）。
+
+/// M10-1（T-55）：无 host 校验的行 gather（设备 kernel）：Y[j, c] = X[idx[j], c]，
+/// j ∈ [0, m), c ∈ [0, cols)。结果与 kernels::gpu_gather_rows_f32 逐位相同，但**不做**
+/// idx 的 D2H 镜像/范围校验/stream 同步 —— 调用方必须保证 idx[j] ∈ [0, n_rows) 且 m >= 0
+/// （moe_batch_step 中 idx 由 host 侧按 token 升序构造并保证 t ∈ [0, ntok)）。
+void gather_rows_f32_unchecked(const float* x, long long n_rows, long long cols,
+                               const std::int32_t* idx, long long m, float* y, void* stream);
 void deinterleave_qgate_batch(const float* src, long long src_stride, float* q, float* gate,
                               long long q_stride, long long heads, long long head_dim,
                               long long ntok, void* stream);

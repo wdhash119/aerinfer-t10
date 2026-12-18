@@ -523,6 +523,27 @@ int grid_ceil(long long n, int block) {
   return static_cast<int>((n + block - 1) / block);
 }
 
+// M10-1（T-55）：无校验行 gather（逐行拷贝，与 kernels 的 gather_rows_f32_kernel 同表达式）。
+__global__ void gather_rows_unchecked_kernel(const float* __restrict__ x, long long cols,
+                                             const int* __restrict__ idx, float* __restrict__ y) {
+  const long long j = (long long)blockIdx.x;
+  const long long c = (long long)blockIdx.y * blockDim.x + threadIdx.x;
+  if (c >= cols) return;
+  const long long src = (long long)idx[j];
+  y[j * cols + c] = x[src * cols + c];
+}
+
+/// 向量化（float4）同字节拷贝：仅在 cols % 4 == 0 且 x/y 16B 对齐时调用（hidden=2048 等）。
+__global__ void gather_rows_unchecked_vec4_kernel(const float4* __restrict__ x, long long cols4,
+                                                  const int* __restrict__ idx,
+                                                  float4* __restrict__ y) {
+  const long long j = (long long)blockIdx.x;
+  const long long c = (long long)blockIdx.y * blockDim.x + threadIdx.x;
+  if (c >= cols4) return;
+  const long long src = (long long)idx[j];
+  y[j * cols4 + c] = x[src * cols4 + c];
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -751,4 +772,32 @@ void deinterleave_qgate_batch(const float* src, long long src_stride, float* q, 
   ck(cudaGetLastError(), "deinterleave_qgate_batch launch");
 }
 
+
+void gather_rows_f32_unchecked(const float* x, long long n_rows, long long cols,
+                               const std::int32_t* idx, long long m, float* y, void* stream) {
+  if (n_rows <= 0 || cols <= 0 || m < 0) {
+    throw Error(Error::Code::InvalidArgument,
+                "prefill::gather_rows_f32_unchecked: n_rows/cols must be > 0 and m >= 0");
+  }
+  if (m == 0) return;
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const bool vec4 = (cols % 4 == 0) && (reinterpret_cast<std::uintptr_t>(x) % 16 == 0) &&
+                    (reinterpret_cast<std::uintptr_t>(y) % 16 == 0);
+  const unsigned gy = static_cast<unsigned>(
+      ((unsigned long long)(vec4 ? (cols / 4) : cols) + kThreads - 1) / kThreads);
+  if (gy == 0 || static_cast<unsigned long long>(m) > 0x7fffffffull) {
+    throw Error(Error::Code::InvalidArgument,
+                "prefill::gather_rows_f32_unchecked: grid dimension overflow");
+  }
+  dim3 grid(static_cast<unsigned>(m), gy);
+  if (vec4) {
+    gather_rows_unchecked_vec4_kernel<<<grid, kThreads, 0, s>>>(
+        reinterpret_cast<const float4*>(x), cols / 4, reinterpret_cast<const int*>(idx),
+        reinterpret_cast<float4*>(y));
+  } else {
+    gather_rows_unchecked_kernel<<<grid, kThreads, 0, s>>>(
+        x, cols, reinterpret_cast<const int*>(idx), y);
+  }
+  ck(cudaGetLastError(), "prefill::gather_rows_f32_unchecked launch");
+}
 }  // namespace pt10::model::prefill
