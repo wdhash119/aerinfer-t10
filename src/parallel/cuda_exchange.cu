@@ -149,6 +149,24 @@ __device__ __forceinline__ void block_complete(unsigned long long* counter, unsi
   __syncthreads();
 }
 
+// ---- 16B 向量化拷贝（M13-TP4X）----
+// 只做「逐元素复制」：不改变任何算术/归约顺序，故结果与标量版逐位一致。
+// 要求 n%4==0 且首地址 16B 对齐，否则退回标量循环（覆盖任意几何/尾巴）。
+__device__ __forceinline__ bool aligned16(const void* p) {
+  return (reinterpret_cast<unsigned long long>(p) & 15ULL) == 0ULL;
+}
+__device__ __forceinline__ void copy_floats(float* dst, const float* src, int n, int tid,
+                                            int stride) {
+  if ((n & 3) == 0 && aligned16(dst) && aligned16(src)) {
+    float4* d4 = reinterpret_cast<float4*>(dst);
+    const float4* s4 = reinterpret_cast<const float4*>(src);
+    const int n4 = n >> 2;
+    for (int q = tid; q < n4; q += stride) d4[q] = s4[q];
+  } else {
+    for (int i = tid; i < n; i += stride) dst[i] = src[i];
+  }
+}
+
 // ---------------- one-shot allreduce ----------------
 __global__ void oneshot_kernel(CommArgs a) {
   const int R = a.group_size;
@@ -157,15 +175,15 @@ __global__ void oneshot_kernel(CommArgs a) {
   const int tid = blockIdx.x * blockDim.x + threadIdx.x;
   const int stride = gridDim.x * blockDim.x;
   PeerFlags* self_flags = a.group[me].flags;
+  const std::size_t parity = static_cast<std::size_t>(a.ar_seq & 1ULL);
   const std::size_t region = static_cast<std::size_t>(2 * R) * static_cast<std::size_t>(n);
-  float* self_base = a.group[me].data + static_cast<std::size_t>(a.ar_seq & 1ULL) * region;
+  float* self_base = a.group[me].data + parity * region;
 
-  // 1) push local 到每个 peer 的 inbox[me]（parity 区）
+  // 1) push local 到每个 peer 的 inbox[me]（parity 区）；16B 向量化（逐元素拷贝）
   for (int p = 0; p < R; ++p) {
     if (p == me) continue;
-    float* dst = a.group[p].data + static_cast<std::size_t>(a.ar_seq & 1ULL) * region +
-                 static_cast<std::size_t>(me) * n;
-    for (int i = tid; i < n; i += stride) dst[i] = a.local[i];
+    float* dst = a.group[p].data + parity * region + static_cast<std::size_t>(me) * n;
+    copy_floats(dst, a.local, n, tid, stride);
   }
   __threadfence_system();
   __syncthreads();
@@ -187,13 +205,38 @@ __global__ void oneshot_kernel(CommArgs a) {
   // 4) local = sum_p inbox[p]，固定 rank0..R-1 升序（自身在 p==me 位置；普通 fp32 加法，
   //    不用 fma）。与 pushreduce_kernel pass 2（s=0; for src=0..R-1）及 host_allreduce 完全
   //    同序：跨 rank 加法顺序与 one-shot/pushreduce/chunk/消息长度无关，保证逐位一致。
-  for (int i = tid; i < n; i += stride) {
-    const float self_val = a.local[i];
-    float s = 0.0f;
-    for (int p = 0; p < R; ++p) {
-      s += (p == me) ? self_val : self_base[static_cast<std::size_t>(p) * n + i];
+  //    16B 向量化版仍逐元素先置 0 再按 p 升序累加（四个 lane 相互独立），逐位同标量版。
+  if ((n & 3) == 0 && aligned16(a.local) && aligned16(self_base)) {
+    const int n4 = n >> 2;
+    const float4* sb4 = reinterpret_cast<const float4*>(self_base);
+    float4* l4 = reinterpret_cast<float4*>(a.local);
+    for (int q = tid; q < n4; q += stride) {
+      const float4 selfv = l4[q];
+      float sx = 0.0f, sy = 0.0f, sz = 0.0f, sw = 0.0f;
+      for (int p = 0; p < R; ++p) {
+        const float4 v = (p == me) ? selfv
+                                   : sb4[static_cast<std::size_t>(p) * n4 + q];
+        sx += v.x;
+        sy += v.y;
+        sz += v.z;
+        sw += v.w;
+      }
+      float4 outv;
+      outv.x = sx;
+      outv.y = sy;
+      outv.z = sz;
+      outv.w = sw;
+      l4[q] = outv;
     }
-    a.local[i] = s;
+  } else {
+    for (int i = tid; i < n; i += stride) {
+      const float self_val = a.local[i];
+      float s = 0.0f;
+      for (int p = 0; p < R; ++p) {
+        s += (p == me) ? self_val : self_base[static_cast<std::size_t>(p) * n + i];
+      }
+      a.local[i] = s;
+    }
   }
 }
 
@@ -211,12 +254,13 @@ __global__ void pushreduce_kernel(CommArgs a) {
   float* self_base = a.group[me].data + pbase;
 
   // pass 1：对每个 slice owner s，把 local 的 [s*c, min(n,(s+1)*c)) 写进 owner s 的 inbox[me]
+  // （16B 向量化；c 恒为 4 的倍数 → 满片对齐走 float4，尾片 len 非 4 倍数走标量）
   for (int s = 0; s < R; ++s) {
     const int begin = s * c;
     const int len = begin < n ? ((n - begin) < c ? (n - begin) : c) : 0;
     if (len <= 0) continue;
     float* dst = a.group[s].data + pbase + static_cast<std::size_t>(me) * c;
-    for (int i = tid; i < len; i += stride) dst[i] = a.local[begin + i];
+    copy_floats(dst, a.local + begin, len, tid, stride);
   }
   __threadfence_system();
   __syncthreads();
@@ -234,16 +278,45 @@ __global__ void pushreduce_kernel(CommArgs a) {
   __threadfence_system();
 
   // pass 2：归约我的 slice（inbox[src]*c），写入自己的 result[me] 并 push 到所有 peer 的 result[me]
+  // （逐元素仍 s=0; src=0..R-1 升序求和，逐位同标量版；c 为 4 倍数 → 16B 向量化）
   {
     const int begin = me * c;
     const int len = begin < n ? ((n - begin) < c ? (n - begin) : c) : 0;
-    for (int i = tid; i < len; i += stride) {
-      float s = 0.0f;
-      for (int src = 0; src < R; ++src) s += self_base[static_cast<std::size_t>(src) * c + i];
-      self_base[static_cast<std::size_t>(R + me) * c + i] = s;
-      for (int p = 0; p < R; ++p) {
-        if (p == me) continue;
-        a.group[p].data[pbase + static_cast<std::size_t>(R + me) * c + i] = s;
+    if (len > 0 && (len & 3) == 0 && aligned16(self_base)) {
+      const int len4 = len >> 2;
+      for (int q = tid; q < len4; q += stride) {
+        float sx = 0.0f, sy = 0.0f, sz = 0.0f, sw = 0.0f;
+        for (int src = 0; src < R; ++src) {
+          const float4 v = *reinterpret_cast<const float4*>(
+              self_base + static_cast<std::size_t>(src) * c + static_cast<std::size_t>(q) * 4);
+          sx += v.x;
+          sy += v.y;
+          sz += v.z;
+          sw += v.w;
+        }
+        float4 sv;
+        sv.x = sx;
+        sv.y = sy;
+        sv.z = sz;
+        sv.w = sw;
+        *reinterpret_cast<float4*>(self_base + static_cast<std::size_t>(R + me) * c +
+                                   static_cast<std::size_t>(q) * 4) = sv;
+        for (int p = 0; p < R; ++p) {
+          if (p == me) continue;
+          *reinterpret_cast<float4*>(a.group[p].data + pbase +
+                                     static_cast<std::size_t>(R + me) * c +
+                                     static_cast<std::size_t>(q) * 4) = sv;
+        }
+      }
+    } else {
+      for (int i = tid; i < len; i += stride) {
+        float s = 0.0f;
+        for (int src = 0; src < R; ++src) s += self_base[static_cast<std::size_t>(src) * c + i];
+        self_base[static_cast<std::size_t>(R + me) * c + i] = s;
+        for (int p = 0; p < R; ++p) {
+          if (p == me) continue;
+          a.group[p].data[pbase + static_cast<std::size_t>(R + me) * c + i] = s;
+        }
       }
     }
   }
@@ -262,10 +335,14 @@ __global__ void pushreduce_kernel(CommArgs a) {
   __syncthreads();
   __threadfence_system();
 
-  // 从本地 result 区把完整结果拷贝到 local
-  for (int i = tid; i < n; i += stride) {
-    const int s = i / c;
-    a.local[i] = self_base[static_cast<std::size_t>(R + s) * c + (i - s * c)];
+  // 从本地 result 区把完整结果拷贝到 local。M13-TP4X：按 slice 循环（去掉了每元素 i/c 整数
+  // 除法；旧实现约 20-30 cycle/元素），结果逐位不变。
+  for (int s = 0; s < R; ++s) {
+    const int begin = s * c;
+    const int len = begin < n ? ((n - begin) < c ? (n - begin) : c) : 0;
+    if (len <= 0) continue;
+    copy_floats(a.local + begin, self_base + static_cast<std::size_t>(R + s) * c, len, tid,
+                stride);
   }
 }
 
@@ -282,7 +359,7 @@ __global__ void broadcast_kernel(CommArgs a, int root) {
     for (int j = 0; j < a.n_ranks; ++j) {
       if (j == root) continue;
       float* dst = a.all[j].data;
-      for (int i = tid; i < n; i += stride) dst[i] = a.local[i];
+      copy_floats(dst, a.local, n, tid, stride);  // M13-TP4X：16B 向量化逐元素拷贝
     }
     __threadfence_system();
     __syncthreads();
@@ -305,7 +382,7 @@ __global__ void broadcast_kernel(CommArgs a, int root) {
     __syncthreads();
     __threadfence_system();
     const float* src = a.all[a.my_rank].data;
-    for (int i = tid; i < n; i += stride) a.local[i] = src[i];
+    copy_floats(a.local, src, n, tid, stride);
   }
 
   push_lockstep_end(a);
@@ -325,7 +402,7 @@ __global__ void allgather_kernel(CommArgs a) {
 
   for (int p = 0; p < R; ++p) {
     float* dst = a.group[p].data + static_cast<std::size_t>(me) * nl;
-    for (int i = tid; i < nl; i += stride) dst[i] = a.local[i];
+    copy_floats(dst, a.local, nl, tid, stride);  // M13-TP4X：16B 向量化逐元素拷贝
   }
   __threadfence_system();
   __syncthreads();
@@ -351,7 +428,7 @@ __global__ void allgather_kernel(CommArgs a) {
   __threadfence_system();
 
   const int total = R * nl;
-  for (int i = tid; i < total; i += stride) a.out[i] = self_data[i];
+  copy_floats(a.out, self_data, total, tid, stride);  // M13-TP4X：16B 向量化逐元素拷贝
 
   push_lockstep_end(a);
 }

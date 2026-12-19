@@ -28,6 +28,13 @@
 //            上限 = host_slot_bytes = exchange_pool_bytes/2（本测试 pool=32 MiB → slot 16 **MiB**；
 //            冻结头默认 pool=8 MiB → slot 只有 4 MiB），**不是 16 KiB**。
 //            再记一条实现事实：这条降级没有任何 stderr/日志标记，调用方只能靠上面两条事后推断。
+//   phase 9/10 (M13-TP4X): ipc 强制 PeerWriteOneShot / 强制 PushReduce 对 2..64 KiB 小消息的
+//            pipe_us/gpu_us 时延与 exchange_bytes 计账对拍（阈值选型证据），均带非精确浮点
+//            跨实现逐位门（期望 = host rank0..R-1 升序相加）。
+//   phase 11 (M13-TP4X): Auto 容量查询 tp_allreduce_max_floats 与公式对拍；cap 恰好可行、
+//            cap+1 必 Capacity；16 KiB 阈值边界（16384B one-shot / 16388B pushreduce）计账；
+//            生产式分块 n=2056*2048 按 cap 分块（3 块）逐位 = host 参考。
+//   phase 12 (M13-TP4X): PT10_TP_AR_ONESHOT_MAX=0（阈值覆盖）时 8 KiB 走 pushreduce、逐位不变。
 //
 // 五个时延口径（必须分开报，混起来就没法和 NInfer 的 8 KiB peer-write 4.83 µs 对照）：
 //   event_us    —— cuda_exchange.cu 预建的一对 cudaEvent 夹住单次 kernel launch，
@@ -49,6 +56,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -58,6 +66,7 @@
 #include <vector>
 
 #include "exchange_internal.hpp"
+#include "tp_forward.hpp"   // M13-TP4X：tp_allreduce_max_floats（容量查询）
 #include "pt10/device.hpp"
 #include "pt10/parallel.hpp"
 
@@ -98,6 +107,80 @@ bool check_allreduce(RankRuntime& rt, DeviceArena& arena, std::size_t bytes, int
     }
   }
   return true;
+}
+
+// M13-TP4X：对「求和顺序敏感」的非精确浮点图案做逐位对拍。
+// 期望 = host 上 float 从 0.0f 起按 rank0..R-1 升序累加（与 one-shot pass4 / pushreduce pass2 /
+// HostStaging 的契约同序）。任何实现/chunk/消息长度/向量化都必须逐个 bit 相等。
+float bitpat(std::size_t i, int rank) {
+  const float frac = 1.0f / static_cast<float>(1u + static_cast<unsigned>((i * 13u + 5u) % 29u));
+  return frac + static_cast<float>(rank) * 0.5f + static_cast<float>((i + 3u * static_cast<unsigned>(rank)) % 7u) * 0.1f;
+}
+
+bool check_allreduce_bits(RankRuntime& rt, DeviceArena& arena, std::size_t bytes, int rank,
+                          int nranks, const char* tag) {
+  const std::size_t n = bytes / 4;
+  std::vector<float> h(n), out(n), expect(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    h[i] = bitpat(i, rank);
+  }
+  for (std::size_t i = 0; i < n; ++i) {
+    float e = 0.0f;
+    for (int r = 0; r < nranks; ++r) e = e + bitpat(i, r);
+    expect[i] = e;
+  }
+  DeviceBuffer buf = arena.allocate(bytes);
+  pt10::copy(h.data(), buf, CopyKind::HostToDevice);
+  rt.allreduce_sum(buf);
+  pt10::copy(buf, out.data(), CopyKind::DeviceToHost);
+  std::size_t bad = 0;
+  for (std::size_t i = 0; i < n; ++i) {
+    if (std::memcmp(&out[i], &expect[i], sizeof(float)) != 0) {
+      if (bad == 0) {
+        std::printf("[rank %d] %s bitwise MISMATCH bytes=%zu at %zu: got %.9g want %.9g\n", rank,
+                    tag, bytes, i, static_cast<double>(out[i]), static_cast<double>(expect[i]));
+      }
+      ++bad;
+    }
+  }
+  return bad == 0;
+}
+
+// 生产式分块（镜像 TpFastForward::allreduce_batch）：把 total_floats 按 cap 分块逐块 allreduce，
+// 结果必须与 host 上 rank0..R-1 升序求和的逐位结果相等（分块/合并都不改顺序）。
+bool check_allreduce_chunked(RankRuntime& rt, DeviceArena& arena, std::size_t total_floats,
+                             std::size_t cap_floats, int rank, int nranks, const char* tag) {
+  const std::size_t n = total_floats;
+  std::vector<float> h(n), out(n), expect(n);
+  for (std::size_t i = 0; i < n; ++i) h[i] = bitpat(i, rank);
+  for (std::size_t i = 0; i < n; ++i) {
+    float e = 0.0f;
+    for (int r = 0; r < nranks; ++r) e = e + bitpat(i, r);
+    expect[i] = e;
+  }
+  DeviceBuffer buf = arena.allocate(n * sizeof(float));
+  pt10::copy(h.data(), buf, CopyKind::HostToDevice);
+  float* p = static_cast<float*>(buf.data());
+  std::size_t off = 0;
+  while (off < n) {
+    const std::size_t m = std::min<std::size_t>(cap_floats, n - off);
+    DeviceBuffer sub(p + off, m * sizeof(float), buf.device());
+    rt.allreduce_sum(sub);
+    off += m;
+  }
+  pt10::copy(buf, out.data(), CopyKind::DeviceToHost);
+  std::size_t bad = 0;
+  for (std::size_t i = 0; i < n; ++i) {
+    if (std::memcmp(&out[i], &expect[i], sizeof(float)) != 0) {
+      if (bad == 0) {
+        std::printf("[rank %d] %s chunked bitwise MISMATCH n=%zu cap=%zu at %zu: got %.9g want %.9g\n",
+                    rank, tag, n, cap_floats, i, static_cast<double>(out[i]),
+                    static_cast<double>(expect[i]));
+      }
+      ++bad;
+    }
+  }
+  return bad == 0;
 }
 
 bool check_misc(RankRuntime& rt, DeviceArena& arena, int rank, int nranks) {
@@ -289,6 +372,7 @@ struct Phase {
   Collectives kind = Collectives::Auto;
   bool timing = false;                  ///< true → PT10_TP_TIMING=1（runtime 自带 event 插桩）
   bool force_host_staging = false;      ///< true → PT10_FORCE_HOST_STAGING=1（模拟 P2P capability=false）
+  long oneshot_max_bytes = -1;          ///>=0 → PT10_TP_AR_ONESHOT_MAX（M13-TP4X 阈值覆盖实验）
 };
 
 bool run_phase(const PhaseCtx& c, const Phase& phase,
@@ -304,6 +388,12 @@ bool run_phase(const PhaseCtx& c, const Phase& phase,
     ::setenv("PT10_FORCE_HOST_STAGING", "1", 1);
   } else {
     ::unsetenv("PT10_FORCE_HOST_STAGING");
+  }
+  if (phase.oneshot_max_bytes >= 0) {
+    const std::string v = std::to_string(phase.oneshot_max_bytes);
+    ::setenv("PT10_TP_AR_ONESHOT_MAX", v.c_str(), 1);
+  } else {
+    ::unsetenv("PT10_TP_AR_ONESHOT_MAX");
   }
 
   // 故意泄漏 arena：最后一批 kernel 写完 done flag 前不能 cudaFree，否则与 peer 的写竞争。
@@ -559,6 +649,240 @@ int run_worker(int rank, int nranks, int n_visible, const std::string& key_base)
                          std::fflush(stdout);
                        }
                        if (!ok || !misc) all_ok = false;
+                     }) &&
+          all_ok;
+
+  // ---- phase 9: ipc + 强制 PeerWriteOneShot 小消息（2..64 KiB）时延口径 + 逐位门 ----
+  // M13-TP4X：为 Auto 阈值选型提供同口径对照（pipe_us / gpu_us 与 p10 的 pushreduce 对比）。
+  all_ok = run_phase(pc, Phase{"p9-ipc-oneshot-small", "ipc", Collectives::PeerWriteOneShot},
+                     [&](RankRuntime& rt, DeviceArena& arena) {
+                       bool ok = true;
+                       const int tp = nranks;
+                       const std::size_t data = rt.options().exchange_pool_bytes - detail::kFlagRegionBytes;
+                       for (std::size_t bytes : {2048u, 4096u, 8192u, 16384u, 32768u, 65536u,
+                                                 262144u, 1048576u, 2097152u, 3145728u}) {
+                         const std::size_t n = bytes / 4;
+                         // one-shot need = 4*tp*(4n) 字节；放不进池的尺寸跳过（TP4 > 1 MiB / TP2 > 3 MiB）
+                         if (static_cast<std::size_t>(16 * tp) * n > data) continue;
+                         const bool bits = check_allreduce_bits(rt, arena, bytes, rank, nranks, "p9");
+                         ok = ok && bits;
+                         const int iters = bytes <= 16384 ? 500 : (bytes <= 65536 ? 200 : 30);
+                         const std::uint64_t b0 = rt.exchange_bytes();
+                         const double pipe = bench_pipelined(rt, arena, bytes, iters);
+                         const std::uint64_t dbytes = rt.exchange_bytes() - b0;
+                         const std::uint64_t per = static_cast<std::uint64_t>(tp - 1) * bytes;
+                         const bool acct = dbytes == static_cast<std::uint64_t>(iters + 1) * per;
+                         if (!acct) ok = false;
+                         const double gpu = bench_gpu_span(rt, arena, bytes, iters);
+                         if (pc.verbose()) {
+                           std::printf("[rank %d] oneshot-small bytes=%-6zu correctness=%s acct=%s "
+                                       "iters=%-4d pipe_us=%.3f gpu_us=%.3f d_bytes/round=%llu\n",
+                                       rank, bytes, bits ? "PASS" : "FAIL", acct ? "PASS" : "FAIL",
+                                       iters, pipe, gpu,
+                                       static_cast<unsigned long long>(per));
+                           std::fflush(stdout);
+                         }
+                       }
+                       if (!ok) all_ok = false;
+                     }) &&
+          all_ok;
+
+  // ---- phase 10: ipc + 强制 PushReduce 小消息（2..64 KiB）对比（两趟 vs one-shot）----
+  all_ok = run_phase(pc, Phase{"p10-ipc-pushreduce-small", "ipc", Collectives::PushReduce},
+                     [&](RankRuntime& rt, DeviceArena& arena) {
+                       bool ok = true;
+                       const int tp = nranks;
+                       const std::size_t data = rt.options().exchange_pool_bytes - detail::kFlagRegionBytes;
+                       for (std::size_t bytes : {2048u, 4096u, 8192u, 16384u, 32768u, 65536u,
+                                                 262144u, 1048576u, 2097152u, 3145728u}) {
+                         const std::size_t n = bytes / 4;
+                         const std::size_t chunk0 = ((n + static_cast<std::size_t>(tp) - 1) /
+                                                     static_cast<std::size_t>(tp) + 3u) &
+                                                    ~static_cast<std::size_t>(3u);
+                         // pushreduce need = 2*(2R)*c*4 = 16*tp*chunk 字节；放不进池的尺寸跳过
+                         if (static_cast<std::size_t>(16 * tp) * chunk0 > data) continue;
+                         const bool bits = check_allreduce_bits(rt, arena, bytes, rank, nranks, "p10");
+                         ok = ok && bits;
+                         std::size_t chunk = (n + static_cast<std::size_t>(tp) - 1) / static_cast<std::size_t>(tp);
+                         chunk = (chunk + 3u) & ~static_cast<std::size_t>(3u);
+                         const int iters = bytes <= 16384 ? 500 : (bytes <= 65536 ? 200 : 30);
+                         const std::uint64_t b0 = rt.exchange_bytes();
+                         const double pipe = bench_pipelined(rt, arena, bytes, iters);
+                         const std::uint64_t dbytes = rt.exchange_bytes() - b0;
+                         const std::uint64_t per =
+                             static_cast<std::uint64_t>(2 * (tp - 1)) * chunk * sizeof(float);
+                         const bool acct = dbytes == static_cast<std::uint64_t>(iters + 1) * per;
+                         if (!acct) ok = false;
+                         const double gpu = bench_gpu_span(rt, arena, bytes, iters);
+                         if (pc.verbose()) {
+                           std::printf("[rank %d] pushreduce-small bytes=%-6zu correctness=%s acct=%s "
+                                       "iters=%-4d pipe_us=%.3f gpu_us=%.3f d_bytes/round=%llu\n",
+                                       rank, bytes, bits ? "PASS" : "FAIL", acct ? "PASS" : "FAIL",
+                                       iters, pipe, gpu,
+                                       static_cast<unsigned long long>(per));
+                           std::fflush(stdout);
+                         }
+                       }
+                       if (!ok) all_ok = false;
+                     }) &&
+          all_ok;
+
+  // ---- phase 11: Auto 容量查询 + 分块边界 + 逐位（M13-TP4X）----
+  all_ok = run_phase(pc, Phase{"p11-auto-capacity", "ipc", Collectives::Auto},
+                     [&](RankRuntime& rt, DeviceArena& arena) {
+                       bool ok = true;
+                       const std::size_t cap = tp_allreduce_max_floats(rt);
+                       const std::size_t pool = rt.options().exchange_pool_bytes;
+                       const std::size_t data = pool - detail::kFlagRegionBytes;
+                       const std::size_t tp = static_cast<std::size_t>(nranks);  // 本测试 pp==1
+                       const std::size_t chunk_max = (data / (16u * tp)) & ~static_cast<std::size_t>(3u);
+                       const std::size_t expect = chunk_max * tp;
+                       const bool cap_ok = cap == expect && cap > 0;
+                       if (pc.verbose()) {
+                         std::printf("[rank %d] auto-capacity max_floats=%zu expect=%zu pool=%zu tp=%zu "
+                                     "-> %s\n",
+                                     rank, cap, expect, pool, tp, cap_ok ? "PASS" : "FAIL");
+                         std::fflush(stdout);
+                       }
+                       if (!cap_ok) ok = false;
+                       // 1) 恰好 cap：成功且逐位 = host rank 升序参考；交换字节 = pushreduce 计账
+                       {
+                         const std::size_t n = cap;
+                         const std::uint64_t b0 = rt.exchange_bytes();
+                         const bool bits = check_allreduce_bits(rt, arena, n * sizeof(float), rank,
+                                                                nranks, "p11@cap");
+                         const std::uint64_t dbytes = rt.exchange_bytes() - b0;
+                         std::size_t chunk = (n + tp - 1) / tp;
+                         chunk = (chunk + 3u) & ~static_cast<std::size_t>(3u);
+                         const std::uint64_t per =
+                             static_cast<std::uint64_t>(2 * (tp - 1)) * chunk * sizeof(float);
+                         const bool acct = dbytes == per;
+                         if (!bits || !acct) ok = false;
+                         if (pc.verbose()) {
+                           std::printf("[rank %d] p11@cap n=%zu bits=%s acct=%s d_bytes=%llu per=%llu\n",
+                                       rank, n, bits ? "PASS" : "FAIL", acct ? "PASS" : "FAIL",
+                                       (unsigned long long)dbytes, (unsigned long long)per);
+                           std::fflush(stdout);
+                         }
+                       }
+                       // 2) cap+1：need 超池（chunk align4）→ 必须抛 Error{Capacity}
+                       {
+                         bool threw = false;
+                         int code = -1;
+                         try {
+                           DeviceBuffer big = arena.allocate((cap + 1) * sizeof(float));
+                           pt10::memset_zero(big);
+                           rt.allreduce_sum(big);
+                         } catch (const Error& e) {
+                           threw = true;
+                           code = static_cast<int>(e.code());
+                         }
+                         const bool guard = threw && code == static_cast<int>(Error::Code::Capacity);
+                         if (!guard) ok = false;
+                         if (pc.verbose()) {
+                           std::printf("[rank %d] p11 cap+1(%zu) -> threw=%d code=%d %s\n", rank,
+                                       cap + 1, threw ? 1 : 0, code, guard ? "PASS" : "FAIL");
+                           std::fflush(stdout);
+                         }
+                       }
+                       // 3) 阈值边界：4096 floats(16384B)=one-shot，4097 floats=pushreduce；均逐位=参考
+                       {
+                         bool bits = true;
+                         const std::uint64_t b0 = rt.exchange_bytes();
+                         bits = bits && check_allreduce_bits(rt, arena, 4096u * sizeof(float), rank,
+                                                             nranks, "p11@16KiB");
+                         const std::uint64_t d_one = rt.exchange_bytes() - b0;
+                         const std::uint64_t per_one =
+                             static_cast<std::uint64_t>(tp - 1) * 4096u * sizeof(float);
+                         const std::uint64_t b1 = rt.exchange_bytes();
+                         bits = bits && check_allreduce_bits(rt, arena, 4097u * sizeof(float), rank,
+                                                             nranks, "p11@16KiB+4");
+                         const std::uint64_t d_pr = rt.exchange_bytes() - b1;
+                         std::size_t chunk = (4097u + tp - 1) / tp;
+                         chunk = (chunk + 3u) & ~static_cast<std::size_t>(3u);
+                         const std::uint64_t per_pr =
+                             static_cast<std::uint64_t>(2 * (tp - 1)) * chunk * sizeof(float);
+                         const bool acct = (d_one == per_one) && (d_pr == per_pr);
+                         if (!bits || !acct) ok = false;
+                         if (pc.verbose()) {
+                           std::printf("[rank %d] p11 threshold 16384B->one-shot(acct=%s %llu==%llu) "
+                                       "16388B->pushreduce(acct=%s %llu==%llu) bits=%s\n",
+                                       rank, d_one == per_one ? "PASS" : "FAIL",
+                                       (unsigned long long)d_one, (unsigned long long)per_one,
+                                       d_pr == per_pr ? "PASS" : "FAIL",
+                                       (unsigned long long)d_pr, (unsigned long long)per_pr,
+                                       bits ? "PASS" : "FAIL");
+                           std::fflush(stdout);
+                         }
+                       }
+                       // 4) 生产式分块：n=2056*2048 floats（真实 [2056,2048]）按 cap 分块 → 逐位=参考
+                       {
+                         const std::size_t n = 2056u * 2048u;
+                         const std::uint64_t b0 = rt.exchange_rounds();
+                         const bool bits = check_allreduce_chunked(rt, arena, n, cap, rank, nranks,
+                                                                  "p11-batch");
+                         const std::uint64_t rounds = rt.exchange_rounds() - b0;
+                         const std::uint64_t expect_rounds =
+                             (n + cap - 1) / cap;  // 每块 1 轮（Auto 下均 > 16KiB → pushreduce）
+                         const bool rc_ok = rounds == expect_rounds;
+                         if (!bits || !rc_ok) ok = false;
+                         if (pc.verbose()) {
+                           std::printf("[rank %d] p11 batch n=%zu cap=%zu chunks=%llu bits=%s\n", rank, n,
+                                       cap, (unsigned long long)rounds, bits ? "PASS" : "FAIL");
+                           std::fflush(stdout);
+                         }
+                       }
+                       if (!ok) all_ok = false;
+                     }) &&
+          all_ok;
+
+  // ---- phase 12: Auto + PT10_TP_AR_ONESHOT_MAX=0（阈值覆盖：8 KiB 也走 pushreduce）----
+  all_ok = run_phase(pc,
+                     Phase{"p12-env-oneshot-zero", "ipc", Collectives::Auto, /*timing=*/false,
+                           /*force_host_staging=*/false, /*oneshot_max_bytes=*/0},
+                     [&](RankRuntime& rt, DeviceArena& arena) {
+                       bool ok = true;
+                       const std::size_t bytes = 8192;
+                       const std::size_t n = bytes / 4;
+                       const std::size_t tp = static_cast<std::size_t>(nranks);
+                       std::vector<float> h(n), out(n), expect(n);
+                       for (std::size_t i = 0; i < n; ++i) h[i] = bitpat(i, rank);
+                       for (std::size_t i = 0; i < n; ++i) {
+                         float e = 0.0f;
+                         for (int r = 0; r < nranks; ++r) e = e + bitpat(i, r);
+                         expect[i] = e;
+                       }
+                       DeviceBuffer buf = arena.allocate(bytes);
+                       pt10::copy(h.data(), buf, CopyKind::HostToDevice);
+                       const std::uint64_t b0 = rt.exchange_bytes();
+                       rt.allreduce_sum(buf);
+                       const std::uint64_t dbytes = rt.exchange_bytes() - b0;
+                       pt10::copy(buf, out.data(), CopyKind::DeviceToHost);
+                       std::size_t chunk = (n + tp - 1) / tp;
+                       chunk = (chunk + 3u) & ~static_cast<std::size_t>(3u);
+                       const std::uint64_t per_pr =
+                           static_cast<std::uint64_t>(2 * (tp - 1)) * chunk * sizeof(float);
+                       const bool path_ok = dbytes == per_pr;
+                       std::size_t bad = 0;
+                       for (std::size_t i = 0; i < n; ++i) {
+                         if (std::memcmp(&out[i], &expect[i], sizeof(float)) != 0) ++bad;
+                       }
+                       // 阈值 0 下 Auto 容量查询 = pushreduce 容量；8KiB 也逐位不变
+                       const std::size_t cap = tp_allreduce_max_floats(rt);
+                       const std::size_t pool = rt.options().exchange_pool_bytes;
+                       const std::size_t data = pool - detail::kFlagRegionBytes;
+                       const std::size_t chunk_max = (data / (16u * tp)) & ~static_cast<std::size_t>(3u);
+                       const bool cap_ok = cap == chunk_max * tp;
+                       if (!path_ok || bad != 0 || !cap_ok) ok = false;
+                       if (pc.verbose()) {
+                         std::printf("[rank %d] p12 env-one-shot-max=0 bytes=%zu bits=%s "
+                                     "pushreduce-acct=%s (%llu==%llu) cap=%zu %s\n",
+                                     rank, bytes, bad == 0 ? "PASS" : "FAIL",
+                                     path_ok ? "PASS" : "FAIL", (unsigned long long)dbytes,
+                                     (unsigned long long)per_pr, cap, cap_ok ? "PASS" : "FAIL");
+                         std::fflush(stdout);
+                       }
+                       if (!ok) all_ok = false;
                      }) &&
           all_ok;
 

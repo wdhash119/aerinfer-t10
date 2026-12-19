@@ -128,4 +128,18 @@ void tp_allgather_rows(const RankRuntime& rt, const DeviceBuffer& local, DeviceB
 /// 该字节数在 Auto 模式下是否走 one-shot（仅按阈值判断；实际路径还受 host_mode 影响）。
 bool tp_allreduce_is_oneshot(std::size_t bytes) noexcept;
 
+/// M13-TP4X：单次 tp_allreduce_sum 在本 runtime 的交换池里能容纳的最大 float 数。
+///
+/// 用途：批量 allreduce（如整块 partial_out[ntok*hidden]）按「真实容量」分块，避免过度
+/// 分块把一次逻辑交换拆成很多轮。按 Options 推算（不再用保守的 pool/(8*tp) 公式）：
+///   * push+reduce: need = 4*tp*align4(ceil(n/tp))*4 字节（≈16n，与 tp 无关）
+///     → n_max = tp * floor4((exchange_pool_bytes - kFlagRegionBytes) / (16*tp))；
+///   * one-shot: need = 4*tp*(4n) 字节 → n_max = min(pool_data/(16*tp), 阈值/4)；
+///   * Auto: 在 one-shot 区间（bytes<=阈值，默认 16 KiB，可被 PT10_TP_AR_ONESHOT_MAX
+///     覆盖）与 push+reduce 区间取较大可行 n；
+///   * HostStaging: 槽位 = pool/2 字节 → n_max = pool/8；
+///   * tp == 1: 返回 SIZE_MAX/4（allreduce 为 no-op，无池限制）。
+/// 所有 rank 的 pool/tp 相同 → 同一 n_max → 分块序列一致。
+std::size_t tp_allreduce_max_floats(const RankRuntime& rt);
+
 }  // namespace pt10::parallel

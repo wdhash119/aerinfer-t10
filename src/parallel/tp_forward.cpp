@@ -5,7 +5,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <string>
+
+#include "exchange_internal.hpp"  // detail::kFlagRegionBytes（池头 flags 区大小）
 
 namespace pt10::parallel {
 namespace {
@@ -368,5 +371,39 @@ void tp_allgather_rows(const RankRuntime& rt, const DeviceBuffer& local, DeviceB
 }
 
 bool tp_allreduce_is_oneshot(std::size_t bytes) noexcept { return bytes <= kTpOneShotMaxBytes; }
+
+std::size_t tp_allreduce_max_floats(const RankRuntime& rt) {
+  const RankRuntime::Options& o = rt.options();
+  const std::size_t tp = o.topology.tp;
+  if (tp <= 1) return static_cast<std::size_t>(-1) / 4;
+  const std::size_t pool = o.exchange_pool_bytes;
+  constexpr std::size_t kFlag = detail::kFlagRegionBytes;
+  static_assert(kFlag == 4096, "exchange pool flag region changed; re-check capacity formula");
+  const std::size_t data = pool > kFlag ? pool - kFlag : 0;
+  // Auto 阈值（字节）：默认 16 KiB；PT10_TP_AR_ONESHOT_MAX 可覆盖（0 = 全走 push+reduce）。
+  std::size_t oneshot_max_bytes = kTpOneShotMaxBytes;
+  if (const char* v = std::getenv("PT10_TP_AR_ONESHOT_MAX")) {
+    const long long parsed = std::strtoll(v, nullptr, 10);
+    if (parsed >= 0) oneshot_max_bytes = static_cast<std::size_t>(parsed);
+  }
+  const std::size_t t_floats = oneshot_max_bytes / sizeof(float);
+
+  // one-shot: need = 4*tp*(4n) = 16*tp*n 字节。
+  const std::size_t oneshot_n_raw = data / (16u * tp);
+  const std::size_t oneshot_cap = oneshot_n_raw < t_floats ? oneshot_n_raw : t_floats;
+  // push+reduce: chunk = align4(ceil(n/tp))，need = 16*tp*chunk 字节。
+  const std::size_t chunk_max = (data / (16u * tp)) & ~static_cast<std::size_t>(3u);
+  const std::size_t pushreduce_cap = chunk_max * tp;
+
+  switch (o.collectives) {
+    case Collectives::PeerWriteOneShot: return oneshot_cap;
+    case Collectives::PushReduce: return pushreduce_cap;
+    case Collectives::HostStaging: return pool / 8u;  // host slot = pool/2 字节 = pool/8 float
+    case Collectives::Auto: break;
+  }
+  std::size_t cap = oneshot_cap;
+  if (pushreduce_cap > t_floats && pushreduce_cap > cap) cap = pushreduce_cap;
+  return cap;
+}
 
 }  // namespace pt10::parallel

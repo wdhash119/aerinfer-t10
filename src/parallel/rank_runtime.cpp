@@ -32,6 +32,8 @@ namespace pt10::parallel {
 namespace {
 
 // One-shot 阈值：<= 16 KiB 走 one-shot，大消息走 push+reduce 两趟（契约四）。
+// M13-TP4X：Auto 阈值可被 PT10_TP_AR_ONESHOT_MAX（字节）覆盖，仅用于调优实验；默认 16 KiB
+// 不变（= kOneShotMaxBytes），所有 rank 需设同一值（同其它 env）。0 = 全走 push+reduce。
 constexpr std::size_t kOneShotMaxBytes = 16u << 10;
 constexpr std::size_t kHostHdrBytes = 4096;
 
@@ -374,6 +376,7 @@ class RankRuntime::Impl {
   detail::OpenedPeers peers;
   bool host_mode = false;        // true = HostStaging（shm）
   Collectives requested = Collectives::Auto;
+  std::size_t oneshot_max_bytes = kOneShotMaxBytes;  // Auto 阈值（PT10_TP_AR_ONESHOT_MAX 可覆盖）
 
   // HostStaging（POSIX shm）
   void* shm_base = nullptr;
@@ -691,6 +694,12 @@ std::unique_ptr<RankRuntime> RankRuntime::bootstrap(const Options& opts, DeviceA
   // 6) 计时开关（环境变量）
   detail::timing_enable(std::getenv("PT10_TP_TIMING") != nullptr &&
                         std::string(std::getenv("PT10_TP_TIMING")) != "0");
+  // 6b) M13-TP4X：Auto one-shot 阈值覆盖（字节；未设/非法 → 默认 kOneShotMaxBytes）
+  if (const char* v = std::getenv("PT10_TP_AR_ONESHOT_MAX")) {
+    char* end = nullptr;
+    const long long parsed = std::strtoll(v, &end, 10);
+    if (end != v && parsed >= 0) impl->oneshot_max_bytes = static_cast<std::size_t>(parsed);
+  }
 
   auto rt = std::unique_ptr<RankRuntime>(new RankRuntime());
   rt->impl_ = std::move(impl);
@@ -762,7 +771,7 @@ void RankRuntime::allreduce_sum(DeviceBuffer& local) const {
   switch (mode) {
     case Collectives::PeerWriteOneShot: one_shot = true; break;
     case Collectives::PushReduce: one_shot = false; break;
-    case Collectives::Auto: one_shot = bytes <= kOneShotMaxBytes; break;
+    case Collectives::Auto: one_shot = bytes <= m.oneshot_max_bytes; break;
     case Collectives::HostStaging: break;  // 已在 host_mode 分支处理
   }
 

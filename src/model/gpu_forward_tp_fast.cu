@@ -3338,10 +3338,15 @@ void TpFastForward::moe_step(const float* xn, float* out) {
 }
 
 // M8-3：整块 partial_out[ntok*hidden] 的分块 allreduce。RankRuntime 的 allreduce 需要
-// 交换池容纳 4*tp*chunk 字节（one-shot 为 4*tp*bytes）；长 ntok 时单次整块会超出
-// 测试/Engine 当前 32 MiB 交换池，因此按 options().exchange_pool_bytes 保守分块，所有
-// rank 用相同参数（ntok/hidden/tp/pool 一致）得到相同的分块序列，不死锁。单小块
-// （如真实 3-token 强制批量 24 KiB）仍为 1 次调用。
+// 交换池容纳真实 need：one-shot = 4*tp*bytes，push+reduce = 4*tp*align4(ceil(n/tp))*4
+// （≈16n 字节，与 tp 无关，双缓冲两 parity 已计入）；长 ntok 时单次整块会超出测试/Engine
+// 当前 32 MiB 交换池，因此按并行层查询的真实容量分块（tp_forward.hpp
+// tp_allreduce_max_floats），所有 rank 用相同参数（ntok/hidden/tp/pool 一致）得到相同的
+// 分块序列，不死锁。
+// M13-TP4X：旧公式 (pool/(8*tp))/4 对 pushreduce 过度保守（TP4 1 MiB、TP2 2 MiB 上限
+// → TP4 把每层 [2056,2048] 拆 17 块、TP2 拆 9 块），改为真实容量后 TP4/TP2 均为 3 块
+// （n_max = tp*floor4((pool−kFlagRegionBytes)/(16*tp)) = 2,096,896 floats @32 MiB）。
+// 分块只改变集合调用的分块/轮数，跨 rank 求和顺序仍固定为 rank0..R-1 升序（逐位不变）。
 void TpFastForward::ensure_batch_buffers() {
   if (batch_ready_) return;
   batch_ready_ = true;
@@ -3365,10 +3370,8 @@ void TpFastForward::ensure_batch_buffers() {
 
 void TpFastForward::allreduce_batch(float* buf, std::size_t n_floats) {
   if (n_floats == 0) return;
-  const std::size_t tp = tp_.tp() > 0 ? tp_.tp() : 1u;
-  const std::size_t pool = rt_.options().exchange_pool_bytes;
-  // 每块保证 4*tp*chunk_bytes <= pool/2（chunk 取 4 float 的倍数）。
-  std::size_t max_floats = (pool / (8u * tp)) / sizeof(float);
+  // M13-TP4X：按 RankRuntime 真实容量分块（见上方注释）；对齐到 4 float 保持 16B 对齐。
+  std::size_t max_floats = parallel::tp_allreduce_max_floats(rt_);
   max_floats = (max_floats / 4u) * 4u;
   if (max_floats < 4u) max_floats = 4u;
   std::size_t off = 0;
