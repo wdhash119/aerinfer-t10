@@ -551,6 +551,23 @@ class ReferenceEngine final : public Engine {
                   "engine: dry_run instance cannot generate (no forward backend)",
                   profile_.model_name);
     }
+    // M12-3（F2 防线）：lmhead_prune_sm75 的 opt-in 稀疏输出（PT10_GPU_LMHEAD_PRUNE=1 且非
+    // VERIFY）只产出贪心 argmax（logits_ 仅 picked=1.0f），不是真实 logits。model API 不
+    // 接收采样参数，这里在 engine 入口用调用方 params 明确拒绝非贪心请求（temperature>0），
+    // 避免 env 误设时 softmax 在稀疏 logits 上退化成近均匀采样；VERIFY=1 保留全量 logits，
+    // 不受此限。
+    {
+      const char* prune_env = std::getenv("PT10_GPU_LMHEAD_PRUNE");
+      const char* verify_env = std::getenv("PT10_GPU_LMHEAD_PRUNE_VERIFY");
+      const bool prune_on = prune_env != nullptr && prune_env[0] == '1';
+      const bool verify_on = verify_env != nullptr && verify_env[0] == '1';
+      if (prune_on && !verify_on && !params.greedy()) {
+        throw Error(Error::Code::Unsupported,
+                    "engine: PT10_GPU_LMHEAD_PRUNE=1 emits greedy-only sparse logits; "
+                    "non-greedy SamplingParams (temperature>0) rejected",
+                    profile_.model_name);
+      }
+    }
     const auto t_start = Clock::now();
     Usage usage;
     RequestTelemetry tel;

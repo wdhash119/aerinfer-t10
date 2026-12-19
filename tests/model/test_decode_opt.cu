@@ -321,13 +321,26 @@ int main() {
 
   std::printf("[decode_opt] 1a') HC Q8 single-token invalid geometry throws\n");
   {
-    try {
-      pt10::kernels::gpu_hc_read_q8_with_scratch(
-          nullptr, nullptr, nullptr, nullptr, nullptr, 4, 100, 48, 1.0f, 1e-5f, nullptr,
-          nullptr, nullptr, nullptr, nullptr);
-      CHECK(false, "expected InvalidArgument for lowrank=48 (not multiple of 32)");
-    } catch (const Error& e) {
-      CHECK(e.code() == Error::Code::InvalidArgument, "unexpected error code");
+    struct BadGeom {
+      long long streams, hidden, lowrank;
+      const char* why;
+    };
+    const BadGeom bads[] = {
+        {4, 64, 48, "lowrank=48 not multiple of 32 (width=256 aligned)"},
+        {4, 33, 64, "width=132 not multiple of 32 (lowrank=64 aligned)"},
+        {4, 100, 48, "width=400 and lowrank=48 both unaligned"},
+        {4, 64, 0, "lowrank=0 invalid geometry"},
+        {0, 64, 32, "streams=0 invalid geometry"},
+    };
+    for (const BadGeom& b : bads) {
+      try {
+        pt10::kernels::gpu_hc_read_q8_with_scratch(
+            nullptr, nullptr, nullptr, nullptr, nullptr, b.streams, b.hidden, b.lowrank, 1.0f,
+            1e-5f, nullptr, nullptr, nullptr, nullptr, nullptr);
+        CHECK(false, "expected InvalidArgument: %s", b.why);
+      } catch (const Error& e) {
+        CHECK(e.code() == Error::Code::InvalidArgument, "unexpected error code: %s", b.why);
+      }
     }
   }
 

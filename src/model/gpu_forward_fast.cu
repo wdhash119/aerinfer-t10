@@ -1419,7 +1419,9 @@ class MoeExpertUploader {
 //   * PT10_GPU_LMHEAD_PRUNE=1（默认不设）：lm_head 不再跑全量 gemv_quant；picks 的 token
 //     写回 logits_ 时仅置该位置 1.0f、其余为 0.0f（供 host sampler 的 argmax 取到该 token），
 //     last_hidden 仍按旧路径 D2H。注意此模式下 logits_ 不再是真实 logits（不能用于
-//     temperature>0 / top-k / 概率）；dump 也不能与黄金 logits 对拍。
+//     temperature>0 / top-k / 概率）；dump 也不能与黄金 logits 对拍。engine 入口已在
+//     generate() 对「PRUNE 开、非 VERIFY、!params.greedy()」显式抛 Unsupported（F2 防线）；
+//     直接调用 model API 的调用方自行保证贪心语义。
 //   * PT10_GPU_LMHEAD_PRUNE_VERIFY=1 与 PRUNE 同时设：仍跑全量 gemv_quant 并输出完整
 //     logits（dump 保持黄金），只用 prune 结果与全量 argmax 逐位对账并打印日志，用于真
 //     实 bundle 的等价性验证与耗时对比。
@@ -1499,6 +1501,7 @@ bool lmhead_prune_try_pick(const HostWeight& h, const WeightTable* table, int de
       if (dp != nullptr) cudaFree(dp);
       if (dh != nullptr) cudaFree(dh);
       if (dq != nullptr) cudaFree(dq);
+      kernels::lmhead_prune_sm75_destroy(&rt.st);  // init 内部已 destroy 时为 no-op，防御式清理
       rt.table = table;
       rt.data = h.data;
       rt.n_bytes = h.n_bytes;
@@ -1821,7 +1824,7 @@ class FastForward {
   bool moe_batch_on_ = false;
   bool decode_async_ = true;  ///< M11-5：decode moe_step 专家异步预取（PT10_MOE_DECODE_ASYNC=0 关闭）
   bool hc_q8_direct_ = true;  ///< M12-3：HC Q8_0 权重直读（PT10_HC_Q8_DIRECT=0 退回 F32 展开路径）
-  float* hc8_scr_up_ = nullptr;            ///< prefill 批处理临时 F32 scratch（本 forward 复用）
+  float* hc8_scr_up_ = nullptr;            ///< prefill 批处理临时 F32 scratch（整次 forward 复用；ppool_）
   float* hc8_scr_di_ = nullptr;
   std::size_t hc8_scr_up_n_ = 0;           ///< scratch 容量（float 个数）
   std::size_t hc8_scr_di_n_ = 0;
@@ -3847,15 +3850,19 @@ void FastForward::run_layer(std::uint32_t l) {
   const bool hc_q8_f = hc_up_q8[1] != nullptr;
   // prefill 批处理用：把某侧 Q8 权重 dequant_row 到本 forward 内复用的 F32 scratch（逐层
   // 覆写，故只占一份 33.8 MB 而不持久驻留 1.35 GB；与旧 F32 展开缓存逐位同值）。
+  // 必须从 ppool_ 分配：生命周期=整次 forward（随 FastForward 析构释放）；lpool_ 每层
+  // run_layer 开头会 reset()，若从其分配并缓存成员指针，第 2 层起会把已被本层其它张量
+  // 复用的旧地址交给 dequant_row 覆写（PT10_GPU_LAYER_CACHE_MB=0 等 load 用量大的配置下
+  // 直接破坏本层缓冲 → NaN）。
   auto prep_hc_q8_scratch = [&](int side) {
     const std::size_t n_up = static_cast<std::size_t>(width) * lowrank;
     const std::size_t n_di = static_cast<std::size_t>(lowrank + streams) * width;
     if (hc8_scr_up_ == nullptr || hc8_scr_up_n_ < n_up) {
-      hc8_scr_up_ = static_cast<float*>(lpool_.alloc(n_up * sizeof(float), "hc_q8_scratch_up"));
+      hc8_scr_up_ = static_cast<float*>(ppool_.alloc(n_up * sizeof(float), "hc_q8_scratch_up"));
       hc8_scr_up_n_ = n_up;
     }
     if (hc8_scr_di_ == nullptr || hc8_scr_di_n_ < n_di) {
-      hc8_scr_di_ = static_cast<float*>(lpool_.alloc(n_di * sizeof(float), "hc_q8_scratch_di"));
+      hc8_scr_di_ = static_cast<float*>(ppool_.alloc(n_di * sizeof(float), "hc_q8_scratch_di"));
       hc8_scr_di_n_ = n_di;
     }
     kernels::dequant_row(hc_up_q8[side], DType::Q8_0, static_cast<std::int64_t>(n_up),

@@ -1076,17 +1076,10 @@ __global__ void hc_write_kernel(float* __restrict__ stack, const float* __restri
 // 累加顺序（线程槽位 tid=lane+32k 递增、块序递增）与旧核逐项相同；归约沿用同一
 // 256 路树。Q8_0 行布局：每行 cols/32 个 BlockQ8_0（34B/块，fp16 d + 32×int8）。
 // 注：prefill 批处理路径（hc_lo_inject_fused_kernel / hc_gate_mixed_fused_kernel）实测受
-// shared 带宽限制（64B/cycle/SM，权重读共享），Q8 酷写到 shared 不能降时反而 +~0.7%；
-// 因此批处理仍在 gpu_forward_fast 侧每层 dequant_row 到临时 F32 scratch 后走旧 M11-3 核，
-// 同样不再持久驻留 1.35GB F32 展开权重。
+// shared 带宽限制（64B/cycle/SM，权重读共享），Q8 解码写 shared 不减时反而 +~0.7%；
+// 因此批处理仍在 gpu_forward_fast 侧每层 dequant_row 到临时 F32 scratch（ppool_，整次
+// forward 生命周期）后走旧 M11-3 核，同样不再持久驻留 1.35GB F32 展开权重。
 // ---------------------------------------------------------------------------
-
-/// 单个 Q8_0 元素的解码值（i = 行内元素下标；要求 cols 为 32 的倍数）。
-__device__ __forceinline__ float hc_q8_0_elem(const uint8_t* __restrict__ row, long long i) {
-  const BlockQ8_0* blk = reinterpret_cast<const BlockQ8_0*>(row) + (i >> 5);
-  const float d = pt10_half_to_float(blk->d);
-  return __fmul_rn(d, (float)blk->qs[i & 31]);
-}
 
 /// 单 token：lo + inject 融合（blockIdx.x < lowrank 产 lo 行；否则产 inject 行）。
 /// 每 block 256 线程，线程 tid 的顺序累加槽位 i = tid + 256k 与旧 hc_lo_kernel /
