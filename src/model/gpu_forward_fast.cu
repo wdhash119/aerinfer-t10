@@ -209,6 +209,84 @@ struct DevWeight {
   bool valid() const noexcept { return raw != nullptr || f32 != nullptr; }
 };
 
+// ---------------------------------------------------------------------------
+// M13-TrackB（T-25，worker-trackb）：两个默认关闭的 opt-in 开关（严格隔离 Track A）：
+//   PT10_MMVQ=1     decode m=1 量化 GEMV 走 DP4A mmvq（共享激活处只量化一次）；
+//                   有损（激活 Q8_1 量化），默认关时全部原函数逐字节不变。
+//   PT10_TC_GEMM=1  prefill 批量 Q8_0 GEMM（m>=128）走 sm_75 IMMA；有损。
+// 设备暂存缓冲进程级惰性分配（按当前 device 校验；xq 很小，TC 工作区最大 ~10MB 级）。
+// ---------------------------------------------------------------------------
+bool trackb_flag_on(const char* name) {
+  const char* e = std::getenv(name);
+  return e != nullptr && e[0] == '1' && e[1] == '\0';
+}
+
+struct TrackBBuf {
+  void* p = nullptr;
+  std::size_t cap = 0;
+  int dev = -1;
+};
+
+void* trackb_buf(TrackBBuf& b, std::size_t bytes, const char* what) {
+  int dev = 0;
+  ck(cudaGetDevice(&dev), what);
+  if (b.p != nullptr && (b.dev != dev || b.cap < bytes)) {
+    cudaFree(b.p);
+    b.p = nullptr;
+    b.cap = 0;
+    b.dev = -1;
+  }
+  if (b.p == nullptr) {
+    const std::size_t alloc_bytes = bytes < 4096 ? 4096 : bytes;
+    ck(cudaMalloc(&b.p, alloc_bytes), what);
+    b.cap = alloc_bytes;
+    b.dev = dev;
+  }
+  return b.p;
+}
+
+TrackBBuf g_tb_mmvq_xq;
+TrackBBuf g_tb_tc_xq;
+bool g_tb_mmvq_on = false;
+bool g_tb_tc_on = false;
+bool g_tb_tc_dual = true;  // PT10_TC_GEMM_MODE=single 时退单级 Q8_1（实验/微基准）
+constexpr std::int64_t kTrackBTcMinM = 128;
+
+bool trackb_mmvq_dtype_ok(DType dt) {
+  switch (dt) {
+    case DType::Q8_0:
+    case DType::Q4_0:
+    case DType::Q4_K:
+    case DType::Q5_K:
+    case DType::Q6_K:
+    case DType::IQ4_NL:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool trackb_mmvq_w_ok(const DevWeight& w, std::int64_t x_cols) {
+  if (!g_tb_mmvq_on || w.raw == nullptr) return false;
+  if (static_cast<std::int64_t>(w.cols) != x_cols) return false;
+  if (!trackb_mmvq_dtype_ok(w.dtype)) return false;
+  const std::int64_t be = kernels::gemv_block_elements(w.dtype);
+  if (be == 0 || w.cols == 0 || w.cols % 32 != 0 || w.cols % (std::uint64_t)be != 0) return false;
+  return true;
+}
+
+const void* trackb_mmvq_prepare(const float* x, std::int64_t cols) {
+  const std::size_t need = kernels::mmvq_xq_bytes(cols);
+  void* buf = trackb_buf(g_tb_mmvq_xq, need, "trackb mmvq xq");
+  kernels::mmvq_quantize_x(x, buf, cols, nullptr);
+  return buf;
+}
+
+void trackb_gemv_dev_xq(const DevWeight& w, const void* xq, float* y) {
+  kernels::mmvq(w.raw, w.dtype, static_cast<std::int64_t>(w.rows),
+                static_cast<std::int64_t>(w.cols), xq, 1, y, nullptr);
+}
+
 void gemv_dev(const DevWeight& w, const float* x, float* y) {
   if (w.raw != nullptr) {
     kernels::gemv_quant(w.raw, w.dtype, static_cast<std::int64_t>(w.rows),
@@ -225,6 +303,22 @@ void gemv_dev(const DevWeight& w, const float* x, float* y) {
 /// gpu_gemv_quant_multi，F32 权重走 gpu_gemv_f32_multi（两者均与逐 token 结果逐位一致，
 /// 见 src/kernels/gpu_ops.hpp 的 M8-1 契约）。m >= 0（0 为 no-op）。
 void gemv_dev_multi(const DevWeight& w, const float* x, std::int64_t m, float* y) {
+  if (g_tb_tc_on && w.raw != nullptr && w.dtype == DType::Q8_0 && m >= kTrackBTcMinM &&
+      w.rows > 0 && w.cols > 0 && w.cols % 32 == 0) {
+    if (g_tb_tc_dual) {
+      const std::size_t need =
+          kernels::tc_q8_gemm_xq_bytes_dual(static_cast<std::int64_t>(w.cols), m);
+      void* buf = trackb_buf(g_tb_tc_xq, need, "trackb tc xq");
+      kernels::tc_q8_gemm_q8_0_dual(w.raw, static_cast<std::int64_t>(w.rows),
+                                    static_cast<std::int64_t>(w.cols), x, buf, m, y, nullptr);
+    } else {
+      const std::size_t need = kernels::tc_q8_gemm_xq_bytes(static_cast<std::int64_t>(w.cols), m);
+      void* buf = trackb_buf(g_tb_tc_xq, need, "trackb tc xq");
+      kernels::tc_q8_gemm_q8_0(w.raw, static_cast<std::int64_t>(w.rows),
+                               static_cast<std::int64_t>(w.cols), x, buf, m, y, nullptr);
+    }
+    return;
+  }
   if (w.raw != nullptr) {
     kernels::gpu_gemv_quant_multi(w.raw, w.dtype, static_cast<std::int64_t>(w.rows),
                                   static_cast<std::int64_t>(w.cols), x, m, y, nullptr);
@@ -2243,6 +2337,20 @@ void FastForward::slice_gemv_multi(const RawExps& r, const void* dslice, const f
   }
 }
 
+bool trackb_mmvq_slice_ok(const RawExps& r, std::int64_t x_cols) {
+  if (!g_tb_mmvq_on) return false;
+  if (static_cast<std::int64_t>(r.cols) != x_cols) return false;
+  if (!trackb_mmvq_dtype_ok(r.dtype)) return false;
+  const std::int64_t be = kernels::gemv_block_elements(r.dtype);
+  if (be == 0 || r.cols == 0 || r.cols % 32 != 0 || r.cols % (std::uint64_t)be != 0) return false;
+  return true;
+}
+
+void trackb_slice_gemv_xq(const RawExps& r, const void* dslice, const void* xq, float* y) {
+  kernels::mmvq(dslice, r.dtype, static_cast<std::int64_t>(r.rows_per_expert),
+                static_cast<std::int64_t>(r.cols), xq, 1, y, nullptr);
+}
+
 // ---- M8-2（T-37）：MoE/FFN 预填批处理 ----
 //
 // 重排（仅当 moe_batch_on_ 时启用；HC/attention/GDN/PLE 仍逐 token 顺序执行）：
@@ -3618,12 +3726,27 @@ void FastForward::gdn_step(const float* xn, float* out) {
   const std::uint32_t k_heads = g_.gdn_k_heads;
   const std::uint32_t hd_k = g_.gdn_hd_k;
   const std::uint32_t hd_v = g_.gdn_hd_v;
-  gemv_dev(w.qkvz, xn, w.qkvz_out);
+  // Track B（PT10_MMVQ=1）：qkvz/beta_alpha 共享 xn 的 Q8_1 量化（未开启/几何不符走旧逐位路径）。
+  const void* xq_xn = nullptr;
+  const std::int64_t xq_cols = static_cast<std::int64_t>(w.qkvz.cols);
+  if (g_tb_mmvq_on && trackb_mmvq_w_ok(w.qkvz, xq_cols) &&
+      trackb_mmvq_w_ok(w.beta_alpha, xq_cols)) {
+    xq_xn = trackb_mmvq_prepare(xn, xq_cols);
+  }
+  if (xq_xn && trackb_mmvq_w_ok(w.qkvz, xq_cols)) {
+    trackb_gemv_dev_xq(w.qkvz, xq_xn, w.qkvz_out);
+  } else {
+    gemv_dev(w.qkvz, xn, w.qkvz_out);
+  }
   // conv1d（device 驻留 history）：y[c] = silu(b + Σ_j w[c,j] * hist/cur[c])。
   glue::gdn_conv1d_silu(w.qkvz_out, sd_.conv_hist, w.conv_w, w.conv_b, conv_ch, K, w.conv_out,
                         nullptr);
   glue::gdn_hist_shift(sd_.conv_hist, w.qkvz_out, conv_ch, K, nullptr);
-  gemv_dev(w.beta_alpha, xn, w.ba);
+  if (xq_xn && trackb_mmvq_w_ok(w.beta_alpha, xq_cols)) {
+    trackb_gemv_dev_xq(w.beta_alpha, xq_xn, w.ba);
+  } else {
+    gemv_dev(w.beta_alpha, xn, w.ba);
+  }
   kernels::gpu_gdn_gate(w.ba, w.a_log, w.dt_bias, v_heads, w.alpha, w.beta, nullptr);
   // q/k 每头 L2 norm（conv_out 前 kd 为 q、接 kd 为 k）：CPU 参考对每个 v-head 用 hk=hv/group
   // 重复同一 k-head 的归一化，结果等价于对 k_heads 各算一次。
@@ -3648,15 +3771,27 @@ void FastForward::full_attn_step(std::uint32_t pos, const float* xn, float* out)
   const std::uint32_t n_pos = pos + 1;
   const std::int64_t ipos = static_cast<std::int64_t>(pos);
 
-  gemv_dev(w.attn_q, xn, w.qgate);
+  // Track B（PT10_MMVQ=1）：q/k/v 共享 xn 的 Q8_1 量化；三者任一几何不符则整组走旧路径。
+  const void* xq_xn = nullptr;
+  const std::int64_t xq_cols = static_cast<std::int64_t>(w.attn_q.cols);
+  if (g_tb_mmvq_on && w.attn_q.rows >= 256 && w.attn_k.rows >= 256 &&
+      w.attn_v.rows >= 256 &&
+      trackb_mmvq_w_ok(w.attn_q, xq_cols) && trackb_mmvq_w_ok(w.attn_k, xq_cols) &&
+      trackb_mmvq_w_ok(w.attn_v, xq_cols)) {
+    xq_xn = trackb_mmvq_prepare(xn, xq_cols);
+  }
+  if (xq_xn) trackb_gemv_dev_xq(w.attn_q, xq_xn, w.qgate);
+  else gemv_dev(w.attn_q, xn, w.qgate);
   // K：投影直接落到 KV cache 当前槽 → rmsnorm + partial RoPE（原地，均安全）。
   float* k_slot = sd_.keys + static_cast<std::size_t>(pos) * kv_dim;
-  gemv_dev(w.attn_k, xn, k_slot);
+  if (xq_xn) trackb_gemv_dev_xq(w.attn_k, xq_xn, k_slot);
+  else gemv_dev(w.attn_k, xn, k_slot);
   kernels::gpu_rmsnorm(k_slot, w.k_norm, n_kv_heads, hd, g_.eps, k_slot, nullptr);
   kernels::gpu_rope_partial_neox(nullptr, k_slot, 0, n_kv_heads, hd, g_.rotary_dim, g_.rope_theta,
                                  ipos, nullptr);
   // V：投影直接落到 KV cache 当前槽（不归一无旋转）。
-  gemv_dev(w.attn_v, xn, sd_.values + static_cast<std::size_t>(pos) * kv_dim);
+  if (xq_xn) trackb_gemv_dev_xq(w.attn_v, xq_xn, sd_.values + static_cast<std::size_t>(pos) * kv_dim);
+  else gemv_dev(w.attn_v, xn, sd_.values + static_cast<std::size_t>(pos) * kv_dim);
 
   if (g_.indexer) {
     const std::uint32_t idx_heads = g_.idx_heads;
@@ -4119,6 +4254,11 @@ void FastForward::moe_step(const float* xn, float* out) {
   ++old_route_syncs_;
 
   glue::zero_fill(out, hidden);
+  // Track B（PT10_MMVQ=1）：shared/routed 的 gate/up 共享 xn，层内只量化一次（down 保持旧路径）。
+  const void* xq_xn = nullptr;
+  if (g_tb_mmvq_on && hidden >= 32 && (hidden % 32 == 0)) {
+    xq_xn = trackb_mmvq_prepare(xn, static_cast<std::int64_t>(hidden));
+  }
   // M11-5：decode 专家异步预取。最终加序保持与旧路径逐位一致：routed 槽位 i=0..top_k-1
   // 依次 add_scaled_dev(out, y_e, w_i)，再 add_scaled_dev(out, sh, sgate)。shared expert 在
   // 首批专家 DMA 入队后先算到 m.sh（独立缓冲，不参与 routed 累加顺序），隐藏首批冷启 DMA。
@@ -4126,8 +4266,16 @@ void FastForward::moe_step(const float* xn, float* out) {
     if (!m.has_shared) return;
     gemv_dev(m.shared_router, xn, m.sscore);
     kernels::gpu_sigmoid(m.sscore, m.sgate, 1, nullptr);
-    gemv_dev(m.s_gate, xn, m.sg);
-    gemv_dev(m.s_up, xn, m.su);
+    if (xq_xn && trackb_mmvq_w_ok(m.s_gate, static_cast<std::int64_t>(hidden))) {
+      trackb_gemv_dev_xq(m.s_gate, xq_xn, m.sg);
+    } else {
+      gemv_dev(m.s_gate, xn, m.sg);
+    }
+    if (xq_xn && trackb_mmvq_w_ok(m.s_up, static_cast<std::int64_t>(hidden))) {
+      trackb_gemv_dev_xq(m.s_up, xq_xn, m.su);
+    } else {
+      gemv_dev(m.s_up, xn, m.su);
+    }
     glue::silu_mul(m.sg, m.su, m.sp, m.sw, nullptr);
     gemv_dev(m.s_down, m.sp, m.sh);
   };
@@ -4185,8 +4333,16 @@ void FastForward::moe_step(const float* xn, float* out) {
         if (has_ev[k]) uploader_.wait_on_main(k % MoeExpertUploader::kDoneRing);
         const DecPtrs cur = ptrs[k];
         const std::uint32_t i = active[k].i;
-        slice_gemv(m.gate_exps, cur.g, xn, m.g);
-        slice_gemv(m.up_exps, cur.u, xn, m.u);
+        if (xq_xn && trackb_mmvq_slice_ok(m.gate_exps, static_cast<std::int64_t>(hidden))) {
+          trackb_slice_gemv_xq(m.gate_exps, cur.g, xq_xn, m.g);
+        } else {
+          slice_gemv(m.gate_exps, cur.g, xn, m.g);
+        }
+        if (xq_xn && trackb_mmvq_slice_ok(m.up_exps, static_cast<std::int64_t>(hidden))) {
+          trackb_slice_gemv_xq(m.up_exps, cur.u, xq_xn, m.u);
+        } else {
+          slice_gemv(m.up_exps, cur.u, xn, m.u);
+        }
         glue::silu_mul(m.g, m.u, m.prod, m.exp_w, nullptr);
         slice_gemv(m.down_exps, cur.d, m.prod, m.y_e);
         glue::add_scaled_dev(out, m.y_e, m.d_weight + i, hidden, nullptr);
@@ -4210,8 +4366,16 @@ void FastForward::moe_step(const float* xn, float* out) {
       const void* dg = expert_slice(m.gate_exps, ue, m.cache_gate, "exp_gate");
       const void* du = expert_slice(m.up_exps, ue, m.cache_up, "exp_up");
       const void* dd = expert_slice(m.down_exps, ue, m.cache_down, "exp_down");
-      slice_gemv(m.gate_exps, dg, xn, m.g);
-      slice_gemv(m.up_exps, du, xn, m.u);
+      if (xq_xn && trackb_mmvq_slice_ok(m.gate_exps, static_cast<std::int64_t>(hidden))) {
+        trackb_slice_gemv_xq(m.gate_exps, dg, xq_xn, m.g);
+      } else {
+        slice_gemv(m.gate_exps, dg, xn, m.g);
+      }
+      if (xq_xn && trackb_mmvq_slice_ok(m.up_exps, static_cast<std::int64_t>(hidden))) {
+        trackb_slice_gemv_xq(m.up_exps, du, xq_xn, m.u);
+      } else {
+        slice_gemv(m.up_exps, du, xn, m.u);
+      }
       glue::silu_mul(m.g, m.u, m.prod, m.exp_w, nullptr);
       slice_gemv(m.down_exps, dd, m.prod, m.y_e);
       glue::add_scaled_dev(out, m.y_e, m.d_weight + i, hidden, nullptr);
@@ -4249,8 +4413,19 @@ void FastForward::load_dense(std::uint32_t l) {
 
 void FastForward::dense_step(const float* xn, float* out) {
   DenseW& d = dense_;
-  gemv_dev(d.gate, xn, d.g);
-  gemv_dev(d.up, xn, d.u);
+  const void* xq_xn = nullptr;
+  const std::int64_t xq_cols = static_cast<std::int64_t>(d.gate.cols);
+  if (g_tb_mmvq_on && trackb_mmvq_w_ok(d.gate, xq_cols) &&
+      trackb_mmvq_w_ok(d.up, xq_cols)) {
+    xq_xn = trackb_mmvq_prepare(xn, xq_cols);
+  }
+  if (xq_xn) {
+    trackb_gemv_dev_xq(d.gate, xq_xn, d.g);
+    trackb_gemv_dev_xq(d.up, xq_xn, d.u);
+  } else {
+    gemv_dev(d.gate, xn, d.g);
+    gemv_dev(d.up, xn, d.u);
+  }
   glue::silu_mul(d.g, d.u, d.prod, d.width, nullptr);
   gemv_dev(d.down, d.prod, out);
 }
@@ -4637,6 +4812,13 @@ void FastForward::run() {
                     "gpu_model: PT10_GPU_EXPERT_CACHE_MB exceeds device memory budget", detail);
       }
     }
+  }
+  // M13-TrackB：两个默认关闭的 opt-in 开关（仅精确 "1" 开启）。
+  g_tb_mmvq_on = trackb_flag_on("PT10_MMVQ");
+  g_tb_tc_on = trackb_flag_on("PT10_TC_GEMM");
+  {
+    const char* md = std::getenv("PT10_TC_GEMM_MODE");
+    g_tb_tc_dual = !(md != nullptr && std::strcmp(md, "single") == 0);
   }
   // M11-5：decode moe_step 异步专家上传开关（默认开；仅 "0" 关闭，回退旧同步路径）。
   {

@@ -45,6 +45,12 @@ __device__ __forceinline__ uint16_t ld_u16(const void* p) {
 
 __device__ __forceinline__ float half_at(const void* p) { return pt10_half_to_float(ld_u16(p)); }
 
+// 通用地址（global/shared 均可）读 half：fused 路径的 Q8_1 块在共享内存，不能用 __ldg（只对
+// global 地址合法；对共享地址会走 global 路径读到 0x0）。fp16→fp32 逐位同 half_at。
+__device__ __forceinline__ float half_at_generic(const void* p) {
+  return pt10_half_to_float(*reinterpret_cast<const uint16_t*>(p));
+}
+
 __device__ __forceinline__ uint32_t ld_u32_aligned(const void* p) {
   return __ldg(reinterpret_cast<const uint32_t*>(p));
 }
@@ -113,7 +119,7 @@ __device__ __forceinline__ void mmvq_row_q8_0(const void* __restrict__ wrow, con
 #pragma unroll
     for (int t = 0; t < M; ++t) {
       const BlockQ8_1* xb = xq + (long long)t * nb + b;
-      const float xd = half_at(&xb->d);
+      const float xd = half_at_generic(&xb->d);
       const int x0 = *reinterpret_cast<const int*>(xb->qs + sub * 8);
       const int x1 = *reinterpret_cast<const int*>(xb->qs + sub * 8 + 4);
       const int d0 = __dp4a((int)w0, x0, 0);
@@ -143,7 +149,7 @@ __device__ __forceinline__ void mmvq_row_q4_0(const void* __restrict__ wrow, con
 #pragma unroll
     for (int t = 0; t < M; ++t) {
       const BlockQ8_1* xb = xq + (long long)t * nb + b;
-      const float xd = half_at(&xb->d);
+      const float xd = half_at_generic(&xb->d);
       const int xl = *reinterpret_cast<const int*>(xb->qs + sub * 4);
       const int xh = *reinterpret_cast<const int*>(xb->qs + 16 + sub * 4);
       const int d = __dp4a(wlo, xl, 0) + __dp4a(whi, xh, 0);
@@ -172,7 +178,7 @@ __device__ __forceinline__ void mmvq_row_iq4_nl(const void* __restrict__ wrow, c
 #pragma unroll
     for (int t = 0; t < M; ++t) {
       const BlockQ8_1* xb = xq + (long long)t * nb + b;
-      const float xd = half_at(&xb->d);
+      const float xd = half_at_generic(&xb->d);
       const int xl = *reinterpret_cast<const int*>(xb->qs + sub * 4);
       const int xh = *reinterpret_cast<const int*>(xb->qs + 16 + sub * 4);
       const int d = __dp4a(wlo, xl, 0) + __dp4a(whi, xh, 0);
@@ -209,8 +215,8 @@ __device__ __forceinline__ void mmvq_row_q4_k(const void* __restrict__ wrow, con
 #pragma unroll
     for (int t = 0; t < M; ++t) {
       const BlockQ8_1* xb = xq + (long long)t * xnb + b_lo;
-      const float xdl = half_at(&xb->d);
-      const float xdh = half_at(&xb[1].d);
+      const float xdl = half_at_generic(&xb->d);
+      const float xdh = half_at_generic(&xb[1].d);
       const int xl = *reinterpret_cast<const int*>(xb->qs + 4 * sub);
       const int xh = *reinterpret_cast<const int*>(xb[1].qs + 4 * sub);
       const int ql = __dp4a(wlo, xl, 0);
@@ -258,8 +264,8 @@ __device__ __forceinline__ void mmvq_row_q5_k(const void* __restrict__ wrow, con
 #pragma unroll
     for (int t = 0; t < M; ++t) {
       const BlockQ8_1* xb = xq + (long long)t * xnb + b_lo;
-      const float xdl = half_at(&xb->d);
-      const float xdh = half_at(&xb[1].d);
+      const float xdl = half_at_generic(&xb->d);
+      const float xdh = half_at_generic(&xb[1].d);
       const int xl = *reinterpret_cast<const int*>(xb->qs + 4 * sub);
       const int xh = *reinterpret_cast<const int*>(xb[1].qs + 4 * sub);
       const int ql = __dp4a(wlo, xl, 0);
@@ -314,8 +320,8 @@ __device__ __forceinline__ void mmvq_row_q6_k(const void* __restrict__ wrow, con
     for (int t = 0; t < M; ++t) {
       const BlockQ8_1* xb0 = xq + (long long)t * xnb + b_lo;
       const BlockQ8_1* xb1 = xq + (long long)t * xnb + b_hi;
-      const float xdl = half_at(&xb0->d);
-      const float xdh = half_at(&xb1->d);
+      const float xdl = half_at_generic(&xb0->d);
+      const float xdh = half_at_generic(&xb1->d);
       const int xl = *reinterpret_cast<const int*>(xb0->qs + xoff);
       const int xh = *reinterpret_cast<const int*>(xb1->qs + xoff);
       acc[t] += dl * xdl * (float)__dp4a(wlo, xl, 0);
@@ -362,6 +368,103 @@ __global__ void mmvq_kernel(const void* __restrict__ w, long long w_rows, long l
   }
 }
 
+// ---------------------------------------------------------------------------
+// M13-TrackB（T-25）：fused m=1 decode DP4A 入口。一个 block（256 线程 = 8 warp，每 warp 一行）
+// 先在共享内存里把 x（fp32）量化成 Q8_1 块图（4 线程协作一个 32 值块：8 标量/线程 +
+// shfl_xor(1,2) 取 amax/sum；算术与 quantize_q8_1_kernel 逐位同口径），随后各 warp 复用
+// 共享 Q8_1 走既有 mmvq_row_*（与 mmvq(m=1, 同一 xq) 逐位一致），不产生额外量化 launch。
+// 权重 dtype 与行/列契约同 mmvq（cols 为 32 及以上块的整数倍）。
+// ---------------------------------------------------------------------------
+template <DType DT>
+__global__ __launch_bounds__(kThreads) void mmvq_fused_m1_kernel(
+    const void* __restrict__ w, long long w_rows, long long w_cols, const float* __restrict__ x,
+    float* __restrict__ y) {
+  extern __shared__ __align__(16) unsigned char smem_raw[];
+  BlockQ8_1* xq = reinterpret_cast<BlockQ8_1*>(smem_raw);
+  const long long nb = w_cols / 32;
+  const int tid = threadIdx.x;
+  for (long long b0 = 0; b0 < nb; b0 += 64) {
+    const long long b = b0 + (tid >> 2);
+    const int sub = tid & 3;
+    if (b < nb) {
+      const float* xb = x + b * 32 + sub * 8;
+      float v[8];
+      float amax = 0.0f;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        v[j] = xb[j];
+        const float av = fabsf(v[j]);
+        amax = av > amax ? av : amax;
+      }
+      amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+      amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+      const float d = amax / 127.0f;
+      const float id = amax == 0.0f ? 0.0f : 1.0f / d;
+      int q[8];
+      int sum = 0;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        int qi = (int)roundf(v[j] * id);
+        qi = qi > 127 ? 127 : (qi < -127 ? -127 : qi);
+        q[j] = qi;
+        sum += qi;
+      }
+      sum += __shfl_xor_sync(0xFFFFFFFFu, sum, 1);
+      sum += __shfl_xor_sync(0xFFFFFFFFu, sum, 2);
+      BlockQ8_1* blk = xq + b;
+      uint32_t p0 = (uint32_t)(uint8_t)(int8_t)q[0] | ((uint32_t)(uint8_t)(int8_t)q[1] << 8) |
+                    ((uint32_t)(uint8_t)(int8_t)q[2] << 16) | ((uint32_t)(uint8_t)(int8_t)q[3] << 24);
+      uint32_t p1 = (uint32_t)(uint8_t)(int8_t)q[4] | ((uint32_t)(uint8_t)(int8_t)q[5] << 8) |
+                    ((uint32_t)(uint8_t)(int8_t)q[6] << 16) | ((uint32_t)(uint8_t)(int8_t)q[7] << 24);
+      uint32_t* dst = reinterpret_cast<uint32_t*>(blk->qs + sub * 8);
+      dst[0] = p0;
+      dst[1] = p1;
+      if (sub == 0) {
+        blk->d = __half_as_ushort(__float2half(d));
+        blk->s = __half_as_ushort(__float2half((float)sum * d));
+      }
+    }
+  }
+  __syncthreads();
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const long long row = (long long)blockIdx.x * kWarpsPerBlock + warp;
+  if (row >= w_rows) return;
+  const long long be = gguf_block_elements(DT);
+  const std::size_t bb = gguf_block_bytes(DT);
+  const std::size_t row_bytes = (std::size_t)(w_cols / be) * bb;
+  const void* wrow = reinterpret_cast<const uint8_t*>(w) + (std::size_t)row * row_bytes;
+  float acc[1] = {0.0f};
+  if (DT == DType::Q8_0) {
+    mmvq_row_q8_0<1>(wrow, xq, w_cols, lane, acc);
+  } else if (DT == DType::Q4_0) {
+    mmvq_row_q4_0<1>(wrow, xq, w_cols, lane, acc);
+  } else if (DT == DType::Q4_K) {
+    mmvq_row_q4_k<1>(wrow, xq, w_cols, lane, acc);
+  } else if (DT == DType::Q5_K) {
+    mmvq_row_q5_k<1>(wrow, xq, w_cols, lane, acc);
+  } else if (DT == DType::IQ4_NL) {
+    mmvq_row_iq4_nl<1>(wrow, xq, w_cols, lane, acc);
+  } else {
+    mmvq_row_q6_k<1>(wrow, xq, w_cols, lane, acc);
+  }
+  const float total = warp_reduce_sum(acc[0]);
+  if (lane == 0) y[row] = total;
+}
+
+template <DType DT>
+void launch_mmvq_fused_m1(const void* w, long long w_rows, long long w_cols, const float* x, float* y,
+                          cudaStream_t s) {
+  const int grid = (int)((w_rows + kWarpsPerBlock - 1) / kWarpsPerBlock);
+  const std::size_t smem = (std::size_t)(w_cols / 32) * (std::size_t)kQ81BlocksPerByte;
+  if (smem > 48u * 1024u) {
+    throw Error(Error::Code::InvalidArgument,
+                "mmvq_fused: cols too large for shared-memory Q8_1 cache", std::to_string(w_cols));
+  }
+  mmvq_fused_m1_kernel<DT><<<grid, kThreads, smem, s>>>(w, w_rows, w_cols, x, y);
+  ck(cudaGetLastError(), "mmvq_fused launch");
+}
+
 template <int M>
 void launch_mmvq_m(const void* w, DType dtype, long long w_rows, long long w_cols, const BlockQ8_1* xq, float* y,
                    cudaStream_t s) {
@@ -401,6 +504,27 @@ std::size_t mmq_q8_1_bytes(std::int64_t cols, std::int64_t rows) {
   return (std::size_t)(rows * nblocks + kQ81PadBlocks) * kQ81BlocksPerByte;
 }
 
+// M13-TrackB（T-25）：decode m=1 轻量 Q8_1 量化入口（逐位同 mmq_quantize_q8_1 的每块算术，
+// 但不做 128 块尾部清零，也不需要 pad 字节；mmvq/mma 只读 nb=cols/32 块）。由 PT10_MMVQ=1
+// 在共享激活处调用一次，再喂给 mmvq(m=1)。
+std::size_t mmvq_xq_bytes(std::int64_t cols) {
+  if (cols <= 0 || cols % 32 != 0) {
+    throw Error(Error::Code::InvalidArgument, "mmvq_xq_bytes: cols must be >0 and multiple of 32");
+  }
+  return (std::size_t)(cols / 32) * (std::size_t)kQ81BlocksPerByte;
+}
+
+void mmvq_quantize_x(const float* x, void* xq, std::int64_t cols, void* stream) {
+  if (cols <= 0 || cols % 32 != 0) {
+    throw Error(Error::Code::InvalidArgument, "mmvq_quantize_x: cols must be >0 and multiple of 32");
+  }
+  const long long nblocks = cols / 32;
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const int grid = (int)((nblocks + 127) / 128);
+  quantize_q8_1_kernel<<<grid, 128, 0, s>>>(x, reinterpret_cast<BlockQ8_1*>(xq), nblocks);
+  ck(cudaGetLastError(), "mmvq_quantize_x launch");
+}
+
 void mmq_quantize_q8_1(const float* x, void* xq, std::int64_t cols, std::int64_t rows, void* stream) {
   if (cols <= 0 || rows <= 0 || cols % 32 != 0) {
     throw Error(Error::Code::InvalidArgument, "mmq_quantize_q8_1: cols must be >0 and multiple of 32, rows >0");
@@ -414,6 +538,31 @@ void mmq_quantize_q8_1(const float* x, void* xq, std::int64_t cols, std::int64_t
   const int grid = (int)((nblocks + 127) / 128);
   quantize_q8_1_kernel<<<grid, 128, 0, s>>>(x, reinterpret_cast<BlockQ8_1*>(xq), nblocks);
   ck(cudaGetLastError(), "mmq_quantize_q8_1 launch");
+}
+
+void mmvq_fused(const void* w, DType dtype, std::int64_t w_rows, std::int64_t w_cols, const float* x,
+                float* y, void* stream) {
+  if (w_rows <= 0 || w_cols <= 0 || x == nullptr || y == nullptr || w == nullptr) {
+    throw Error(Error::Code::InvalidArgument, "mmvq_fused: invalid rows/cols/pointer");
+  }
+  const long long be = gguf_block_elements(dtype);
+  if (be == 0) {
+    throw Error(Error::Code::Unsupported, "mmvq_fused: unsupported dtype id " + std::to_string((int)dtype));
+  }
+  if (w_cols % 32 != 0 || w_cols % be != 0) {
+    throw Error(Error::Code::InvalidArgument,
+                "mmvq_fused: cols must be a multiple of 32 and block elements");
+  }
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  switch (dtype) {
+    case DType::Q8_0: launch_mmvq_fused_m1<DType::Q8_0>(w, w_rows, w_cols, x, y, s); break;
+    case DType::Q4_0: launch_mmvq_fused_m1<DType::Q4_0>(w, w_rows, w_cols, x, y, s); break;
+    case DType::Q4_K: launch_mmvq_fused_m1<DType::Q4_K>(w, w_rows, w_cols, x, y, s); break;
+    case DType::Q5_K: launch_mmvq_fused_m1<DType::Q5_K>(w, w_rows, w_cols, x, y, s); break;
+    case DType::Q6_K: launch_mmvq_fused_m1<DType::Q6_K>(w, w_rows, w_cols, x, y, s); break;
+    case DType::IQ4_NL: launch_mmvq_fused_m1<DType::IQ4_NL>(w, w_rows, w_cols, x, y, s); break;
+    default: break;
+  }
 }
 
 void mmvq(const void* w, DType dtype, std::int64_t w_rows, std::int64_t w_cols, const void* xq, std::int64_t m,

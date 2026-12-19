@@ -210,8 +210,56 @@ void gemv_dev(const DevWeight& w, const float* x, float* y) {
   }
 }
 
+// M13-TrackB（T-25，worker-trackb）：TP 预填批处理 Q8_0 GEMM 的 sm_75 IMMA 分发（opt-in
+// PT10_TC_GEMM=1，默认关；有损路径）。仅改 gemv_multi_dev 分发，不动消/路由/StateCache/批核
+// 控制流；暂存按当前 device 惰性分配。TP decode（m=1）不启用，保持 Track A。
+bool g_tp_tc_on = false;
+bool g_tp_tc_dual = true;
+struct TpTrackBBuf {
+  void* p = nullptr;
+  std::size_t cap = 0;
+  int dev = -1;
+};
+TpTrackBBuf g_tp_tc_xq;
+constexpr std::int64_t kTpTrackBTcMinM = 128;
+
+void* tp_trackb_tc_buf(std::size_t bytes) {
+  int dev = 0;
+  ck(cudaGetDevice(&dev), "tp trackb tc dev");
+  TpTrackBBuf& b = g_tp_tc_xq;
+  if (b.p != nullptr && (b.dev != dev || b.cap < bytes)) {
+    cudaFree(b.p);
+    b.p = nullptr;
+    b.cap = 0;
+    b.dev = -1;
+  }
+  if (b.p == nullptr) {
+    const std::size_t alloc_bytes = bytes < 4096 ? 4096 : bytes;
+    ck(cudaMalloc(&b.p, alloc_bytes), "tp trackb tc xq");
+    b.cap = alloc_bytes;
+    b.dev = dev;
+  }
+  return b.p;
+}
+
 // M8-3：多 token 批量 gemv（X[m,cols] 行主 → Y[m,rows] 行主，M8-1 批量内核）。
 void gemv_multi_dev(const DevWeight& w, const float* x, std::int64_t m, float* y) {
+  if (g_tp_tc_on && w.raw != nullptr && w.dtype == DType::Q8_0 && m >= kTpTrackBTcMinM &&
+      w.rows > 0 && w.cols > 0 && w.cols % 32 == 0) {
+    if (g_tp_tc_dual) {
+      const std::size_t need =
+          kernels::tc_q8_gemm_xq_bytes_dual(static_cast<std::int64_t>(w.cols), m);
+      void* buf = tp_trackb_tc_buf(need);
+      kernels::tc_q8_gemm_q8_0_dual(w.raw, static_cast<std::int64_t>(w.rows),
+                                    static_cast<std::int64_t>(w.cols), x, buf, m, y, nullptr);
+    } else {
+      const std::size_t need = kernels::tc_q8_gemm_xq_bytes(static_cast<std::int64_t>(w.cols), m);
+      void* buf = tp_trackb_tc_buf(need);
+      kernels::tc_q8_gemm_q8_0(w.raw, static_cast<std::int64_t>(w.rows),
+                               static_cast<std::int64_t>(w.cols), x, buf, m, y, nullptr);
+    }
+    return;
+  }
   if (w.raw != nullptr) {
     kernels::gpu_gemv_quant_multi(w.raw, w.dtype, static_cast<std::int64_t>(w.rows),
                                   static_cast<std::int64_t>(w.cols), x, m, y, nullptr);
@@ -4068,6 +4116,12 @@ void TpFastForward::run() {
   moe_batch_mode_ = parse_moe_batch_mode();
   moe_batch_enabled_ = moe_batch_mode_ == MoeBatchMode::On ||
                        (moe_batch_mode_ == MoeBatchMode::Auto && ntok_ >= kMoeBatchThreshold);
+  {
+    const char* e = std::getenv("PT10_TC_GEMM");
+    g_tp_tc_on = (e != nullptr && e[0] == '1' && e[1] == '\0');
+    const char* md = std::getenv("PT10_TC_GEMM_MODE");
+    g_tp_tc_dual = !(md != nullptr && std::strcmp(md, "single") == 0);
+  }
   rounds_start_ = rt_.exchange_rounds();
   bytes_start_ = rt_.exchange_bytes();
   {

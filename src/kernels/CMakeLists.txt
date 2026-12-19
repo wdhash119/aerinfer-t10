@@ -12,7 +12,8 @@ set(PT10_KERNEL_SOURCES
   fdec_int8tc_sm75.cu
   fattn_q8_sm75.cu
   fattn_q8_d256.cu
-  lmhead_prune_sm75.cu)
+  lmhead_prune_sm75.cu
+  tc_q8_gemm.cu)
 set(PT10_KERNEL_SOURCES_EXISTING "")
 foreach(f IN LISTS PT10_KERNEL_SOURCES)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${f})

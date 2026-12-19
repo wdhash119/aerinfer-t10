@@ -55,6 +55,29 @@ std::size_t mmq_q8_1_bytes(std::int64_t cols, std::int64_t rows);
 void mmvq(const void* w, DType dtype, std::int64_t w_rows, std::int64_t w_cols, const void* xq,
           std::int64_t m, float* y, void* stream = nullptr);
 
+/// M13-TrackB（T-25）：decode 单行激活量化（cols/32 个 Q8_1 块，逐位同 mmq_quantize_q8_1
+/// 每块算术；不做尾部清零，容量只需 mmvq_xq_bytes(cols)，无 128 块 pad）。
+std::size_t mmvq_xq_bytes(std::int64_t cols);
+void mmvq_quantize_x(const float* x, void* xq, std::int64_t cols, void* stream = nullptr);
+
+/// M13-TrackB（T-25）：decode m=1 fused DP4A GEMV（单 kernel 内先把 x 量化到共享 Q8_1 再走
+/// mmvq_row_* 同序累加；与 mmvq(同一 xq, m=1) 逐位一致，不增加额外量化 launch）。
+void mmvq_fused(const void* w, DType dtype, std::int64_t w_rows, std::int64_t w_cols, const float* x,
+                float* y, void* stream = nullptr);
+
+/// M13-TrackB（T-25）：sm_75 Tensor Core 量化 GEMM（Q8_0 权重 + Q8_1 激活，IMMA m8n8k16
+/// s8s8；默认关闭，PT10_TC_GEMM=1 时由 model 分发函数调用）。有损路径（激活 int8 量化），
+/// 不参与默认逐位黄金口径。xq_scratch 容量 mmq_q8_1_bytes(cols, m)（内部先用
+/// mmq_quantize_q8_1 量化 X[m, cols] 行主）。y[t*rows + i]，cols 为 32 的倍数。
+std::size_t tc_q8_gemm_xq_bytes(std::int64_t cols, std::int64_t m);
+void tc_q8_gemm_q8_0(const void* w, std::int64_t rows, std::int64_t cols, const float* x,
+                     void* xq_scratch, std::int64_t m, float* y, void* stream = nullptr);
+/// M13-TrackB（T-25）：双路 Q8_1 激活（hi+lo，默认 TC 精度模式）：x ≈ q1*d1 + q2*d2，hi 块逐位同
+/// mmq_quantize_q8_1；权重仍 Q8_0 直读 IMMA；scratch 容量 tc_q8_gemm_xq_bytes_dual(cols, m)。
+std::size_t tc_q8_gemm_xq_bytes_dual(std::int64_t cols, std::int64_t m);
+void tc_q8_gemm_q8_0_dual(const void* w, std::int64_t rows, std::int64_t cols, const float* x,
+                          void* xq_scratch, std::int64_t m, float* y, void* stream = nullptr);
+
 }  // namespace pt10::kernels
 
 // 移植内核的声明（各自 hpp 内含 provenance 与契约注释）。

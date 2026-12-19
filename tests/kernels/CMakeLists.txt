@@ -30,3 +30,12 @@ target_compile_options(pt10_test_full_attn_batch PRIVATE
   $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffp-contract=off;-Xptxas=-v>)
 add_test(NAME pt10_test_full_attn_batch COMMAND pt10_test_full_attn_batch)
 set_tests_properties(pt10_test_full_attn_batch PROPERTIES LABELS "gpu-ops;kernels;full-attn")
+
+# pt10_test_trackb — M13-TrackB（T-25）opt-in 内核自测（mmvq 六 dtype/多 m + sm75 IMMA Q8 GEMM）。
+add_executable(pt10_test_trackb test_trackb.cu)
+target_link_libraries(pt10_test_trackb PRIVATE pt10_kernels)
+target_compile_options(pt10_test_trackb PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>
+  $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffp-contract=off;-Xptxas=-v>)
+add_test(NAME pt10_test_trackb COMMAND pt10_test_trackb)
+set_tests_properties(pt10_test_trackb PROPERTIES LABELS "gpu-ops;kernels;trackb")
