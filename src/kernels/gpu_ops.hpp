@@ -172,6 +172,21 @@ void gpu_hc_read_with_scratch(const float* xs, const float* norm, const float* u
                               float* mixed, float* xn_buf, float* lo_buf, float* gate_buf,
                               float* inject_out = nullptr, void* stream = nullptr);
 
+/// M12-3：HC 读（Q8_0 直读版，decode 单 token）。
+/// up_q8 [streams*hidden, lowrank]、down_q8 [lowrank, streams*hidden]、inject_q8 [streams,
+/// streams*hidden]（可 null）为 GGUF 原生 Q8_0 行主权重（34B/32 值块）；不再把权重展开成 F32。
+/// 要求 width=streams*hidden 与 lowrank 均为 32 的倍数（否则 Error{InvalidArgument}），
+/// 其余几何参数与 gpu_hc_read_with_scratch 同义（gate_buf 不再需要）。
+/// 每个解码值 w=__fmul_rn(half_to_float(d),(float)q) 与 dequant_row 逐位相同，累加用
+/// __fmaf_rn 复现旧核 FFMA，256 槽位顺序与固定树归约与旧核一致 → mixed/xn/lo/inject_out
+/// 与「Q8_0 先 dequant_row 成 F32 再走 gpu_hc_read_with_scratch」逐位一致。
+void gpu_hc_read_q8_with_scratch(const float* xs, const float* norm, const void* up_q8,
+                                 const void* down_q8, const void* inject_q8,
+                                 std::int64_t streams, std::int64_t hidden,
+                                 std::int64_t lowrank, float offset, float eps, float* mixed,
+                                 float* xn_buf, float* lo_buf, float* inject_out = nullptr,
+                                 void* stream = nullptr);
+
 /// HC 写（hyper-connection write）：y [hidden] 注入残差流 stack [streams, hidden]：
 ///   stack[c, d] += y[d] * inject[c]。inject: [streams]。
 /// CPU 参考：hyper_connection.cpp hc_write。

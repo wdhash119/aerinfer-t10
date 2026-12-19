@@ -40,6 +40,8 @@
 
 #include "pt10/types.hpp"
 
+#include "block_decode.hpp"
+
 namespace pt10::kernels {
 namespace {
 
@@ -1064,6 +1066,112 @@ __global__ void hc_write_kernel(float* __restrict__ stack, const float* __restri
 }
 
 // ---------------------------------------------------------------------------
+// M12-3：HC Q8_0 直读（decode 单 token 路径）。
+//
+// 语义：与「dequant_row(Q8_0) 成 F32 后走旧 HC 核」逐位一致。Q8_0 单值解码
+//   w = __fmul_rn(half_to_float(blk.d), (float)blk.qs[i])
+// 与 dequant_q8_0/PT10_FMUL 同一表达式（同一个舍入 f32）；随后一律用显式
+//   acc = __fmaf_rn(w, x, acc)
+// 复现旧核对 `acc += row[i] * x[i]` 被 nvcc 默认 fmad 收缩出的 FFMA（SASS 已核对），
+// 累加顺序（线程槽位 tid=lane+32k 递增、块序递增）与旧核逐项相同；归约沿用同一
+// 256 路树。Q8_0 行布局：每行 cols/32 个 BlockQ8_0（34B/块，fp16 d + 32×int8）。
+// 注：prefill 批处理路径（hc_lo_inject_fused_kernel / hc_gate_mixed_fused_kernel）实测受
+// shared 带宽限制（64B/cycle/SM，权重读共享），Q8 酷写到 shared 不能降时反而 +~0.7%；
+// 因此批处理仍在 gpu_forward_fast 侧每层 dequant_row 到临时 F32 scratch 后走旧 M11-3 核，
+// 同样不再持久驻留 1.35GB F32 展开权重。
+// ---------------------------------------------------------------------------
+
+/// 单个 Q8_0 元素的解码值（i = 行内元素下标；要求 cols 为 32 的倍数）。
+__device__ __forceinline__ float hc_q8_0_elem(const uint8_t* __restrict__ row, long long i) {
+  const BlockQ8_0* blk = reinterpret_cast<const BlockQ8_0*>(row) + (i >> 5);
+  const float d = pt10_half_to_float(blk->d);
+  return __fmul_rn(d, (float)blk->qs[i & 31]);
+}
+
+/// 单 token：lo + inject 融合（blockIdx.x < lowrank 产 lo 行；否则产 inject 行）。
+/// 每 block 256 线程，线程 tid 的顺序累加槽位 i = tid + 256k 与旧 hc_lo_kernel /
+/// hc_inject_kernel 完全相同（等价于块号 q=tid>>5 起步、步长 8 块、块内 lane=tid&31）。
+__global__ void hc_lo_inject_q8_kernel(const void* __restrict__ down_q8,
+                                      const void* __restrict__ inject_q8, long long streams,
+                                      long long hidden, long long lowrank,
+                                      const float* __restrict__ xn_buf, float* __restrict__ lo_buf,
+                                      float* __restrict__ inject_out) {
+  const long long row = (long long)blockIdx.x;
+  const long long width = streams * hidden;
+  const bool is_lo = row < lowrank;
+  if (!is_lo && inject_out == nullptr) return;
+  const long long nblk = width >> 5;
+  const std::size_t row_bytes = (std::size_t)nblk * sizeof(BlockQ8_0);
+  const uint8_t* base = is_lo ? static_cast<const uint8_t*>(down_q8) + (std::size_t)row * row_bytes
+                              : static_cast<const uint8_t*>(inject_q8) +
+                                    (std::size_t)(row - lowrank) * row_bytes;
+  const long long tid = (long long)threadIdx.x;
+  const long long lane = tid & 31;
+  float acc = 0.0f;
+  for (long long b = (tid >> 5); b < nblk; b += (kThreads >> 5)) {
+    const BlockQ8_0* blk = reinterpret_cast<const BlockQ8_0*>(base) + b;
+    const float d = pt10_half_to_float(blk->d);
+    const float w = __fmul_rn(d, (float)blk->qs[lane]);
+    acc = __fmaf_rn(w, xn_buf[b * 32 + lane], acc);
+  }
+  __shared__ float red[kThreads];
+  red[tid] = acc;
+  __syncthreads();
+  for (int s = kThreads / 2; s > 0; s >>= 1) {
+    if (tid < s) red[tid] += red[tid + s];
+    __syncthreads();
+  }
+  if (tid == 0) {
+    const float v = red[0] / (float)streams;
+    if (is_lo) {
+      lo_buf[row] = v / (1.0f + expf(-v));
+    } else {
+      inject_out[row - lowrank] = 2.0f / (1.0f + expf(-v));
+    }
+  }
+}
+
+/// 单 token：gate + mixed 融合（每 block 一个输出列 d，256 线程，逐 stream 顺序）。
+/// gate 点积的 256 路树与旧 hc_gate_kernel 相同；mixed 按 c 升序累加后 /streams
+/// （与旧 hc_mixed_kernel 同一表达式，仅 tid 0 写回）。
+__global__ void hc_gate_mixed_q8_kernel(const void* __restrict__ up_q8, long long streams,
+                                        long long hidden, long long lowrank,
+                                        const float* __restrict__ lo_buf,
+                                        const float* __restrict__ xn_buf,
+                                        float* __restrict__ mixed) {
+  const long long d = (long long)blockIdx.x;
+  if (d >= hidden) return;
+  const long long tid = (long long)threadIdx.x;
+  const long long lane = tid & 31;
+  const long long nblk = lowrank >> 5;
+  const std::size_t row_bytes = (std::size_t)nblk * sizeof(BlockQ8_0);
+  const long long width = streams * hidden;
+  __shared__ float red[kThreads];
+  float acc = 0.0f;
+  for (long long c = 0; c < streams; ++c) {
+    const uint8_t* wrow =
+        static_cast<const uint8_t*>(up_q8) + (std::size_t)(c * hidden + d) * row_bytes;
+    float a = 0.0f;
+    for (long long b = (tid >> 5); b < nblk; b += (kThreads >> 5)) {
+      const BlockQ8_0* blk = reinterpret_cast<const BlockQ8_0*>(wrow) + b;
+      const float dd = pt10_half_to_float(blk->d);
+      const float w = __fmul_rn(dd, (float)blk->qs[lane]);
+      a = __fmaf_rn(w, lo_buf[b * 32 + lane], a);
+    }
+    red[tid] = a;
+    __syncthreads();
+    for (int s = kThreads / 2; s > 0; s >>= 1) {
+      if (tid < s) red[tid] += red[tid + s];
+      __syncthreads();
+    }
+    const float g = 1.0f / (1.0f + expf(-red[0]));
+    acc += g * xn_buf[c * hidden + d];
+    __syncthreads();
+  }
+  if (tid == 0) mixed[d] = acc / (float)streams;
+}
+
+// ---------------------------------------------------------------------------
 // embedding / final norm / lm_head
 // ---------------------------------------------------------------------------
 
@@ -1540,6 +1648,40 @@ void gpu_hc_write(float* stack, const float* y, const float* inject, std::int64_
   hc_write_kernel<<<grid, kThreads, 0, s>>>(stack, y, inject, (long long)streams,
                                             (long long)hidden);
   ck(cudaGetLastError(), "gpu_hc_write launch");
+}
+
+void gpu_hc_read_q8_with_scratch(const float* xs, const float* norm, const void* up_q8,
+                                 const void* down_q8, const void* inject_q8,
+                                 std::int64_t streams, std::int64_t hidden,
+                                 std::int64_t lowrank, float offset, float eps, float* mixed,
+                                 float* xn_buf, float* lo_buf, float* inject_out, void* stream) {
+  if (streams <= 0 || hidden <= 0 || lowrank <= 0) {
+    throw Error(Error::Code::InvalidArgument, "gpu_hc_read_q8: invalid geometry");
+  }
+  if (((streams * hidden) % 32) != 0 || (lowrank % 32) != 0) {
+    throw Error(Error::Code::InvalidArgument,
+                "gpu_hc_read_q8: Q8_0 rows require width/lowrank multiples of 32");
+  }
+  if (xs == nullptr || norm == nullptr || up_q8 == nullptr || down_q8 == nullptr ||
+      mixed == nullptr || xn_buf == nullptr || lo_buf == nullptr) {
+    throw Error(Error::Code::InvalidArgument, "gpu_hc_read_q8: null pointer");
+  }
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const long long width = (long long)streams * (long long)hidden;
+  const bool has_inject = (inject_q8 != nullptr && inject_out != nullptr);
+  hc_xn_kernel<<<(int)streams, kThreads, 0, s>>>(xs, norm, (long long)streams,
+                                                 (long long)hidden, offset, eps, xn_buf);
+  ck(cudaGetLastError(), "hc_xn(q8) launch");
+  const int grid = (int)(lowrank + (has_inject ? streams : 0));
+  hc_lo_inject_q8_kernel<<<grid, kThreads, 0, s>>>(down_q8, has_inject ? inject_q8 : nullptr,
+                                                   (long long)streams, (long long)hidden,
+                                                   (long long)lowrank, xn_buf, lo_buf,
+                                                   has_inject ? inject_out : nullptr);
+  ck(cudaGetLastError(), "hc_lo_inject(q8) launch");
+  (void)width;
+  hc_gate_mixed_q8_kernel<<<(int)hidden, kThreads, 0, s>>>(
+      up_q8, (long long)streams, (long long)hidden, (long long)lowrank, lo_buf, xn_buf, mixed);
+  ck(cudaGetLastError(), "hc_gate_mixed(q8) launch");
 }
 
 void gpu_embedding_lookup(const float* tok_emb, const int32_t* tokens, std::int64_t n,

@@ -78,3 +78,13 @@ target_compile_options(pt10_test_moe_expc PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>
   $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffp-contract=off;-Xptxas=-v>)
 add_test(NAME model_moe_expc COMMAND pt10_test_moe_expc)
+
+# pt10_test_decode_opt — M12-3：HC Q8_0 直读（decode 单 token）与 lmhead_prune_sm75 贪心 argmax 对拍。
+add_executable(pt10_test_decode_opt test_decode_opt.cu)
+target_link_libraries(pt10_test_decode_opt PRIVATE pt10_model pt10_kernels)
+target_compile_options(pt10_test_decode_opt PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>
+  $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffp-contract=off>)
+add_test(NAME model_decode_opt COMMAND pt10_test_decode_opt)
+set_tests_properties(model_decode_opt PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu-model;decode")
+

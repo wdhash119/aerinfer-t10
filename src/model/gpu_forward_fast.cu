@@ -1406,6 +1406,163 @@ class MoeExpertUploader {
   bool ready_ = false;
 };
 
+// ---------------------------------------------------------------------------
+// M12-3（T-18）：lmhead_prune_sm75 精确贪心 argmax 接入（opt-in：PT10_GPU_LMHEAD_PRUNE=1，
+// 默认关）。
+//
+// 背景：真实 bundle 的 output.weight 是 Q6_K [vocab=248320, hidden=2048]（417 MB）。
+// lmhead_prune_sm75（shale MIT 移植，已在 src/kernels）从只读 Q6_K 构建 PlaneA 粗索引
+// （15,520 tile × 8 superblock × 1856 B ≈ 230 MB）后分两阶段给出 0-ULP 精确贪心 argmax
+// （temp==0 / T=1..8）。它是贪心专用：只产出 Likeliest{token, prob=1.0f}，不产出全量
+// logits，所以本接入只在显式 opt-in 且调用方已要求「仅贪心 top1」时启用，不改变默认
+// 采样语义：
+//   * PT10_GPU_LMHEAD_PRUNE=1（默认不设）：lm_head 不再跑全量 gemv_quant；picks 的 token
+//     写回 logits_ 时仅置该位置 1.0f、其余为 0.0f（供 host sampler 的 argmax 取到该 token），
+//     last_hidden 仍按旧路径 D2H。注意此模式下 logits_ 不再是真实 logits（不能用于
+//     temperature>0 / top-k / 概率）；dump 也不能与黄金 logits 对拍。
+//   * PT10_GPU_LMHEAD_PRUNE_VERIFY=1 与 PRUNE 同时设：仍跑全量 gemv_quant 并输出完整
+//     logits（dump 保持黄金），只用 prune 结果与全量 argmax 逐位对账并打印日志，用于真
+//     实 bundle 的等价性验证与耗时对比。
+// 生命周期：进程级单例（同权重缓存约定，不设静态析构）。持有自己的 lm_head 设备拷贝
+// （d_q6k，一次性 H2D）+ PlaneA 工作区，与 layer/global 权重缓存完全解耦，因此
+// weight cache 驱逐不会造成悬空指针；Prune 运行时仅在 weight 身份（表/数据指针/字节/
+// 几何/设备）变化时重建。若 dtype 不是 Q6_K、几何不匹配（hidden!=2048 或 vocab%16!=0）、
+// 非 sm_75 或 init 失败，一律回退到旧全量 gemv_quant 路径。
+// ---------------------------------------------------------------------------
+struct LmHeadPruneRuntime {
+  std::mutex mu;
+  bool ready = false;
+  bool failed = false;
+  const WeightTable* table = nullptr;
+  const void* data = nullptr;
+  std::size_t n_bytes = 0;
+  int dev = -1;
+  int n_out = 0;
+  int n_in = 0;
+  kernels::LmHeadPruneSm75State st{};
+  void* d_q6k = nullptr;
+  float* d_h = nullptr;
+  kernels::Likeliest* d_picks = nullptr;
+  std::size_t picks_calls = 0;
+};
+
+LmHeadPruneRuntime& lmhead_prune_rt() {
+  static LmHeadPruneRuntime* rt = new LmHeadPruneRuntime();  // 进程生命周期
+  return *rt;
+}
+
+/// 尝试用 lmhead_prune_sm75 对 final_dev[hidden] 做贪心 argmax。成功写 *token_out 返回 true；
+/// 几何/dtype/设备不匹配或 init/picks 失败返回 false（调用方回退全量 gemv_quant）。
+bool lmhead_prune_try_pick(const HostWeight& h, const WeightTable* table, int dev,
+                           const float* final_dev, int hidden, int vocab, bool stats_on,
+                           int* token_out) {
+  if (h.data == nullptr || h.dtype != DType::Q6_K || h.rows != (std::uint64_t)vocab ||
+      h.cols != (std::uint64_t)hidden) {
+    return false;
+  }
+  if (hidden != 2048 || (vocab % 16) != 0) return false;
+  const std::size_t row_bytes = dtype_row_bytes(DType::Q6_K, (std::uint64_t)hidden);
+  if (row_bytes == 0 || h.n_bytes != (std::size_t)vocab * row_bytes) return false;
+  if (!kernels::lmhead_prune_sm75_available()) return false;
+
+  LmHeadPruneRuntime& rt = lmhead_prune_rt();
+  std::lock_guard<std::mutex> lk(rt.mu);
+  const bool same_key = rt.table == table && rt.data == h.data && rt.n_bytes == h.n_bytes &&
+                        rt.dev == dev && rt.n_out == vocab && rt.n_in == hidden;
+  if (same_key && rt.failed) return false;
+  if (!same_key || (!rt.ready && !rt.failed)) {
+    // 清理旧状态后重建（仅在 key 变化或首次调用时发生）。
+    if (rt.st.ready) kernels::lmhead_prune_sm75_destroy(&rt.st);
+    if (rt.d_q6k != nullptr) cudaFree(rt.d_q6k);
+    if (rt.d_h != nullptr) cudaFree(rt.d_h);
+    if (rt.d_picks != nullptr) cudaFree(rt.d_picks);
+    rt.st = kernels::LmHeadPruneSm75State{};
+    rt.d_q6k = nullptr;
+    rt.d_h = nullptr;
+    rt.d_picks = nullptr;
+    rt.ready = false;
+    rt.failed = false;
+    rt.picks_calls = 0;
+    const Clock::time_point t_init0 = Clock::now();
+    void* dq = nullptr;
+    float* dh = nullptr;
+    kernels::Likeliest* dp = nullptr;
+    bool ok = cudaMalloc(&dq, h.n_bytes) == cudaSuccess &&
+              cudaMalloc(&dh, (std::size_t)hidden * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&dp, 8 * sizeof(kernels::Likeliest)) == cudaSuccess;
+    if (ok) {
+      ok = cudaMemcpyAsync(dq, h.data, h.n_bytes, cudaMemcpyHostToDevice, 0) == cudaSuccess &&
+           cudaStreamSynchronize(0) == cudaSuccess;
+    }
+    if (ok) ok = kernels::lmhead_prune_sm75_init(&rt.st, dq, vocab, hidden, nullptr);
+    if (!ok) {
+      if (dp != nullptr) cudaFree(dp);
+      if (dh != nullptr) cudaFree(dh);
+      if (dq != nullptr) cudaFree(dq);
+      rt.table = table;
+      rt.data = h.data;
+      rt.n_bytes = h.n_bytes;
+      rt.dev = dev;
+      rt.n_out = vocab;
+      rt.n_in = hidden;
+      rt.failed = true;
+      std::fprintf(stderr,
+                   "[gpu-lmhead-prune] init FAILED (fallback to full gemv_quant) vocab=%d "
+                   "hidden=%d bytes=%zu\n",
+                   vocab, hidden, h.n_bytes);
+      std::fflush(stderr);
+      return false;
+    }
+    rt.d_q6k = dq;
+    rt.d_h = dh;
+    rt.d_picks = dp;
+    rt.table = table;
+    rt.data = h.data;
+    rt.n_bytes = h.n_bytes;
+    rt.dev = dev;
+    rt.n_out = vocab;
+    rt.n_in = hidden;
+    rt.ready = true;
+    rt.failed = false;
+    const double init_ms = ms_since(t_init0);
+    const std::size_t n_tiles = (std::size_t)((vocab + 15) / 16);
+    const std::size_t plane_a = n_tiles * (std::size_t)(hidden / 256) * 1856u;
+    std::fprintf(stderr,
+                 "[gpu-lmhead-prune] init ok vocab=%d hidden=%d q6k_copy=%.1f MB planeA=%.1f MB "
+                 "init_ms=%.1f (includes %.1f MB H2D + PlaneA build) dev=%d\n",
+                 vocab, hidden, static_cast<double>(h.n_bytes) / 1048576.0,
+                 static_cast<double>(plane_a) / 1048576.0, init_ms,
+                 static_cast<double>(h.n_bytes) / 1048576.0, dev);
+    std::fflush(stderr);
+  }
+  if (!rt.ready) return false;
+  ck(cudaMemcpyAsync(rt.d_h, final_dev, (std::size_t)hidden * sizeof(float),
+                     cudaMemcpyDeviceToDevice, 0),
+     "lmhead_prune final D2D");
+  const bool picked = kernels::lmhead_prune_sm75_picks(&rt.st, rt.d_h, rt.d_picks, 1, nullptr);
+  if (!picked) {
+    (void)cudaGetLastError();
+    if (stats_on) {
+      std::fprintf(stderr, "[gpu-lmhead-prune] picks returned false -> full gemv fallback\n");
+      std::fflush(stderr);
+    }
+    return false;
+  }
+  kernels::Likeliest lik{};
+  ck(cudaStreamSynchronize(0), "lmhead_prune sync");
+  ck(cudaMemcpy(&lik, rt.d_picks, sizeof(kernels::Likeliest), cudaMemcpyDeviceToHost),
+     "lmhead_prune picks D2H");
+  if (lik.token < 0 || lik.token >= vocab) return false;
+  ++rt.picks_calls;
+  *token_out = lik.token;
+  if (stats_on) {
+    std::fprintf(stderr, "[gpu-lmhead-prune] picks=1 token=%d calls=%zu\n", lik.token,
+                 rt.picks_calls);
+    std::fflush(stderr);
+  }
+  return true;
+}
+
 class FastForward {
  public:
   FastForward(const GpuModelGeom& g, const arch::Profile& p, const WeightSource& src,
@@ -1663,6 +1820,13 @@ class FastForward {
   MoeExpertUploader uploader_;  ///< M10-1：批处理专家切片异步 H2D（仅批量路径使用）
   bool moe_batch_on_ = false;
   bool decode_async_ = true;  ///< M11-5：decode moe_step 专家异步预取（PT10_MOE_DECODE_ASYNC=0 关闭）
+  bool hc_q8_direct_ = true;  ///< M12-3：HC Q8_0 权重直读（PT10_HC_Q8_DIRECT=0 退回 F32 展开路径）
+  float* hc8_scr_up_ = nullptr;            ///< prefill 批处理临时 F32 scratch（本 forward 复用）
+  float* hc8_scr_di_ = nullptr;
+  std::size_t hc8_scr_up_n_ = 0;           ///< scratch 容量（float 个数）
+  std::size_t hc8_scr_di_n_ = 0;
+  bool lmhead_prune_ = false;         ///< M12-3：lmhead_prune_sm75 贪心接入（PT10_GPU_LMHEAD_PRUNE=1）
+  bool lmhead_prune_verify_ = false;  ///< M12-3：保留全量 logits 只对账（PT10_GPU_LMHEAD_PRUNE_VERIFY=1）
   MoeBatchMode moe_batch_mode_ = MoeBatchMode::kAuto;
   const char* moe_batch_mode_name_ = "auto";
   std::size_t moe_batch_layers_ = 0;
@@ -3629,29 +3793,79 @@ void FastForward::run_layer(std::uint32_t l) {
     mark = now;
   };
 
-  // ---- 本层 HC 权重（up/down 的 Q8_0 在 device 上 dequant_row 成 F32 给 gpu_hc_read）----
+  // ---- 本层 HC 权重 -------
+  // M12-3：Q8_0 的 up/down_inject 改为「原生字节驻留」：
+  //   * decode 单 token：kernels::gpu_hc_read_q8_with_scratch 在设备核内解码直读
+  //     （逐位等价于 dequant_row→F32→旧核，免掉 1.35 GB F32 展开与 3.76× 带宽）；
+  //   * prefill 批处理：旧 M11-3 批核受 shared 带宽限制（64B/cycle/SM），实测 Q8 解码到
+  //     shared 反慢 ~0.7%，故每层 dequant_row 到临时 F32 scratch（同值，仍不持久驻留 F32）
+  //     后走原 prefill::hc_read_batch，逐位与基线相同；
+  //   * 其它 dtype（F32/F16/BF16/非 Q8_0 量化）：旧路径（need_f32=true 由缓存转 F32）。
+  // PT10_HC_Q8_DIRECT=0 可强制旧路径（两层展开均在缓存内）。
   const std::uint32_t width = g_.hc_width;
   const std::uint32_t lowrank = g_.hc_lowrank;
   const std::uint32_t streams = g_.hc_streams;
   const float* nm_a = load_f32_vec(layer_hc_name(prefix, "attn", "norm"), width, lpool_,
                                    "hc_attn_norm.weight", true);
-  DevWeight up_a_w = load_weight(layer_hc_name(prefix, "attn", "up"), width, lowrank, lpool_,
-                                 "hc_attn_up.weight", true);
-  DevWeight di_a_w = load_weight(layer_hc_name(prefix, "attn", "down_inject"), lowrank + streams,
-                                 width, lpool_, "hc_attn_down_inject.weight", true);
-  const float* up_a = ensure_f32(up_a_w, lpool_, "hc_attn_up.weight");
-  const float* di_a = ensure_f32(di_a_w, lpool_, "hc_attn_down_inject.weight");
-  const float* inj_a = di_a + static_cast<std::size_t>(lowrank) * width;
-
   const float* nm_f = load_f32_vec(layer_hc_name(prefix, "ffn", "norm"), width, lpool_,
                                    "hc_ffn_norm.weight", true);
-  DevWeight up_f_w = load_weight(layer_hc_name(prefix, "ffn", "up"), width, lowrank, lpool_,
-                                 "hc_ffn_up.weight", true);
-  DevWeight di_f_w = load_weight(layer_hc_name(prefix, "ffn", "down_inject"), lowrank + streams,
-                                 width, lpool_, "hc_ffn_down_inject.weight", true);
-  const float* up_f = ensure_f32(up_f_w, lpool_, "hc_ffn_up.weight");
-  const float* di_f = ensure_f32(di_f_w, lpool_, "hc_ffn_down_inject.weight");
-  const float* inj_f = di_f + static_cast<std::size_t>(lowrank) * width;
+  const std::string hc_up_names[2] = {layer_hc_name(prefix, "attn", "up"),
+                                      layer_hc_name(prefix, "ffn", "up")};
+  const std::string hc_di_names[2] = {layer_hc_name(prefix, "attn", "down_inject"),
+                                      layer_hc_name(prefix, "ffn", "down_inject")};
+  const char* const hc_up_what[2] = {"hc_attn_up.weight", "hc_ffn_up.weight"};
+  const char* const hc_di_what[2] = {"hc_attn_down_inject.weight", "hc_ffn_down_inject.weight"};
+  const float* hc_up_f32[2] = {nullptr, nullptr};
+  const float* hc_di_f32[2] = {nullptr, nullptr};
+  const float* hc_inj_f32[2] = {nullptr, nullptr};
+  const void* hc_up_q8[2] = {nullptr, nullptr};
+  const void* hc_di_q8[2] = {nullptr, nullptr};
+  const void* hc_inj_q8[2] = {nullptr, nullptr};
+  for (int side = 0; side < 2; ++side) {
+    const bool q8_geom = hc_q8_direct_ && (lowrank % 32u == 0u) && (width % 32u == 0u);
+    HostWeight hu = src_.get(hc_up_names[side]);
+    const bool want_q8 = q8_geom && hu.dtype == DType::Q8_0;
+    DevWeight upw =
+        load_weight(hc_up_names[side], width, lowrank, lpool_, hc_up_what[side], !want_q8);
+    DevWeight diw = load_weight(hc_di_names[side], lowrank + streams, width, lpool_,
+                                hc_di_what[side], !want_q8);
+    if (want_q8 && upw.raw != nullptr && upw.dtype == DType::Q8_0 && diw.raw != nullptr &&
+        diw.dtype == DType::Q8_0) {
+      hc_up_q8[side] = upw.raw;
+      hc_di_q8[side] = diw.raw;
+      hc_inj_q8[side] =
+          static_cast<const unsigned char*>(diw.raw) +
+          static_cast<std::size_t>(lowrank) *
+              row_bytes_or_throw(DType::Q8_0, width, "hc_q8_row_bytes", hc_di_what[side]);
+    } else {
+      hc_up_f32[side] = ensure_f32(upw, lpool_, hc_up_what[side]);
+      hc_di_f32[side] = ensure_f32(diw, lpool_, hc_di_what[side]);
+      hc_inj_f32[side] = hc_di_f32[side] + static_cast<std::size_t>(lowrank) * width;
+    }
+  }
+  const bool hc_q8_a = hc_up_q8[0] != nullptr;
+  const bool hc_q8_f = hc_up_q8[1] != nullptr;
+  // prefill 批处理用：把某侧 Q8 权重 dequant_row 到本 forward 内复用的 F32 scratch（逐层
+  // 覆写，故只占一份 33.8 MB 而不持久驻留 1.35 GB；与旧 F32 展开缓存逐位同值）。
+  auto prep_hc_q8_scratch = [&](int side) {
+    const std::size_t n_up = static_cast<std::size_t>(width) * lowrank;
+    const std::size_t n_di = static_cast<std::size_t>(lowrank + streams) * width;
+    if (hc8_scr_up_ == nullptr || hc8_scr_up_n_ < n_up) {
+      hc8_scr_up_ = static_cast<float*>(lpool_.alloc(n_up * sizeof(float), "hc_q8_scratch_up"));
+      hc8_scr_up_n_ = n_up;
+    }
+    if (hc8_scr_di_ == nullptr || hc8_scr_di_n_ < n_di) {
+      hc8_scr_di_ = static_cast<float*>(lpool_.alloc(n_di * sizeof(float), "hc_q8_scratch_di"));
+      hc8_scr_di_n_ = n_di;
+    }
+    kernels::dequant_row(hc_up_q8[side], DType::Q8_0, static_cast<std::int64_t>(n_up),
+                         hc8_scr_up_, nullptr);
+    kernels::dequant_row(hc_di_q8[side], DType::Q8_0, static_cast<std::int64_t>(n_di),
+                         hc8_scr_di_, nullptr);
+    hc_up_f32[side] = hc8_scr_up_;
+    hc_di_f32[side] = hc8_scr_di_;
+    hc_inj_f32[side] = hc8_scr_di_ + static_cast<std::size_t>(lowrank) * width;
+  };
 
   load_mixer(l, cur_full_, prefix);
   if (g_.layer_moe[l]) {
@@ -3678,9 +3892,10 @@ void FastForward::run_layer(std::uint32_t l) {
         ple_.inject_token_prepared(l, t, stacks_[t]);
       }
     }
-    prefill::hc_read_batch(pre_.stacks_dev, nm_a, up_a, di_a, inj_a, streams, hidden, lowrank,
-                           1.0f, g_.eps, static_cast<long long>(ntok_), pre_.mixed, pre_.xn,
-                           pre_.lo, pre_.inject_a, nullptr);
+    if (hc_q8_a) prep_hc_q8_scratch(0);
+    prefill::hc_read_batch(pre_.stacks_dev, nm_a, hc_up_f32[0], hc_di_f32[0], hc_inj_f32[0],
+                           streams, hidden, lowrank, 1.0f, g_.eps, static_cast<long long>(ntok_),
+                           pre_.mixed, pre_.xn, pre_.lo, pre_.inject_a, nullptr);
     bd_split(bd_hc);
     if (cur_full_) {
       full_attn_batch_step();
@@ -3690,9 +3905,10 @@ void FastForward::run_layer(std::uint32_t l) {
     bd_split(bd_mixer);
     prefill::hc_write_batch(pre_.stacks_dev, pre_.mixer_out, pre_.inject_a, streams, hidden,
                             static_cast<long long>(ntok_), nullptr);
-    prefill::hc_read_batch(pre_.stacks_dev, nm_f, up_f, di_f, inj_f, streams, hidden, lowrank,
-                           1.0f, g_.eps, static_cast<long long>(ntok_), batch_.xb, pre_.xn,
-                           pre_.lo, batch_.inject_f, nullptr);
+    if (hc_q8_f) prep_hc_q8_scratch(1);
+    prefill::hc_read_batch(pre_.stacks_dev, nm_f, hc_up_f32[1], hc_di_f32[1], hc_inj_f32[1],
+                           streams, hidden, lowrank, 1.0f, g_.eps, static_cast<long long>(ntok_),
+                           batch_.xb, pre_.xn, pre_.lo, batch_.inject_f, nullptr);
     bd_split(bd_hc);
     if (g_.layer_moe[l]) {
       moe_batch_step(l);
@@ -3712,8 +3928,15 @@ void FastForward::run_layer(std::uint32_t l) {
       if (ple_on_ && ple_.has_layer(l)) {
         ple_.inject_token_prepared(l, t, stack);
       }
-      kernels::gpu_hc_read_with_scratch(stack, nm_a, up_a, di_a, inj_a, streams, hidden, lowrank,
-                                        1.0f, g_.eps, mixed_, xn_, lo_, gate_, inject_, nullptr);
+      if (hc_q8_a) {
+        kernels::gpu_hc_read_q8_with_scratch(stack, nm_a, hc_up_q8[0], hc_di_q8[0], hc_inj_q8[0],
+                                             streams, hidden, lowrank, 1.0f, g_.eps, mixed_,
+                                             xn_, lo_, inject_, nullptr);
+      } else {
+        kernels::gpu_hc_read_with_scratch(stack, nm_a, hc_up_f32[0], hc_di_f32[0], hc_inj_f32[0],
+                                          streams, hidden, lowrank, 1.0f, g_.eps, mixed_, xn_,
+                                          lo_, gate_, inject_, nullptr);
+      }
       bd_split(bd_hc);
       if (cur_full_) {
         full_attn_step(pos, mixed_, mixer_out_);
@@ -3722,8 +3945,15 @@ void FastForward::run_layer(std::uint32_t l) {
       }
       bd_split(bd_mixer);
       kernels::gpu_hc_write(stack, mixer_out_, inject_, streams, hidden, nullptr);
-      kernels::gpu_hc_read_with_scratch(stack, nm_f, up_f, di_f, inj_f, streams, hidden, lowrank,
-                                        1.0f, g_.eps, mixed_, xn_, lo_, gate_, inject_, nullptr);
+      if (hc_q8_f) {
+        kernels::gpu_hc_read_q8_with_scratch(stack, nm_f, hc_up_q8[1], hc_di_q8[1], hc_inj_q8[1],
+                                             streams, hidden, lowrank, 1.0f, g_.eps, mixed_,
+                                             xn_, lo_, inject_, nullptr);
+      } else {
+        kernels::gpu_hc_read_with_scratch(stack, nm_f, hc_up_f32[1], hc_di_f32[1], hc_inj_f32[1],
+                                          streams, hidden, lowrank, 1.0f, g_.eps, mixed_, xn_,
+                                          lo_, gate_, inject_, nullptr);
+      }
       bd_split(bd_hc);
       if (g_.layer_moe[l]) {
         moe_step(mixed_, ffn_out_);
@@ -3792,17 +4022,55 @@ void FastForward::finish() {
   }
   if (logits_ != nullptr) {
     const std::string lm_name = adapter_->tensor_name(p_, 0, arch::TensorRole::LmHead);
-    const std::size_t lm_hits_before = weight_hits_;
-    DevWeight lm = cached_weight(lm_name, g_.vocab, hidden, "lm_head", false, false, ppool_);
-    if (weight_hits_ > lm_hits_before) lm_head_hit_ = true;
-    float* d_logits =
-        static_cast<float*>(ppool_.alloc(static_cast<std::size_t>(g_.vocab) * sizeof(float), "logits"));
-    gemv_dev(lm, final_, d_logits);
-    logits_->assign(g_.vocab, 0.0f);
-    ck(cudaMemcpyAsync(logits_->data(), d_logits,
-                       static_cast<std::size_t>(g_.vocab) * sizeof(float), cudaMemcpyDeviceToHost,
-                       0),
-       "logits D2H");
+    int pruned_tok = -1;
+    bool pruned = false;
+    if (lmhead_prune_) {
+      HostWeight lh = src_.get(lm_name);
+      pruned = lmhead_prune_try_pick(lh, table_, call_dev_, final_, static_cast<int>(hidden),
+                                     static_cast<int>(g_.vocab), stats_ || breakdown_,
+                                     &pruned_tok);
+    }
+    if (pruned && !lmhead_prune_verify_) {
+      // 贪心专用稀疏输出：仅 picked token 置 1.0f（host sampler 的 argmax 取到该 token），
+      // 其余置 0.0f；不产出真实 logits（opt-in 语义，默认路径不进入这里）。
+      logits_->assign(g_.vocab, 0.0f);
+      (*logits_)[static_cast<std::size_t>(pruned_tok)] = 1.0f;
+    } else {
+      const std::size_t lm_hits_before = weight_hits_;
+      DevWeight lm = cached_weight(lm_name, g_.vocab, hidden, "lm_head", false, false, ppool_);
+      if (weight_hits_ > lm_hits_before) lm_head_hit_ = true;
+      float* d_logits =
+          static_cast<float*>(ppool_.alloc(static_cast<std::size_t>(g_.vocab) * sizeof(float), "logits"));
+      gemv_dev(lm, final_, d_logits);
+      logits_->assign(g_.vocab, 0.0f);
+      ck(cudaMemcpyAsync(logits_->data(), d_logits,
+                         static_cast<std::size_t>(g_.vocab) * sizeof(float), cudaMemcpyDeviceToHost,
+                         0),
+         "logits D2H");
+      if (pruned && lmhead_prune_verify_) {
+        // 先等 D2H 完成再逐项对账（仅 VERIFY 模式；正常路径的同步在 finish 末尾）。
+        ck(cudaStreamSynchronize(0), "lm_head verify sync");
+        std::size_t argmax = 0;
+        float best = -3.0e38f;
+        float second = -3.0e38f;
+        for (std::size_t i = 0; i < logits_->size(); ++i) {
+          const float v = (*logits_)[i];
+          if (v > best) {
+            second = best;
+            best = v;
+            argmax = i;
+          } else if (v > second) {
+            second = v;
+          }
+        }
+        const bool match = (argmax == static_cast<std::size_t>(pruned_tok));
+        std::fprintf(stderr,
+                     "[gpu-lmhead-prune-verify] tokens=%zu picked=%d full_argmax=%zu match=%d "
+                     "logit=%.6f second=%.6f gap=%.6f\n",
+                     ntok_, pruned_tok, argmax, match ? 1 : 0, best, second, best - second);
+        std::fflush(stderr);
+      }
+    }
   }
   ck(cudaStreamSynchronize(0), "gpu_model: final sync");
   ppool_bytes_ = ppool_.total_bytes();
@@ -3872,6 +4140,18 @@ void FastForward::run() {
   {
     const char* da = std::getenv("PT10_MOE_DECODE_ASYNC");
     decode_async_ = !(da != nullptr && da[0] == '0' && da[1] == '\0');
+  }
+  // M12-3：HC Q8_0 直读开关（默认开；仅 "0" 退回旧 F32 展开路径）。
+  {
+    const char* hq = std::getenv("PT10_HC_Q8_DIRECT");
+    hc_q8_direct_ = !(hq != nullptr && hq[0] == '0' && hq[1] == '\0');
+  }
+  // M12-3：lmhead_prune_sm75 接入（opt-in，默认关）；VERIFY 仅用于对账。
+  {
+    const char* lp = std::getenv("PT10_GPU_LMHEAD_PRUNE");
+    lmhead_prune_ = (lp != nullptr && lp[0] == '1');
+    const char* lv = std::getenv("PT10_GPU_LMHEAD_PRUNE_VERIFY");
+    lmhead_prune_verify_ = lmhead_prune_ && (lv != nullptr && lv[0] == '1');
   }
 
   const std::uint32_t hidden = g_.hidden;
