@@ -93,21 +93,20 @@ __global__ void hc_xn_batch_kernel(const float* const* __restrict__ stacks,
 // M11-3：融合 HC lo + inject。
 // down_inject 权重连续 [lowrank + streams, width]：行 r < lowrank 走 down 产生 lo，
 // 行 r >= lowrank 走 inject_rows 产生 inject_out（与旧 hc_inject 的 2*sigmoid 表达式一致）。
-// 网格 (token tile, row tile)：每 block 覆盖 RT 行 × BT=8 token（1 warp = 1 token），
+// 网格 (row tile, token tile)：每 block 覆盖 RT 行 × BT token（1 warp = 1 token，blockDim=BT*32），
 // 逐 K 块（KC=256）把 [BT, KC] xn 与 [RT, KC] 权重复用进 shared。
 // 逐位一致：每槽 k 对应原 256 线程 kernel 的 tid = lane + 32*k，块序递增 → 每槽 acc += w*x
 // 的累加顺序与旧 kernel 完全相同；收尾沿用 warp256_tree_sum（128→1 同一加法树）。
-template <int RT>
-__global__ void hc_lo_inject_fused_kernel(const float* __restrict__ down,
-                                          const float* __restrict__ inject_rows, long long streams,
-                                          long long hidden, long long lowrank, long long ntok,
-                                          const float* __restrict__ xn, float* __restrict__ lo,
-                                          float* __restrict__ inject_out, long long total_rows) {
+template <int RT, int BT>
+__global__ void __launch_bounds__(BT * 32) hc_lo_inject_fused_kernel(
+    const float* __restrict__ down, const float* __restrict__ inject_rows, long long streams,
+    long long hidden, long long lowrank, long long ntok, const float* __restrict__ xn,
+    float* __restrict__ lo, float* __restrict__ inject_out, long long total_rows) {
   constexpr int KC = 256;
-  constexpr int BT = 8;
+  constexpr int kNThreads = BT * 32;
   const long long width = streams * hidden;
-  const long long r0 = (long long)blockIdx.y * RT;
-  const long long t0 = (long long)blockIdx.x * BT;
+  const long long r0 = (long long)blockIdx.x * RT;
+  const long long t0 = (long long)blockIdx.y * BT;
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   __shared__ __align__(16) float sh_x[BT][KC];
@@ -140,7 +139,7 @@ __global__ void hc_lo_inject_fused_kernel(const float* __restrict__ down,
     const bool vec = full && ((width & 3) == 0);
     if (vec) {
       constexpr int kVecPerRow = KC / 4;
-      for (int idx4 = threadIdx.x; idx4 < BT * kVecPerRow; idx4 += kThreads) {
+      for (int idx4 = threadIdx.x; idx4 < BT * kVecPerRow; idx4 += kNThreads) {
         const int ti = idx4 / kVecPerRow;
         const int col = (idx4 % kVecPerRow) * 4;
         float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -150,7 +149,7 @@ __global__ void hc_lo_inject_fused_kernel(const float* __restrict__ down,
         }
         *reinterpret_cast<float4*>(&sh_x[ti][col]) = v;
       }
-      for (int idx4 = threadIdx.x; idx4 < RT * kVecPerRow; idx4 += kThreads) {
+      for (int idx4 = threadIdx.x; idx4 < RT * kVecPerRow; idx4 += kNThreads) {
         const int ri = idx4 / kVecPerRow;
         const int col = (idx4 % kVecPerRow) * 4;
         float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -160,12 +159,16 @@ __global__ void hc_lo_inject_fused_kernel(const float* __restrict__ down,
         *reinterpret_cast<float4*>(&sh_w[ri][col]) = v;
       }
     } else {
-      const long long col = threadIdx.x;
-      for (int ti = 0; ti < BT; ++ti) {
+      for (int idx = threadIdx.x; idx < BT * KC; idx += kNThreads) {
+        const int ti = idx >> 8;
+        const int col = idx & (KC - 1);
         const long long tt = t0 + ti;
-        sh_x[ti][col] = (tt < ntok && base + col < width) ? xn[tt * width + base + col] : 0.0f;
+        sh_x[ti][col] =
+            (tt < ntok && base + col < width) ? xn[tt * width + base + col] : 0.0f;
       }
-      for (int ri = 0; ri < RT; ++ri) {
+      for (int idx = threadIdx.x; idx < RT * KC; idx += kNThreads) {
+        const int ri = idx >> 8;
+        const int col = idx & (KC - 1);
         sh_w[ri][col] = (wrow[ri] != nullptr && base + col < width)
                             ? wrow[ri][base + col]
                             : 0.0f;
@@ -218,16 +221,18 @@ __global__ void hc_lo_inject_fused_kernel(const float* __restrict__ down,
 // M11-3：融合 HC gate + mixed（低秩 <= 256 快路径，去 gate 中间张量）。
 // 网格 hidden/8 个 block，每 warp 负责一个输出列 d 的全部 STREAMS 个通道行
 // up[c*hidden+d, 0..lowrank)；权重槽位（每 lane 8 个 r = lane+32k）常驻寄存器跨 token 复用。
-// 每 block 按 BTG=16 token 分块把 [BTG, 256] lo 一次装入 shared 复用。
+// 每 block 按 BTG=16 token 分块把 [BTG, 256] lo 一次装入 shared 复用；token 两两配对处理
+// 以提高独立累加链的 ILP（两次 warp256_tree_sum 交错隐藏 shuffle 延迟）。
 // 逐位一致：gate 点积沿用旧 SMALL 路径的单槽表达式 + warp256_tree_sum；mixed 的 c 累加与
 // /streams 顺序与原 hc_mixed_kernel 相同（只有 lane 0 写回）。
-template <int STREAMS>
-__global__ void hc_gate_mixed_fused_kernel(const float* __restrict__ up, long long hidden,
-                                           long long lowrank, long long ntok,
-                                           const float* __restrict__ lo,
-                                           const float* __restrict__ xn, float* __restrict__ mixed) {
+template <int STREAMS, bool FULL256>
+__global__ void __launch_bounds__(256) hc_gate_mixed_fused_kernel(
+    const float* __restrict__ up, long long hidden, long long lowrank, long long ntok,
+    const float* __restrict__ lo, const float* __restrict__ xn, float* __restrict__ mixed,
+    int n_chunks) {
   constexpr int BTG = 16;
   constexpr int RL = 256;
+  constexpr int kThreadsG = 256;
   const long long width = (long long)STREAMS * hidden;
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
@@ -243,53 +248,86 @@ __global__ void hc_gate_mixed_fused_kernel(const float* __restrict__ up, long lo
 #pragma unroll
       for (int k = 0; k < 8; ++k) {
         const int r = lane + 32 * k;
-        wreg[c][k] = (r < lowrank) ? row[r] : 0.0f;
+        wreg[c][k] = (FULL256 || r < lowrank) ? row[r] : 0.0f;
       }
     }
   }
 
-  for (long long t0 = 0; t0 < ntok; t0 += BTG) {
-    if (lowrank == RL && t0 + BTG <= ntok) {
+  const int chunk = static_cast<int>(blockIdx.y);
+  for (long long t0 = (long long)chunk * BTG; t0 < ntok; t0 += (long long)n_chunks * BTG) {
+    const long long nt = (ntok - t0 < BTG) ? (ntok - t0) : BTG;
+    if (FULL256 && t0 + BTG <= ntok) {
       constexpr int kVecPerRow = RL / 4;
-      for (int idx4 = tid; idx4 < BTG * kVecPerRow; idx4 += kThreads) {
+      for (int idx4 = tid; idx4 < BTG * kVecPerRow; idx4 += kThreadsG) {
         const int ti = idx4 / kVecPerRow;
         const int col = (idx4 % kVecPerRow) * 4;
         const float4 v = *reinterpret_cast<const float4*>(lo + (t0 + ti) * lowrank + col);
         *reinterpret_cast<float4*>(&sh_lo[ti][col]) = v;
       }
     } else {
-      for (int ti = 0; ti < BTG; ++ti) {
+      for (int idx = tid; idx < BTG * RL; idx += kThreadsG) {
+        const int ti = idx >> 8;
+        const int col = idx & (RL - 1);
         const long long t = t0 + ti;
         float v = 0.0f;
-        if (t < ntok && (long long)tid < lowrank) v = lo[t * lowrank + tid];
-        sh_lo[ti][tid] = v;
+        if (t < ntok && (long long)col < lowrank) v = lo[t * lowrank + col];
+        sh_lo[ti][col] = v;
       }
     }
     __syncthreads();
     if (d < hidden) {
-      for (int ti = 0; ti < BTG; ++ti) {
-        const long long t = t0 + ti;
-        if (t >= ntok) break;
-        float g[STREAMS];
+      int ti = 0;
+      for (; ti + 1 < nt; ti += 2) {
+        const long long ta = t0 + ti;
+        const long long tb = ta + 1;
+        float acca = 0.0f;
+        float accb = 0.0f;
 #pragma unroll
         for (int c = 0; c < STREAMS; ++c) {
-          float p[8];
+          float pa[8];
+          float pb[8];
 #pragma unroll
           for (int k = 0; k < 8; ++k) {
             const int r = lane + 32 * k;
-            float acc = 0.0f;
-            if (r < lowrank) acc += wreg[c][k] * sh_lo[ti][r];
-            p[k] = acc;
+            float va = 0.0f;
+            float vb = 0.0f;
+            if (FULL256 || r < lowrank) {
+              va += wreg[c][k] * sh_lo[ti][r];
+              vb += wreg[c][k] * sh_lo[ti + 1][r];
+            }
+            pa[k] = va;
+            pb[k] = vb;
           }
-          const float v = warp256_tree_sum(p);
-          g[c] = 1.0f / (1.0f + expf(-v));
+          const float va0 = warp256_tree_sum(pa);
+          const float vb0 = warp256_tree_sum(pb);
+          const float ga = 1.0f / (1.0f + expf(-va0));
+          const float gb = 1.0f / (1.0f + expf(-vb0));
+          acca += ga * xn[ta * width + c * hidden + d];
+          accb += gb * xn[tb * width + c * hidden + d];
         }
         if (lane == 0) {
-          float acc = 0.0f;
-#pragma unroll
-          for (int c = 0; c < STREAMS; ++c) acc += g[c] * xn[t * width + c * hidden + d];
-          mixed[t * hidden + d] = acc / (float)STREAMS;
+          mixed[ta * hidden + d] = acca / (float)STREAMS;
+          mixed[tb * hidden + d] = accb / (float)STREAMS;
         }
+      }
+      if (ti < nt) {
+        const long long ta = t0 + ti;
+        float acca = 0.0f;
+#pragma unroll
+        for (int c = 0; c < STREAMS; ++c) {
+          float pa[8];
+#pragma unroll
+          for (int k = 0; k < 8; ++k) {
+            const int r = lane + 32 * k;
+            float va = 0.0f;
+            if (FULL256 || r < lowrank) va += wreg[c][k] * sh_lo[ti][r];
+            pa[k] = va;
+          }
+          const float va0 = warp256_tree_sum(pa);
+          const float ga = 1.0f / (1.0f + expf(-va0));
+          acca += ga * xn[ta * width + c * hidden + d];
+        }
+        if (lane == 0) mixed[ta * hidden + d] = acca / (float)STREAMS;
       }
     }
     __syncthreads();
@@ -678,33 +716,56 @@ void hc_read_batch(const float* const* stacks_dev, const float* norm, const floa
   const long long total_rows = lowrank + (has_inject ? streams : 0);
   {
     constexpr int RT = 4;
-    constexpr int BT = 8;
-    const dim3 grid(static_cast<unsigned>(grid_ceil(ntok, BT)),
-                    static_cast<unsigned>(grid_ceil(total_rows, RT)));
-    hc_lo_inject_fused_kernel<RT><<<grid, kThreads, 0, s>>>(
+    constexpr int BT = 16;
+    const dim3 grid(static_cast<unsigned>(grid_ceil(total_rows, RT)),
+                    static_cast<unsigned>(grid_ceil(ntok, BT)));
+    hc_lo_inject_fused_kernel<RT, BT><<<grid, BT * 32, 0, s>>>(
         down, has_inject ? inject_rows : nullptr, streams, hidden, lowrank, ntok, xn, lo,
         has_inject ? inject_out : nullptr, total_rows);
     ck(cudaGetLastError(), "hc_lo_inject_fused launch");
   }
   // gate + mixed 融合（去 gate 中间张量；lowrank<=256 且 streams<=4 走 shared 快路径）
   if (lowrank <= 256 && streams >= 1 && streams <= 4) {
-    const unsigned blocks = static_cast<unsigned>(grid_ceil(hidden, 8));
+    const int n_chunks = (ntok >= 64) ? 4 : 1;
+    const dim3 blocks(static_cast<unsigned>(grid_ceil(hidden, 8)),
+                      static_cast<unsigned>(n_chunks));
+    const bool full256 = (lowrank == 256);
     switch (streams) {
       case 1:
-        hc_gate_mixed_fused_kernel<1><<<blocks, kThreads, 0, s>>>(up, hidden, lowrank, ntok, lo,
-                                                                  xn, mixed);
+        if (full256) {
+          hc_gate_mixed_fused_kernel<1, true><<<blocks, kThreads, 0, s>>>(up, hidden, lowrank, ntok,
+                                                                          lo, xn, mixed, n_chunks);
+        } else {
+          hc_gate_mixed_fused_kernel<1, false><<<blocks, kThreads, 0, s>>>(
+              up, hidden, lowrank, ntok, lo, xn, mixed, n_chunks);
+        }
         break;
       case 2:
-        hc_gate_mixed_fused_kernel<2><<<blocks, kThreads, 0, s>>>(up, hidden, lowrank, ntok, lo,
-                                                                  xn, mixed);
+        if (full256) {
+          hc_gate_mixed_fused_kernel<2, true><<<blocks, kThreads, 0, s>>>(up, hidden, lowrank, ntok,
+                                                                          lo, xn, mixed, n_chunks);
+        } else {
+          hc_gate_mixed_fused_kernel<2, false><<<blocks, kThreads, 0, s>>>(
+              up, hidden, lowrank, ntok, lo, xn, mixed, n_chunks);
+        }
         break;
       case 3:
-        hc_gate_mixed_fused_kernel<3><<<blocks, kThreads, 0, s>>>(up, hidden, lowrank, ntok, lo,
-                                                                  xn, mixed);
+        if (full256) {
+          hc_gate_mixed_fused_kernel<3, true><<<blocks, kThreads, 0, s>>>(up, hidden, lowrank, ntok,
+                                                                          lo, xn, mixed, n_chunks);
+        } else {
+          hc_gate_mixed_fused_kernel<3, false><<<blocks, kThreads, 0, s>>>(
+              up, hidden, lowrank, ntok, lo, xn, mixed, n_chunks);
+        }
         break;
       default:
-        hc_gate_mixed_fused_kernel<4><<<blocks, kThreads, 0, s>>>(up, hidden, lowrank, ntok, lo,
-                                                                  xn, mixed);
+        if (full256) {
+          hc_gate_mixed_fused_kernel<4, true><<<blocks, kThreads, 0, s>>>(up, hidden, lowrank, ntok,
+                                                                          lo, xn, mixed, n_chunks);
+        } else {
+          hc_gate_mixed_fused_kernel<4, false><<<blocks, kThreads, 0, s>>>(
+              up, hidden, lowrank, ntok, lo, xn, mixed, n_chunks);
+        }
         break;
     }
     ck(cudaGetLastError(), "hc_gate_mixed_fused launch");

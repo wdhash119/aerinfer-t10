@@ -265,6 +265,8 @@ int main() {
       {"s2_h33_lr128_n9", 2, 33, 128, 9, true},
       {"s1_h64_lr256_n3", 1, 64, 256, 3, true},
       {"s3_h17_lr255_n11", 3, 17, 255, 11, true},
+      {"s4_h64_lr256_n70_chunks", 4, 64, 256, 70, true},
+      {"s2_h33_lr128_n70_chunks", 2, 33, 128, 70, true},
       {"s4_h64_lr300_n5_fallback", 4, 64, 300, 5, true},
       {"s5_h32_lr256_n4_fallback", 5, 32, 256, 4, true},
       {"s4_h7_lr1_n1_min", 4, 7, 1, 1, true},
