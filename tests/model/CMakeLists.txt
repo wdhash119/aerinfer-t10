@@ -70,3 +70,11 @@ target_compile_options(pt10_test_gdn_batch PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>
   $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffp-contract=off;-Xptxas=-v>)
 add_test(NAME model_gdn_batch COMMAND pt10_test_gdn_batch)
+
+# pt10_test_moe_expc — M11-5 decode 异步专家上传逐位对拍 + prefill bypass 只读热池命中。
+add_executable(pt10_test_moe_expc test_moe_expc.cu)
+target_link_libraries(pt10_test_moe_expc PRIVATE pt10_model pt10_arch pt10_gguf)
+target_compile_options(pt10_test_moe_expc PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>
+  $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffp-contract=off;-Xptxas=-v>)
+add_test(NAME model_moe_expc COMMAND pt10_test_moe_expc)

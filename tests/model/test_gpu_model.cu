@@ -1640,10 +1640,13 @@ void test_synthetic_moe_batch_async() {
   };
   for (int nt : {9, 12, 17}) run_cmp(make_toks(nt, 0));
 
-  // M10-1（T-55）第二批：ntok>=512 的批处理预填 expert-cache bypass：
-  //   - bypass 不 lookup/不 digest/不分配/不插入/不改已有 cache（entries/entry_bytes/slab/
-  //     evictions 不变，hits 增量 0，misses/fallbacks 增量=3*batch_experts，fallback_bytes
-  //     增量=misses*slice_bytes）；
+  // M10-1（T-55）第二批 + M11-5（T-12）只读热池命中：ntok>=512 的批处理预填 expert-cache
+  // bypass：
+  //   - bypass 不做插入/驱逐/不碰 slab/entries/LRU：entry_count/entry_bytes/slab_bytes 不变、
+  //     evictions 增量 0；先按 key+digest 只读查 expert cache，命中直接复用（hits 增量 = 命中
+  //     切片数、bytes_saved 增量 = hits*slice_bytes）；未命中保持 lpool fallback 上传
+  //     （misses/fallbacks 增量 = 未命中切片数、fallback_bytes 增量 = misses*slice_bytes）；
+  //     hits+misses 增量 = 3*batch_experts；
   //   - 数值与旧逐 token 路径逐位一致。
   {
     env.set("PT10_GPU_MOE_BATCH", "1");
@@ -1676,16 +1679,19 @@ void test_synthetic_moe_batch_async() {
           "bypass ntok=512 counters: layers=%llu experts=%llu slices=%llu",
           (unsigned long long)bi.batch_layers, (unsigned long long)bi.batch_experts,
           (unsigned long long)bi.expert_slices);
+    // M11-5：bypass 只读热池命中——不得插入/驱逐/改变 cache 成员与 slab（命中/未命中都只读）。
     CHECK(ea.entry_count == eb.entry_count && ea.entry_bytes == eb.entry_bytes &&
-              ea.slab_bytes == eb.slab_bytes && d_ev == 0 && d_hit == 0,
+              ea.slab_bytes == eb.slab_bytes && d_ev == 0,
           "bypass ntok=512 touched existing cache: entries %zu->%zu bytes %zu->%zu slab "
           "%zu->%zu evict_d=%zu hit_d=%zu",
           eb.entry_count, ea.entry_count, eb.entry_bytes, ea.entry_bytes, eb.slab_bytes,
           ea.slab_bytes, d_ev, d_hit);
-    CHECK(d_miss == bi.expert_slices && d_fb == bi.expert_slices &&
-              d_fbb == d_miss * slice_bytes_b,
-          "bypass ntok=512 cache accounting: misses_d=%zu fb_d=%zu fbytes_d=%zu expected=%zu",
-          d_miss, d_fb, d_fbb, bi.expert_slices * slice_bytes_b);
+    const std::size_t d_saved = ea.bytes_saved - eb.bytes_saved;
+    CHECK(d_hit + d_miss == bi.expert_slices && d_fb == d_miss &&
+              d_fbb == d_miss * slice_bytes_b && d_saved == d_hit * slice_bytes_b,
+          "bypass ntok=512 cache accounting: hit_d=%zu miss_d=%zu saved_d=%zu fb_d=%zu "
+          "fbytes_d=%zu slices=%zu",
+          d_hit, d_miss, d_saved, d_fb, d_fbb, bi.expert_slices);
     env.set("PT10_GPU_MOE_BATCH", "0");
     GpuModelState sr512;
     init_synth_state(p, g, sr512);

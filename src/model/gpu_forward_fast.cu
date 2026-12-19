@@ -570,7 +570,9 @@ inline WeightCacheEntry* weight_cache_lru_victim_locked(WeightCache& c, std::uin
 /// （超预算时按 LRU 驱逐未被本 epoch/pin 保护的条目）。失败返回 false（调用方回退流式上传）。
 inline bool weight_cache_alloc_locked(WeightCache& c, std::size_t bytes, std::uint64_t epoch,
                                       std::size_t budget, int dev, WeightSlab** out_slab,
-                                      std::size_t* out_offset, void** out_ptr) {
+                                      std::size_t* out_offset, void** out_ptr,
+                                      bool* out_device_oom = nullptr) {
+  if (out_device_oom != nullptr) *out_device_oom = false;
   const std::size_t aligned = weight_slab_align(bytes);
   if (aligned > budget) return false;
   // 预算被下调到已分配容量之下：先按 LRU 驱逐旧条目/释放 slab 直到满足预算。
@@ -642,6 +644,8 @@ inline bool weight_cache_alloc_locked(WeightCache& c, std::size_t bytes, std::ui
         cudaError_t cerr = cudaMalloc(&ptr, chunk_bytes);
         if (cerr != cudaSuccess) {
           (void)cudaGetLastError();
+          // M11-5：区分「预算不足/暂无可驱逐项」与「设备 OOM」以便调用侧给出明确提示。
+          if (out_device_oom != nullptr) *out_device_oom = true;
           return false;
         }
         c.chunks.push_back(WeightCache::ArenaChunk{ptr, chunk_bytes, cap, dev});
@@ -1344,6 +1348,15 @@ class MoeExpertUploader {
     s.pending = true;
   }
 
+  /// M11-5：decode 专用直传（不做 pinned 拷贝，直接从调用方 host 源在 copy_stream 上异步
+  /// H2D；pageable 源的 staging 拷贝在 API 内同步完成，DMA 与主 stream 计算重叠）。
+  /// 目标生命周期由调用方保证（cache pin / lpool 层窗口 + 主 stream 事件等待）。
+  void enqueue_direct(void* dst, const void* src, std::size_t bytes, const char* what) {
+    ensure_init();
+    cudaError_t err = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, copy_stream_);
+    if (err != cudaSuccess) throw Error(Error::Code::Device, what, cudaGetErrorString(err));
+  }
+
   void record_done(std::size_t ring_slot) {
     ck(cudaEventRecord(done_ev_[ring_slot], copy_stream_), "moe expert upload event record");
   }
@@ -1483,13 +1496,16 @@ class FastForward {
   template <bool kAsync>
   const void* expert_slice_impl(const RawExps& r, std::uint64_t e,
                                 std::unordered_map<std::uint64_t, const void*>& cache,
-                                const char* what, bool* did_upload, bool bypass_cache);
+                                const char* what, bool* did_upload, bool bypass_cache,
+                                bool direct_upload = false);
   /// M10-1（T-55）：批量路径专用，缓存语义与 expert_slice 逐项相同，miss 的 H2D 走 pinned
-  /// 异步 staging（did_upload 返回本调用是否实际 enqueue 了上传）。bypass_cache=true 时
-  /// 不查/不写 expert cache，直接走 lpool fallback 上传（仅计入 miss/fallback 计数）。
+  /// 异步 staging（did_upload 返回本调用是否实际 enqueue 了上传）。M11-5：bypass_cache=true
+  /// 时先对 expert cache 做只读查找（命中直接返回已有设备指针并 pin，不插入/不驱逐/不改
+  /// LRU）；未命中仍走 lpool fallback 上传（仅计入 miss/fallback 计数）。
   const void* expert_slice_async(const RawExps& r, std::uint64_t e,
                                  std::unordered_map<std::uint64_t, const void*>& cache,
-                                 const char* what, bool* did_upload, bool bypass_cache);
+                                 const char* what, bool* did_upload, bool bypass_cache,
+                                 bool direct_upload = false);
   void finish();
 
   const GpuModelGeom& g_;
@@ -1568,6 +1584,8 @@ class FastForward {
   // M7-2：routed expert 切片跨调用缓存（独立实例/预算/统计；不影响上面的层/全局缓存语义）。
   GpuExpertCacheInfo expert_t0_info_{};
   std::vector<WeightCacheEntry*> pinned_expert_entries_;
+  std::size_t expert_budget_ = 0;  ///< M11-5：本次调用解析的 expert cache 预算（避免每切片 getenv）
+  int call_dev_ = -1;              ///< M11-5：本次调用 CUDA 设备（避免每切片 cudaGetDevice）
   std::size_t expert_hits_ = 0;
   std::size_t expert_misses_ = 0;
   std::size_t expert_saved_bytes_ = 0;
@@ -1644,6 +1662,7 @@ class FastForward {
   PrefillBufs pre_;
   MoeExpertUploader uploader_;  ///< M10-1：批处理专家切片异步 H2D（仅批量路径使用）
   bool moe_batch_on_ = false;
+  bool decode_async_ = true;  ///< M11-5：decode moe_step 专家异步预取（PT10_MOE_DECODE_ASYNC=0 关闭）
   MoeBatchMode moe_batch_mode_ = MoeBatchMode::kAuto;
   const char* moe_batch_mode_name_ = "auto";
   std::size_t moe_batch_layers_ = 0;
@@ -2490,7 +2509,7 @@ template <bool kAsync>
 const void* FastForward::expert_slice_impl(
     const RawExps& r, std::uint64_t e,
     std::unordered_map<std::uint64_t, const void*>& cache, const char* what,
-    bool* did_upload, bool bypass_cache) {
+    bool* did_upload, bool bypass_cache, bool direct_upload) {
   if (did_upload != nullptr) *did_upload = false;
   auto it = cache.find(e);
   if (it != cache.end()) return it->second;
@@ -2500,20 +2519,59 @@ const void* FastForward::expert_slice_impl(
   bool need_upload = true;
   WeightCache& ec = expert_cache();
   if (bypass_cache) {
-    // M10-1：大批量预填 bypass。保留与预算=0/回退口径一致的统计计数（misses/fallbacks/
-    // fallback_bytes 自洽），不碰已有缓存条目/slab/LRU/evictions；目标入本次调用 lpool_。
+    // M11-5：bypass 只读热池命中。仍不做插入/驱逐/LRU touch（不改变缓存成员与顺序），
+    // 但先按 key（含内容摘要）只读查 expert_cache：命中直接返回已有设备指针（pin 保护本次
+    // 调用；预算=0/设备切换/未命中不视为命中），免于重复 H2D；未命中保持 lpool_ 上传
+    // （统计与预算=0/回退口径一致：misses/fallbacks/fallback_bytes 自洽）。
+    bool ro_hit = false;
+    const int ro_dev = call_dev_;
+    const std::size_t ro_budget = expert_budget_;
     {
       std::lock_guard<std::recursive_mutex> lk(ec.mu);
-      ec.misses += 1;
-      ec.fallbacks += 1;
-      ec.fallback_bytes += bytes;
+      // 冷池/设备不一致快路径：无条目可比对时跳过 digest/key 构造（与旧 bypass 开销一致）。
+      if (ro_dev >= 0 && ro_budget != 0 && ec.device == ro_dev && ec.entry_count > 0) {
+        const std::uint64_t ro_digest = host_weight_digest(host_src, bytes);
+        const std::string ro_key =
+            make_expert_key(ro_dev, table_, cur_layer_, e, what, r, ro_digest);
+        auto kit = ec.by_key.find(ro_key);
+        if (kit != ec.by_key.end()) {
+          WeightCacheEntry* ent = kit->second;
+          if (!ent->orphaned) {
+            // pin 防止本次调用期间被其他调用驱逐/设备切换释放；不改 last_touch/LRU。
+            if (ent->pins == 0 && ec.unpinned > 0) ec.unpinned -= 1;
+            ent->pins += 1;
+            pinned_expert_entries_.push_back(ent);
+            ec.hits += 1;
+            ec.bytes_saved += ent->source_bytes;
+            ++expert_hits_;
+            expert_saved_bytes_ += ent->source_bytes;
+            d = const_cast<void*>(ent->w.raw);
+            ro_hit = true;
+          }
+        }
+      }
+      if (!ro_hit) {
+        // 未命中：不碰已有缓存条目/slab/LRU/evictions；目标入本次调用 lpool_。
+        ec.misses += 1;
+        ec.fallbacks += 1;
+        ec.fallback_bytes += bytes;
+      }
+    }
+    if (ro_hit) {
+      cache.emplace(e, d);
+      ++expert_slices_;
+      return d;
     }
     ++expert_misses_;
     ++expert_fallbacks_;
     expert_fallback_bytes_ += bytes;
     d = lpool_.alloc(bytes, what);
     if constexpr (kAsync) {
-      uploader_.enqueue(d, host_src, bytes, what);
+      if (direct_upload) {
+        uploader_.enqueue_direct(d, host_src, bytes, what);
+      } else {
+        uploader_.enqueue(d, host_src, bytes, what);
+      }
       bytes_uploaded_ += bytes;
     } else {
       h2d(d, host_src, bytes, what);
@@ -2523,8 +2581,8 @@ const void* FastForward::expert_slice_impl(
     ++expert_slices_;
     return d;
   }
-  const int dev = current_cuda_device();
-  const std::size_t budget = expert_cache_budget_bytes();
+  const int dev = call_dev_;
+  const std::size_t budget = expert_budget_;
   {
     std::lock_guard<std::recursive_mutex> lk(ec.mu);
     if (dev < 0 || budget == 0) {
@@ -2550,10 +2608,16 @@ const void* FastForward::expert_slice_impl(
         WeightSlab* slab = nullptr;
         std::size_t off = 0;
         void* dst = nullptr;
-        if (weight_cache_alloc_locked(ec, bytes, epoch_, budget, dev, &slab, &off, &dst)) {
+        bool device_oom = false;
+        if (weight_cache_alloc_locked(ec, bytes, epoch_, budget, dev, &slab, &off, &dst,
+                                      &device_oom)) {
           try {
             if constexpr (kAsync) {
-              uploader_.enqueue(dst, host_src, bytes, what);
+              if (direct_upload) {
+                uploader_.enqueue_direct(dst, host_src, bytes, what);
+              } else {
+                uploader_.enqueue(dst, host_src, bytes, what);
+              }
               bytes_uploaded_ += bytes;
             } else {
               h2d(dst, host_src, bytes, what);
@@ -2575,7 +2639,19 @@ const void* FastForward::expert_slice_impl(
           d = dst;
           need_upload = false;
         } else {
-          // 预算不足/无可驱逐条目：回退到当次调用 lpool_ 上传（语义不变）。
+          // 预算不足/无可驱逐条目/设备 OOM：回退到当次调用 lpool_ 上传（语义不变）。
+          // M11-5：预算超出物理显存导致 cudaMalloc 失败时只告警一次（回退保持正确性）。
+          if (device_oom) {
+            static std::once_flag oom_warn_once;
+            std::call_once(oom_warn_once, [budget]() {
+              std::fprintf(stderr,
+                           "[gpu-expert-cache] WARN: PT10_GPU_EXPERT_CACHE_MB budget=%.1f MB "
+                           "exceeds free device memory (cudaMalloc failed); falling back to "
+                           "per-call upload\n",
+                           static_cast<double>(budget) / 1048576.0);
+              std::fflush(stderr);
+            });
+          }
           ec.misses += 1;
           ec.fallbacks += 1;
           ec.fallback_bytes += bytes;
@@ -2589,7 +2665,11 @@ const void* FastForward::expert_slice_impl(
   if (need_upload) {
     d = lpool_.alloc(bytes, what);
     if constexpr (kAsync) {
-      uploader_.enqueue(d, host_src, bytes, what);
+      if (direct_upload) {
+        uploader_.enqueue_direct(d, host_src, bytes, what);
+      } else {
+        uploader_.enqueue(d, host_src, bytes, what);
+      }
       bytes_uploaded_ += bytes;
     } else {
       h2d(d, host_src, bytes, what);
@@ -2610,8 +2690,8 @@ const void* FastForward::expert_slice(const RawExps& r, std::uint64_t e,
 const void* FastForward::expert_slice_async(const RawExps& r, std::uint64_t e,
                                             std::unordered_map<std::uint64_t, const void*>& cache,
                                             const char* what, bool* did_upload,
-                                            bool bypass_cache) {
-  return expert_slice_impl<true>(r, e, cache, what, did_upload, bypass_cache);
+                                            bool bypass_cache, bool direct_upload) {
+  return expert_slice_impl<true>(r, e, cache, what, did_upload, bypass_cache, direct_upload);
 }
 
 // ---- embedding：默认只上传 token 行（行缓存跨调用命中）；PT10_GPU_CACHE_EMBD=1 时整表缓存 ----
@@ -3386,6 +3466,25 @@ void FastForward::moe_step(const float* xn, float* out) {
   ++old_route_syncs_;
 
   glue::zero_fill(out, hidden);
+  // M11-5：decode 专家异步预取。最终加序保持与旧路径逐位一致：routed 槽位 i=0..top_k-1
+  // 依次 add_scaled_dev(out, y_e, w_i)，再 add_scaled_dev(out, sh, sgate)。shared expert 在
+  // 首批专家 DMA 入队后先算到 m.sh（独立缓冲，不参与 routed 累加顺序），隐藏首批冷启 DMA。
+  const auto run_shared = [&]() {
+    if (!m.has_shared) return;
+    gemv_dev(m.shared_router, xn, m.sscore);
+    kernels::gpu_sigmoid(m.sscore, m.sgate, 1, nullptr);
+    gemv_dev(m.s_gate, xn, m.sg);
+    gemv_dev(m.s_up, xn, m.su);
+    glue::silu_mul(m.sg, m.su, m.sp, m.sw, nullptr);
+    gemv_dev(m.s_down, m.sp, m.sh);
+  };
+  // 有效槽位（跳过 e<0；越界报 Contract，与旧路径同）按槽位 i 升序。
+  struct DecSlot {
+    std::uint32_t i;
+    std::uint64_t ue;
+  };
+  std::vector<DecSlot> active;
+  active.reserve(top_k);
   for (std::uint32_t i = 0; i < top_k; ++i) {
     const std::int32_t e = m.h_expert[i];
     if (e < 0) continue;  // kernel 未写出的槽位
@@ -3394,23 +3493,80 @@ void FastForward::moe_step(const float* xn, float* out) {
       throw Error(Error::Code::Contract, "gpu_model: moe route expert out of range",
                   std::to_string(e));
     }
-    const void* dg = expert_slice(m.gate_exps, ue, m.cache_gate, "exp_gate");
-    const void* du = expert_slice(m.up_exps, ue, m.cache_up, "exp_up");
-    const void* dd = expert_slice(m.down_exps, ue, m.cache_down, "exp_down");
-    slice_gemv(m.gate_exps, dg, xn, m.g);
-    slice_gemv(m.up_exps, du, xn, m.u);
-    glue::silu_mul(m.g, m.u, m.prod, m.exp_w, nullptr);
-    slice_gemv(m.down_exps, dd, m.prod, m.y_e);
-    glue::add_scaled_dev(out, m.y_e, m.d_weight + i, hidden, nullptr);
+    active.push_back(DecSlot{i, ue});
   }
-  if (m.has_shared) {
-    gemv_dev(m.shared_router, xn, m.sscore);
-    kernels::gpu_sigmoid(m.sscore, m.sgate, 1, nullptr);
-    gemv_dev(m.s_gate, xn, m.sg);
-    gemv_dev(m.s_up, xn, m.su);
-    glue::silu_mul(m.sg, m.su, m.sp, m.sw, nullptr);
-    gemv_dev(m.s_down, m.sp, m.sh);
-    glue::add_scaled_dev(out, m.sh, m.sgate, hidden, nullptr);
+  const std::size_t n_active = active.size();
+  bool used_async = false;
+  // M11-5：decode 每 token 的 slice 命中查找/digest 与 H2D 均为 host 侧开销，不能一次性把
+  // top_k 全部解析完（会令主 stream 空闲、host 串行拖慢 decode）。深度 2：先解析首 2 个专家
+  // 后立即启动 shared/专家 0 计算，其余专家在持有 GPU 队列时逐个解析，与主 stream 计算
+  // 重叠（miss 的 DMA 走 enqueue_direct 在 copy stream 上直传 pageable 源，用 copy event
+  // 让主 stream 在该专家计算前等待，避免 pinned 槽位 memcpy 的额外 host 开销）。
+  constexpr std::size_t kDecPrefetch = 2;
+  if (decode_async_ && n_active > 0 && n_active <= MoeExpertUploader::kDoneRing) {
+    const std::size_t depth = std::min(n_active, kDecPrefetch);
+    struct DecPtrs {
+      const void* g;
+      const void* u;
+      const void* d;
+    };
+    std::vector<DecPtrs> ptrs(n_active, DecPtrs{nullptr, nullptr, nullptr});
+    std::vector<char> has_ev(n_active, 0);
+    try {
+      uploader_.ensure_init();
+      auto resolve = [&](std::size_t k) {
+        const std::uint64_t ue = active[k].ue;
+        bool ug = false, uu = false, ud = false;
+        DecPtrs p;
+        p.g = expert_slice_async(m.gate_exps, ue, m.cache_gate, "exp_gate", &ug, false, true);
+        p.u = expert_slice_async(m.up_exps, ue, m.cache_up, "exp_up", &uu, false, true);
+        p.d = expert_slice_async(m.down_exps, ue, m.cache_down, "exp_down", &ud, false, true);
+        ptrs[k] = p;
+        has_ev[k] = (ug || uu || ud) ? 1 : 0;
+        if (has_ev[k]) uploader_.record_done(k % MoeExpertUploader::kDoneRing);
+      };
+      for (std::size_t k = 0; k < depth; ++k) resolve(k);
+      used_async = true;
+      run_shared();
+      for (std::size_t k = 0; k < n_active; ++k) {
+        if (has_ev[k]) uploader_.wait_on_main(k % MoeExpertUploader::kDoneRing);
+        const DecPtrs cur = ptrs[k];
+        const std::uint32_t i = active[k].i;
+        slice_gemv(m.gate_exps, cur.g, xn, m.g);
+        slice_gemv(m.up_exps, cur.u, xn, m.u);
+        glue::silu_mul(m.g, m.u, m.prod, m.exp_w, nullptr);
+        slice_gemv(m.down_exps, cur.d, m.prod, m.y_e);
+        glue::add_scaled_dev(out, m.y_e, m.d_weight + i, hidden, nullptr);
+        if (k + depth < n_active) resolve(k + depth);
+      }
+      if (m.has_shared) glue::add_scaled_dev(out, m.sh, m.sgate, hidden, nullptr);
+    } catch (...) {
+      // 异步上传/事件失败：排空 copy stream 后回退同步路径（清本层去重表，重新取切片）。
+      uploader_.shutdown();
+      m.cache_gate.clear();
+      m.cache_up.clear();
+      m.cache_down.clear();
+      glue::zero_fill(out, hidden);
+      used_async = false;
+    }
+  }
+  if (!used_async) {
+    for (std::size_t k = 0; k < n_active; ++k) {
+      const std::uint32_t i = active[k].i;
+      const std::uint64_t ue = active[k].ue;
+      const void* dg = expert_slice(m.gate_exps, ue, m.cache_gate, "exp_gate");
+      const void* du = expert_slice(m.up_exps, ue, m.cache_up, "exp_up");
+      const void* dd = expert_slice(m.down_exps, ue, m.cache_down, "exp_down");
+      slice_gemv(m.gate_exps, dg, xn, m.g);
+      slice_gemv(m.up_exps, du, xn, m.u);
+      glue::silu_mul(m.g, m.u, m.prod, m.exp_w, nullptr);
+      slice_gemv(m.down_exps, dd, m.prod, m.y_e);
+      glue::add_scaled_dev(out, m.y_e, m.d_weight + i, hidden, nullptr);
+    }
+    if (m.has_shared) {
+      run_shared();
+      glue::add_scaled_dev(out, m.sh, m.sgate, hidden, nullptr);
+    }
   }
 }
 
@@ -3686,6 +3842,37 @@ void FastForward::run() {
   epoch_ = ++g_call_epoch;
   cache_t0_info_ = gpu_weight_cache_info();
   expert_t0_info_ = gpu_expert_cache_info();
+  expert_budget_ = expert_cache_budget_bytes();
+  call_dev_ = current_cuda_device();
+  // M11-5：expert cache 预算设备上限守卫。预算本身是上限而非预分配，但配置值不可行时
+  // 会在运行中撞到设备 OOM（可能先由工作池 cudaMalloc 失败抛出难定位的 "out of memory"）。
+  // 这里按 设备总显存 >= expert + layer + state + 工作缓冲预留(1.5GiB) 做启动前校验，
+  // 超限给出明确 InvalidArgument（不改变状态/不崩溃）。
+  if (expert_budget_ > 0) {
+    std::size_t dev_free = 0, dev_total = 0;
+    if (cudaMemGetInfo(&dev_free, &dev_total) == cudaSuccess && dev_total > 0) {
+      constexpr std::size_t kWorkingReserveBytes = 1536ull << 20;
+      const std::size_t layer_budget = weight_cache_budget_bytes();
+      const std::size_t need =
+          expert_budget_ + layer_budget + kStateCacheBudgetBytes + kWorkingReserveBytes;
+      if (need > dev_total) {
+        char detail[256];
+        std::snprintf(detail, sizeof(detail),
+                      "need=%zu MB > device=%zu MB (expert_budget=%zu layer_budget=%zu "
+                      "state=%zu reserve=%zu)",
+                      need / 1048576, dev_total / 1048576, expert_budget_ / 1048576,
+                      layer_budget / 1048576, kStateCacheBudgetBytes / 1048576,
+                      kWorkingReserveBytes / 1048576);
+        throw Error(Error::Code::InvalidArgument,
+                    "gpu_model: PT10_GPU_EXPERT_CACHE_MB exceeds device memory budget", detail);
+      }
+    }
+  }
+  // M11-5：decode moe_step 异步专家上传开关（默认开；仅 "0" 关闭，回退旧同步路径）。
+  {
+    const char* da = std::getenv("PT10_MOE_DECODE_ASYNC");
+    decode_async_ = !(da != nullptr && da[0] == '0' && da[1] == '\0');
+  }
 
   const std::uint32_t hidden = g_.hidden;
   const std::uint32_t hcw = g_.hc_width;
