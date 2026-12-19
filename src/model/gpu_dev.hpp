@@ -54,6 +54,11 @@ struct GpuWeightCacheInfo {
   std::size_t entry_count = 0;
 };
 
+/// M11-1：若 StateCache 处于 resident 设备权威模式（PT10_GPU_STATE_RESIDENT=1）且归 st 所有，
+/// 惰性把最新设备状态物化回 host（D2H 全量 KV/GDN + shadow 同步 + st.position 更新）。
+/// 默认 kSyncHost 模式或 st 非当前 resident owner 时为无操作。
+void gpu_state_cache_materialize(GpuModelState& st);
+
 GpuWeightCacheInfo gpu_weight_cache_info();
 void gpu_weight_cache_reset_stats();
 

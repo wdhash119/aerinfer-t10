@@ -817,7 +817,7 @@ class TpFastForward {
   float* lo_ = nullptr;
   float* gate_ = nullptr;
   std::vector<float*> stacks_;
-  std::vector<float*> finals_;
+  float* final_ = nullptr;
 
   GdnW gdn_;
   FullW full_;
@@ -2299,14 +2299,13 @@ void TpFastForward::finish() {
                                "output_hc_down.weight", true);
   const float* up = ensure_f32(up_w, ppool_, "output_hc_up.weight");
   const float* down = ensure_f32(down_w, ppool_, "output_hc_down.weight");
-  for (std::size_t t = 0; t < ntok_; ++t) {
-    kernels::gpu_hc_read_with_scratch(stacks_[t], nm, up, down, nullptr, streams, hidden, lowrank,
-                                      1.0f, g_.eps, finals_[t], xn_, lo_, gate_, nullptr,
-                                      nullptr);
-  }
+  // M11-1：final HC 只对最后一个 token 计算（last_hidden_/lm_head 只使用该结果）。
+  kernels::gpu_hc_read_with_scratch(stacks_[ntok_ - 1], nm, up, down, nullptr, streams, hidden,
+                                   lowrank, 1.0f, g_.eps, final_, xn_, lo_, gate_, nullptr,
+                                   nullptr);
   if (last_hidden_ != nullptr) {
     last_hidden_->assign(hidden, 0.0f);
-    ck(cudaMemcpyAsync(last_hidden_->data(), finals_[ntok_ - 1], hidden * sizeof(float),
+    ck(cudaMemcpyAsync(last_hidden_->data(), final_, hidden * sizeof(float),
                        cudaMemcpyDeviceToHost, 0),
        "tp final hidden D2H");
   }
@@ -2320,7 +2319,7 @@ void TpFastForward::finish() {
         throw Error(Error::Code::Contract, "gpu_model tp: lm_head local shape mismatch");
       }
       float* d_local = palloc(static_cast<std::size_t>(nloc), "tp_local_logits");
-      gemv_dev(lm.w, finals_[ntok_ - 1], d_local);
+      gemv_dev(lm.w, final_, d_local);
       const int dev = rt_.options().topology.device_ids.empty()
                           ? static_cast<int>(rt_.rank())
                           : rt_.options().topology.device_ids[rt_.rank()];
@@ -2328,7 +2327,7 @@ void TpFastForward::finish() {
       DeviceBuffer wb(d_whole, static_cast<std::size_t>(g_.vocab) * sizeof(float), dev);
       parallel::tp_allgather_rows(rt_, lb, wb);
     } else if (lm.mode == parallel::TpShardMode::Replicated) {
-      gemv_dev(lm.w, finals_[ntok_ - 1], d_whole);
+      gemv_dev(lm.w, final_, d_whole);
     } else {
       throw Error(Error::Code::Contract, "gpu_model tp: unexpected lm_head shard mode",
                   parallel::to_string(lm.mode));
@@ -2375,10 +2374,9 @@ void TpFastForward::run() {
   lo_ = palloc(g_.hc_lowrank, "hc_lo");
   gate_ = palloc(hcw, "hc_gate");
   stacks_.resize(ntok_);
-  finals_.resize(ntok_);
+  final_ = palloc(hidden, "final");
   for (std::size_t t = 0; t < ntok_; ++t) {
     stacks_[t] = palloc(hcw, "stack");
-    finals_[t] = palloc(hidden, "final");
   }
   ppool_bytes_ = ppool_.total_bytes();
   if (gpu_ple_env_enabled()) {

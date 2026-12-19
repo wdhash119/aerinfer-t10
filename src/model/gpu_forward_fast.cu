@@ -855,6 +855,11 @@ struct StateCache {
   std::vector<std::vector<float>> sh_conv, sh_ssm, sh_keys, sh_values, sh_idx;
   std::size_t device_bytes = 0;
   std::uint64_t hits = 0, misses = 0;
+  // M11-1（T-3）：resident 模式（PT10_GPU_STATE_RESIDENT=1）下设备缓存为权威、host st_ 暂不写回。
+  // resident_owner 指向 host 仍停在 resident_host_pos 的 GpuModelState；host 被改写/切设备/换几何时作废。
+  bool resident_owned = false;
+  const GpuModelState* resident_owner = nullptr;
+  std::uint32_t resident_host_pos = 0;
 };
 
 inline StateCache& state_cache() {
@@ -887,6 +892,9 @@ inline void state_cache_free_buffers(StateCache& c, int cur_dev) {
   c.device_bytes = 0;
   c.cap_pos = 0;
   c.valid = false;
+  c.resident_owned = false;
+  c.resident_owner = nullptr;
+  c.resident_host_pos = 0;
 }
 
 inline void state_cache_sync_device(StateCache& c, int dev) {
@@ -918,6 +926,223 @@ inline std::uint64_t state_geom_hash(const GpuModelGeom& g) {
   mix(g.gdn_hd_k);
   for (std::uint32_t l = 0; l < g.n_layers; ++l) mix(g.layer_full[l] ? 1u : 0u);
   return h;
+}
+
+// ---- M11-1：state cache 校验/物化/基线辅助（默认 kSyncHost 语义不变） ----
+
+// host st_ 与 shadow 在 pos_base 处逐字节一致（与旧 state_cache_validate 同语义，但只用 sc 几何）。
+inline bool state_cache_validate_state(const StateCache& sc, const GpuModelState& st,
+                                       std::uint32_t pos_base) {
+  if (st.full.size() != sc.n_layers || st.gdn.size() != sc.n_layers) return false;
+  if (sc.layer_full.size() != sc.n_layers || sc.layers.size() != sc.n_layers) return false;
+  for (std::uint32_t l = 0; l < sc.n_layers; ++l) {
+    if (sc.layer_full[l]) {
+      const std::size_t n = static_cast<std::size_t>(pos_base) * sc.kv_dim;
+      const GpuModelState::FullSlot& fs = st.full[l];
+      if (fs.keys.size() != n || fs.values.size() != n) return false;
+      if (sc.sh_keys[l].size() != n || sc.sh_values[l].size() != n) return false;
+      if (n > 0) {
+        if (std::memcmp(fs.keys.data(), sc.sh_keys[l].data(), n * sizeof(float)) != 0) return false;
+        if (std::memcmp(fs.values.data(), sc.sh_values[l].data(), n * sizeof(float)) != 0)
+          return false;
+      }
+      if (sc.indexer) {
+        const std::size_t ni = static_cast<std::size_t>(pos_base) * sc.idx_dim;
+        if (fs.indexer_keys.size() != ni) return false;
+        if (sc.sh_idx[l].size() != ni) return false;
+        if (ni > 0 &&
+            std::memcmp(fs.indexer_keys.data(), sc.sh_idx[l].data(), ni * sizeof(float)) != 0)
+          return false;
+      }
+    } else {
+      const std::size_t nh = sc.conv_n;
+      const std::size_t ns = sc.ssm_n;
+      const GpuModelState::GdnSlot& gs = st.gdn[l];
+      if (gs.conv_hist.size() != nh || gs.ssm.size() != ns) return false;
+      if (sc.sh_conv[l].size() != nh || sc.sh_ssm[l].size() != ns) return false;
+      if (nh > 0 &&
+          std::memcmp(gs.conv_hist.data(), sc.sh_conv[l].data(), nh * sizeof(float)) != 0)
+        return false;
+      if (ns > 0 && std::memcmp(gs.ssm.data(), sc.sh_ssm[l].data(), ns * sizeof(float)) != 0)
+        return false;
+    }
+  }
+  return true;
+}
+
+// resident 基线核对：pos_base==0 时 host GDN 空向量等价于全零（与 prepare_state 的 zero_fill 语义一致）。
+inline bool state_cache_baseline_matches(const StateCache& sc, const GpuModelState& st,
+                                         std::uint32_t pos_base) {
+  if (st.full.size() != sc.n_layers || st.gdn.size() != sc.n_layers) return false;
+  if (sc.layer_full.size() != sc.n_layers || sc.layers.size() != sc.n_layers) return false;
+  for (std::uint32_t l = 0; l < sc.n_layers; ++l) {
+    if (sc.layer_full[l]) {
+      const std::size_t n = static_cast<std::size_t>(pos_base) * sc.kv_dim;
+      const GpuModelState::FullSlot& fs = st.full[l];
+      if (fs.keys.size() != n || fs.values.size() != n) return false;
+      if (sc.sh_keys[l].size() != n || sc.sh_values[l].size() != n) return false;
+      if (n > 0) {
+        if (std::memcmp(fs.keys.data(), sc.sh_keys[l].data(), n * sizeof(float)) != 0) return false;
+        if (std::memcmp(fs.values.data(), sc.sh_values[l].data(), n * sizeof(float)) != 0)
+          return false;
+      }
+      if (sc.indexer) {
+        const std::size_t ni = static_cast<std::size_t>(pos_base) * sc.idx_dim;
+        if (fs.indexer_keys.size() != ni) return false;
+        if (sc.sh_idx[l].size() != ni) return false;
+        if (ni > 0 &&
+            std::memcmp(fs.indexer_keys.data(), sc.sh_idx[l].data(), ni * sizeof(float)) != 0)
+          return false;
+      }
+    } else {
+      const std::size_t nh = sc.conv_n;
+      const std::size_t ns = sc.ssm_n;
+      const GpuModelState::GdnSlot& gs = st.gdn[l];
+      if (sc.sh_conv[l].size() != nh || sc.sh_ssm[l].size() != ns) return false;
+      auto matches = [](const std::vector<float>& host, const std::vector<float>& sh,
+                        std::size_t n, bool allow_empty_zero) {
+        if (host.size() == n) {
+          return n == 0 || std::memcmp(host.data(), sh.data(), n * sizeof(float)) == 0;
+        }
+        if (!allow_empty_zero || !host.empty()) return false;
+        for (std::size_t i = 0; i < n; ++i) {
+          if (sh[i] != 0.0f) return false;
+        }
+        return true;
+      };
+      if (!matches(gs.conv_hist, sc.sh_conv[l], nh, pos_base == 0)) return false;
+      if (!matches(gs.ssm, sc.sh_ssm[l], ns, pos_base == 0)) return false;
+    }
+  }
+  return true;
+}
+
+// host 向量尺寸/形状与 resident 基线一致（cheap，仅比较 size 与 position，不做内容 memcmp）。
+inline bool state_cache_host_shape_ok(const StateCache& sc, const GpuModelState& st,
+                                      std::uint32_t host_pos) {
+  if (st.full.size() != sc.n_layers || st.gdn.size() != sc.n_layers) return false;
+  if (sc.layer_full.size() != sc.n_layers || sc.layers.size() != sc.n_layers) return false;
+  if (sc.sh_keys.size() != sc.n_layers || sc.sh_values.size() != sc.n_layers ||
+      sc.sh_idx.size() != sc.n_layers || sc.sh_conv.size() != sc.n_layers ||
+      sc.sh_ssm.size() != sc.n_layers)
+    return false;
+  for (std::uint32_t l = 0; l < sc.n_layers; ++l) {
+    if (sc.layer_full[l]) {
+      const std::size_t n = static_cast<std::size_t>(host_pos) * sc.kv_dim;
+      if (st.full[l].keys.size() != n || st.full[l].values.size() != n) return false;
+      if (sc.sh_keys[l].size() != n || sc.sh_values[l].size() != n) return false;
+      if (sc.indexer) {
+        const std::size_t ni = static_cast<std::size_t>(host_pos) * sc.idx_dim;
+        if (st.full[l].indexer_keys.size() != ni || sc.sh_idx[l].size() != ni) return false;
+      }
+    } else {
+      const std::size_t nh = sc.conv_n;
+      const std::size_t ns = sc.ssm_n;
+      if (sc.sh_conv[l].size() != nh || sc.sh_ssm[l].size() != ns) return false;
+      const bool conv_ok = st.gdn[l].conv_hist.size() == nh ||
+                           (host_pos == 0 && st.gdn[l].conv_hist.empty());
+      const bool ssm_ok =
+          st.gdn[l].ssm.size() == ns || (host_pos == 0 && st.gdn[l].ssm.empty());
+      if (!conv_ok || !ssm_ok) return false;
+    }
+  }
+  return true;
+}
+
+// 把当前 host 状态（pos_base 前缀 / GDN）作为 resident 基线写入 shadow（不触碰 GPU）。
+// pos_base==0 时 GDN 空向量规范化为全零 shadow（与 prepare_state 零填充一致）。
+inline void state_cache_shadow_from_host(StateCache& sc, const GpuModelState& st,
+                                         std::uint32_t pos_base) {
+  (void)pos_base;
+  sc.sh_keys.assign(sc.n_layers, {});
+  sc.sh_values.assign(sc.n_layers, {});
+  sc.sh_idx.assign(sc.n_layers, {});
+  sc.sh_conv.assign(sc.n_layers, {});
+  sc.sh_ssm.assign(sc.n_layers, {});
+  for (std::uint32_t l = 0; l < sc.n_layers; ++l) {
+    if (sc.layer_full[l]) {
+      if (st.full.size() == sc.n_layers) {
+        sc.sh_keys[l] = st.full[l].keys;
+        sc.sh_values[l] = st.full[l].values;
+        if (sc.indexer) sc.sh_idx[l] = st.full[l].indexer_keys;
+      }
+    } else {
+      const std::size_t nh = sc.conv_n;
+      const std::size_t ns = sc.ssm_n;
+      if (st.gdn.size() == sc.n_layers && st.gdn[l].conv_hist.size() == nh) {
+        sc.sh_conv[l] = st.gdn[l].conv_hist;
+      } else {
+        sc.sh_conv[l].assign(nh, 0.0f);
+      }
+      if (st.gdn.size() == sc.n_layers && st.gdn[l].ssm.size() == ns) {
+        sc.sh_ssm[l] = st.gdn[l].ssm;
+      } else {
+        sc.sh_ssm[l].assign(ns, 0.0f);
+      }
+    }
+  }
+}
+
+// 惰性物化：device 权威状态 -> host GpuModelState（全量 D2H + shadow 同步 + position 更新）。
+// 调用前须由调用方核对 host 基线（state_cache_baseline_matches）且 st.position==cached_position。
+inline void state_cache_materialize_host(StateCache& sc, GpuModelState& st) {
+  int prev_dev = -1;
+  (void)cudaGetDevice(&prev_dev);
+  const bool switched = sc.device >= 0 && prev_dev >= 0 && sc.device != prev_dev;
+  if (switched) (void)cudaSetDevice(sc.device);
+  const std::uint32_t pos = sc.cached_position;
+  st.full.resize(sc.n_layers);
+  st.gdn.resize(sc.n_layers);
+  for (std::uint32_t l = 0; l < sc.n_layers; ++l) {
+    const StateLayerDev& slot = sc.layers[l];
+    if (sc.layer_full[l]) {
+      const std::size_t n = static_cast<std::size_t>(pos) * sc.kv_dim;
+      GpuModelState::FullSlot& fs = st.full[l];
+      fs.keys.resize(n);
+      fs.values.resize(n);
+      if (n > 0) {
+        ck(cudaMemcpy(fs.keys.data(), slot.keys, n * sizeof(float), cudaMemcpyDeviceToHost),
+           "state materialize keys D2H");
+        ck(cudaMemcpy(fs.values.data(), slot.values, n * sizeof(float), cudaMemcpyDeviceToHost),
+           "state materialize values D2H");
+      }
+      if (sc.indexer) {
+        const std::size_t ni = static_cast<std::size_t>(pos) * sc.idx_dim;
+        fs.indexer_keys.resize(ni);
+        if (ni > 0) {
+          ck(cudaMemcpy(fs.indexer_keys.data(), slot.indexer, ni * sizeof(float),
+                        cudaMemcpyDeviceToHost),
+             "state materialize indexer D2H");
+        }
+        sc.sh_idx[l] = fs.indexer_keys;
+      } else {
+        fs.indexer_keys.clear();
+        sc.sh_idx[l].clear();
+      }
+      sc.sh_keys[l] = fs.keys;
+      sc.sh_values[l] = fs.values;
+    } else {
+      GpuModelState::GdnSlot& gs = st.gdn[l];
+      gs.conv_hist.resize(sc.conv_n);
+      gs.ssm.resize(sc.ssm_n);
+      if (sc.conv_n > 0) {
+        ck(cudaMemcpy(gs.conv_hist.data(), slot.conv, sc.conv_n * sizeof(float),
+                      cudaMemcpyDeviceToHost),
+           "state materialize conv D2H");
+      }
+      if (sc.ssm_n > 0) {
+        ck(cudaMemcpy(gs.ssm.data(), slot.ssm, sc.ssm_n * sizeof(float),
+                      cudaMemcpyDeviceToHost),
+           "state materialize ssm D2H");
+      }
+      sc.sh_conv[l] = gs.conv_hist;
+      sc.sh_ssm[l] = gs.ssm;
+    }
+  }
+  st.position = pos;
+  sc.resident_owned = false;
+  sc.resident_owner = nullptr;
+  if (switched) (void)cudaSetDevice(prev_dev);
 }
 
 // ---------------------------------------------------------------------------
@@ -1295,7 +1520,7 @@ class FastForward {
   float* lo_ = nullptr;
   float* gate_ = nullptr;
   std::vector<float*> stacks_;
-  std::vector<float*> finals_;
+  float* final_ = nullptr;
 
   GdnW gdn_;
   FullW full_;
@@ -1324,6 +1549,7 @@ class FastForward {
   bool use_state_cache_ = false;
   bool state_cache_hit_ = false;
   bool state_cache_used_ = false;
+  bool state_cache_resident_ = false;
   std::vector<StateLayerDev> call_state_;
   std::size_t state_upload_bytes_ = 0;
   std::size_t state_writeback_bytes_ = 0;
@@ -2614,40 +2840,7 @@ void FastForward::load_moe(std::uint32_t l) {
 // ---- 层状态（GDN conv/ssm；FullAttn KV/indexer KV）M4-2：跨调用设备状态缓存 ----
 
 bool FastForward::state_cache_validate(std::uint32_t pos_base) {
-  StateCache& sc = state_cache();
-  for (std::uint32_t l = 0; l < g_.n_layers; ++l) {
-    if (g_.layer_full[l]) {
-      const std::size_t n = static_cast<std::size_t>(pos_base) * g_.kv_dim;
-      const GpuModelState::FullSlot& fs = st_.full[l];
-      if (fs.keys.size() != n || fs.values.size() != n) return false;
-      if (sc.sh_keys[l].size() != n || sc.sh_values[l].size() != n) return false;
-      if (n > 0) {
-        if (std::memcmp(fs.keys.data(), sc.sh_keys[l].data(), n * sizeof(float)) != 0) return false;
-        if (std::memcmp(fs.values.data(), sc.sh_values[l].data(), n * sizeof(float)) != 0)
-          return false;
-      }
-      if (g_.indexer) {
-        const std::size_t ni = static_cast<std::size_t>(pos_base) * g_.idx_dim;
-        if (fs.indexer_keys.size() != ni) return false;
-        if (sc.sh_idx[l].size() != ni) return false;
-        if (ni > 0 &&
-            std::memcmp(fs.indexer_keys.data(), sc.sh_idx[l].data(), ni * sizeof(float)) != 0)
-          return false;
-      }
-    } else {
-      const std::size_t nh =
-          static_cast<std::size_t>(g_.conv_k > 0 ? g_.conv_k - 1 : 0) * g_.conv_ch;
-      const std::size_t ns =
-          static_cast<std::size_t>(g_.gdn_v_heads) * g_.gdn_hd_v * g_.gdn_hd_k;
-      const GpuModelState::GdnSlot& gs = st_.gdn[l];
-      if (gs.conv_hist.size() != nh || gs.ssm.size() != ns) return false;
-      if (sc.sh_conv[l].size() != nh || sc.sh_ssm[l].size() != ns) return false;
-      if (std::memcmp(gs.conv_hist.data(), sc.sh_conv[l].data(), nh * sizeof(float)) != 0)
-        return false;
-      if (std::memcmp(gs.ssm.data(), sc.sh_ssm[l].data(), ns * sizeof(float)) != 0) return false;
-    }
-  }
-  return true;
+  return state_cache_validate_state(state_cache(), st_, pos_base);
 }
 
 void FastForward::state_cache_prepare(std::uint32_t max_pos, int dev) {
@@ -2657,6 +2850,10 @@ void FastForward::state_cache_prepare(std::uint32_t max_pos, int dev) {
   use_state_cache_ = false;
   state_cache_hit_ = false;
   state_cache_used_ = false;
+  {
+    const char* sr = std::getenv("PT10_GPU_STATE_RESIDENT");
+    state_cache_resident_ = (sr != nullptr && sr[0] != '\0' && std::strcmp(sr, "0") != 0);
+  }
 
   const std::uint32_t conv_n = static_cast<std::uint32_t>(
       static_cast<std::size_t>(g_.conv_k > 0 ? g_.conv_k - 1 : 0) * g_.conv_ch);
@@ -2719,9 +2916,42 @@ void FastForward::state_cache_prepare(std::uint32_t max_pos, int dev) {
     sc.device_bytes = 0;
   }
 
+  // M11-1：resident 所有权处理（惰性物化回 host / 切回 sync / 换 state 对象 / position 跳变）。
+  bool resident_fast_hit = false;
+  if (sc.resident_owned) {
+    const bool same_owner = (sc.resident_owner == &st_);
+    const bool shape_ok = same_owner && state_cache_host_shape_ok(sc, st_, sc.resident_host_pos);
+    if (state_cache_resident_ && same_owner && shape_ok && sc.valid &&
+        sc.cached_position == pos_base_ && st_.position == pos_base_) {
+      // resident 命中：设备状态权威；跳过 host memcmp 校验与 D2H/shadow 写回。
+      resident_fast_hit = true;
+    } else if (same_owner && shape_ok && sc.valid && st_.position == sc.cached_position &&
+               state_cache_baseline_matches(sc, st_, sc.resident_host_pos)) {
+      // 同一 st_ 切回 sync（或离开 resident）且 host 未被改写：从设备缓存惰性物化回 host。
+      state_cache_materialize_host(sc, st_);
+    } else if (!same_owner && sc.valid && sc.resident_owner != nullptr) {
+      // 换了 GpuModelState 对象：先尝试把旧 owner 的设备状态物化回其 host（host 未被改写时），
+      // 避免丢弃其已推进状态；否则保守丢弃设备缓存（不得让新对象复用旧设备状态）。
+      GpuModelState* old = const_cast<GpuModelState*>(sc.resident_owner);
+      if (old->position == sc.cached_position &&
+          state_cache_baseline_matches(sc, *old, sc.resident_host_pos)) {
+        state_cache_materialize_host(sc, *old);
+      } else {
+        sc.resident_owned = false;
+        sc.resident_owner = nullptr;
+        sc.valid = false;
+      }
+    } else {
+      // host 被改写 / position 跳变 / cache 失效：不得误用陈旧设备状态。
+      sc.resident_owned = false;
+      sc.resident_owner = nullptr;
+      sc.valid = false;
+    }
+  }
+
   bool hit = sc.valid && sc.cached_position == pos_base_ && st_.full.size() == g_.n_layers &&
              st_.gdn.size() == g_.n_layers;
-  if (hit) hit = state_cache_validate(pos_base_);
+  if (hit && !resident_fast_hit) hit = state_cache_validate(pos_base_);
   state_cache_hit_ = hit;
   if (hit) {
     ++sc.hits;
@@ -2740,6 +2970,8 @@ void FastForward::state_cache_prepare(std::uint32_t max_pos, int dev) {
   } else {
     ++sc.misses;
     sc.valid = false;
+    sc.resident_owned = false;
+    sc.resident_owner = nullptr;
   }
   if (hit) sc.cached_position = pos_base_;  // 保持既有位置（growth 复制旧区间用）
 
@@ -2830,13 +3062,13 @@ void FastForward::prepare_state(std::uint32_t l, bool full) {
     call_state_[l] = slot;
     const std::size_t n = static_cast<std::size_t>(pos_base_) * kv_dim;
     GpuModelState::FullSlot& fs = st_.full[l];
-    if (fs.keys.size() != n || fs.values.size() != n) {
-      throw Error(Error::Code::Contract, "gpu_model: full-attn KV cache size mismatch",
-                  "layer=" + std::to_string(l) + " keys=" + std::to_string(fs.keys.size()) +
-                      " values=" + std::to_string(fs.values.size()) +
-                      " expected=" + std::to_string(n));
-    }
     if (!state_cache_hit_) {
+      if (fs.keys.size() != n || fs.values.size() != n) {
+        throw Error(Error::Code::Contract, "gpu_model: full-attn KV cache size mismatch",
+                    "layer=" + std::to_string(l) + " keys=" + std::to_string(fs.keys.size()) +
+                        " values=" + std::to_string(fs.values.size()) +
+                        " expected=" + std::to_string(n));
+      }
       if (n > 0) {
         h2d(sd_.keys, fs.keys.data(), n * sizeof(float), "kv keys H2D");
         h2d(sd_.values, fs.values.data(), n * sizeof(float), "kv values H2D");
@@ -2845,15 +3077,17 @@ void FastForward::prepare_state(std::uint32_t l, bool full) {
     }
     if (g_.indexer) {
       const std::size_t ni = static_cast<std::size_t>(pos_base_) * g_.idx_dim;
-      if (fs.indexer_keys.size() != ni) {
-        throw Error(Error::Code::Contract, "gpu_model: full-attn indexer KV cache size mismatch",
-                    "layer=" + std::to_string(l) + " got=" +
-                        std::to_string(fs.indexer_keys.size()) +
-                        " expected=" + std::to_string(ni));
-      }
-      if (!state_cache_hit_ && ni > 0) {
-        h2d(sd_.indexer_keys, fs.indexer_keys.data(), ni * sizeof(float), "indexer keys H2D");
-        state_upload_bytes_ += ni * sizeof(float);
+      if (!state_cache_hit_) {
+        if (fs.indexer_keys.size() != ni) {
+          throw Error(Error::Code::Contract, "gpu_model: full-attn indexer KV cache size mismatch",
+                      "layer=" + std::to_string(l) + " got=" +
+                          std::to_string(fs.indexer_keys.size()) +
+                          " expected=" + std::to_string(ni));
+        }
+        if (ni > 0) {
+          h2d(sd_.indexer_keys, fs.indexer_keys.data(), ni * sizeof(float), "indexer keys H2D");
+          state_upload_bytes_ += ni * sizeof(float);
+        }
       }
     }
   } else {
@@ -2872,25 +3106,24 @@ void FastForward::prepare_state(std::uint32_t l, bool full) {
     sd_.ssm = slot.ssm;
     call_state_[l] = slot;
     GpuModelState::GdnSlot& gs = st_.gdn[l];
-    if (gs.conv_hist.size() == nh) {
-      if (!state_cache_hit_) {
-        h2d(sd_.conv_hist, gs.conv_hist.data(), nh * sizeof(float), "gdn conv_hist H2D");
-        state_upload_bytes_ += nh * sizeof(float);
-      }
+    if (state_cache_hit_) {
+      // resident 模式：设备缓存为权威，host 向量可能停在旧 pos 且尺寸不匹配，跳过 host 上传。
+    } else if (gs.conv_hist.size() == nh) {
+      h2d(sd_.conv_hist, gs.conv_hist.data(), nh * sizeof(float), "gdn conv_hist H2D");
+      state_upload_bytes_ += nh * sizeof(float);
     } else if (pos_base_ == 0) {
-      if (!state_cache_hit_) glue::zero_fill(sd_.conv_hist, static_cast<std::int64_t>(nh));
+      glue::zero_fill(sd_.conv_hist, static_cast<std::int64_t>(nh));
     } else {
       throw Error(Error::Code::Contract, "gpu_model: GDN conv_hist size mismatch",
                   "layer=" + std::to_string(l) + " got=" + std::to_string(gs.conv_hist.size()) +
                       " expected=" + std::to_string(nh));
     }
-    if (gs.ssm.size() == ns) {
-      if (!state_cache_hit_) {
-        h2d(sd_.ssm, gs.ssm.data(), ns * sizeof(float), "gdn ssm H2D");
-        state_upload_bytes_ += ns * sizeof(float);
-      }
+    if (state_cache_hit_) {
+    } else if (gs.ssm.size() == ns) {
+      h2d(sd_.ssm, gs.ssm.data(), ns * sizeof(float), "gdn ssm H2D");
+      state_upload_bytes_ += ns * sizeof(float);
     } else if (pos_base_ == 0) {
-      if (!state_cache_hit_) glue::zero_fill(sd_.ssm, static_cast<std::int64_t>(ns));
+      glue::zero_fill(sd_.ssm, static_cast<std::int64_t>(ns));
     } else {
       throw Error(Error::Code::Contract, "gpu_model: GDN ssm size mismatch",
                   "layer=" + std::to_string(l) + " got=" + std::to_string(gs.ssm.size()) +
@@ -2900,6 +3133,24 @@ void FastForward::prepare_state(std::uint32_t l, bool full) {
 }
 
 void FastForward::state_cache_commit() {
+  // M11-1：resident 模式跳过 D2H 与 shadow 拷贝；设备缓存为权威，仅推进 position/valid。
+  if (use_state_cache_ && state_cache_resident_) {
+    StateCache& sc = state_cache();
+    const bool was_owned = sc.resident_owned && sc.resident_owner == &st_;
+    if (!was_owned) {
+      // 首次进入 resident（或 miss）：把 shadow 基线对齐到当前 host（pos_base_ 前缀）。
+      if (!state_cache_hit_) state_cache_shadow_from_host(sc, st_, pos_base_);
+      sc.resident_owned = true;
+      sc.resident_owner = &st_;
+      sc.resident_host_pos = pos_base_;
+    }
+    sc.valid = true;
+    sc.cached_position = max_pos_;
+    state_writeback_bytes_ = 0;
+    if (ple_on_) ple_.commit_to_state(st_);
+    st_.position = max_pos_;
+    return;
+  }
   const std::size_t kv_stride = g_.kv_dim;
   const std::size_t idx_stride = g_.idx_dim;
   const std::size_t old_kv_n = static_cast<std::size_t>(pos_base_) * kv_stride;
@@ -2990,6 +3241,9 @@ void FastForward::invalidate_state_cache() {
   StateCache& sc = state_cache();
   sc.valid = false;
   sc.cached_position = 0;
+  sc.resident_owned = false;
+  sc.resident_owner = nullptr;
+  sc.resident_host_pos = 0;
 }
 
 // ---- 单层 mixer / dense FFN / MOE 步骤 ----
@@ -3346,14 +3600,13 @@ void FastForward::finish() {
                                      static_cast<std::uint64_t>(lowrank) * width,
                                      "output_hc_down.weight", true);
   output_hc_hits_ += weight_hits_ - hc_hits_before;
-  for (std::size_t t = 0; t < ntok_; ++t) {
-    kernels::gpu_hc_read_with_scratch(stacks_[t], nm, up, down, nullptr, streams, hidden, lowrank,
-                                      1.0f, g_.eps, finals_[t], xn_, lo_, gate_, nullptr,
-                                      nullptr);
-  }
+  // M11-1：final HC 只对最后一个 token 计算（last_hidden_/lm_head 只使用该结果）。
+  kernels::gpu_hc_read_with_scratch(stacks_[ntok_ - 1], nm, up, down, nullptr, streams, hidden,
+                                   lowrank, 1.0f, g_.eps, final_, xn_, lo_, gate_, nullptr,
+                                   nullptr);
   if (last_hidden_ != nullptr) {
     last_hidden_->assign(hidden, 0.0f);
-    ck(cudaMemcpyAsync(last_hidden_->data(), finals_[ntok_ - 1], hidden * sizeof(float),
+    ck(cudaMemcpyAsync(last_hidden_->data(), final_, hidden * sizeof(float),
                        cudaMemcpyDeviceToHost, 0),
        "final hidden D2H");
   }
@@ -3364,7 +3617,7 @@ void FastForward::finish() {
     if (weight_hits_ > lm_hits_before) lm_head_hit_ = true;
     float* d_logits =
         static_cast<float*>(ppool_.alloc(static_cast<std::size_t>(g_.vocab) * sizeof(float), "logits"));
-    gemv_dev(lm, finals_[ntok_ - 1], d_logits);
+    gemv_dev(lm, final_, d_logits);
     logits_->assign(g_.vocab, 0.0f);
     ck(cudaMemcpyAsync(logits_->data(), d_logits,
                        static_cast<std::size_t>(g_.vocab) * sizeof(float), cudaMemcpyDeviceToHost,
@@ -3420,10 +3673,9 @@ void FastForward::run() {
   lo_ = palloc(g_.hc_lowrank, "hc_lo");
   gate_ = palloc(hcw, "hc_gate");
   stacks_.resize(ntok_);
-  finals_.resize(ntok_);
+  final_ = palloc(hidden, "final");
   for (std::size_t t = 0; t < ntok_; ++t) {
     stacks_[t] = palloc(hcw, "stack");
-    finals_[t] = palloc(hidden, "final");
   }
   ppool_bytes_ = ppool_.total_bytes();
   try {
@@ -3551,6 +3803,19 @@ void FastForward::run() {
 }
 
 }  // namespace
+
+void gpu_state_cache_materialize(GpuModelState& st) {
+  StateCache& sc = state_cache();
+  if (!sc.resident_owned || sc.resident_owner != &st) return;
+  if (!sc.valid || st.position != sc.cached_position ||
+      !state_cache_baseline_matches(sc, st, sc.resident_host_pos)) {
+    sc.resident_owned = false;
+    sc.resident_owner = nullptr;
+    sc.valid = false;
+    return;
+  }
+  state_cache_materialize_host(sc, st);
+}
 
 GpuWeightCacheInfo gpu_weight_cache_info() {
   WeightCache& c = weight_cache();

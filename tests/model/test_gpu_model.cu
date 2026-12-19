@@ -2208,6 +2208,132 @@ void test_synthetic_state_cache_edges() {
   CHECK(rd <= 1e-5, "post-reset logits diverge: %.3e", rd);
 }
 
+// M11-1（T-3）：resident 模式（PT10_GPU_STATE_RESIDENT=1）与默认 kSyncHost 逐位等价；
+// 覆盖 prefill+多步 decode+chunk 续跑、惰性物化、resident↔sync 切换、不同 state 对象、position 跳变。
+void test_synthetic_state_cache_resident() {
+  arch::Profile p = default_synthetic_profile(arch::ModelKind::Qwen4ExpMoE);
+  p.hc_count = 4;
+  p.hc_lowrank = p.hidden / 8;
+  if (!p.has_hc()) return;
+  const GpuModelGeom g = gpu_model_geom(p);
+  auto adapter = arch::create_adapter(p.kind);
+  SyntheticWeights weights(31, p, *adapter);
+
+  auto same_bits = [](const std::vector<float>& a, const std::vector<float>& b) {
+    return a.size() == b.size() &&
+           (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0);
+  };
+  auto same_state_bits = [&](const GpuModelState& a, const GpuModelState& b) {
+    if (a.position != b.position || a.full.size() != b.full.size() ||
+        a.gdn.size() != b.gdn.size())
+      return false;
+    for (std::size_t l = 0; l < a.full.size(); ++l) {
+      if (!same_bits(a.full[l].keys, b.full[l].keys) ||
+          !same_bits(a.full[l].values, b.full[l].values) ||
+          !same_bits(a.full[l].indexer_keys, b.full[l].indexer_keys))
+        return false;
+    }
+    for (std::size_t l = 0; l < a.gdn.size(); ++l) {
+      if (!same_bits(a.gdn[l].conv_hist, b.gdn[l].conv_hist) ||
+          !same_bits(a.gdn[l].ssm, b.gdn[l].ssm))
+        return false;
+    }
+    return true;
+  };
+
+  EnvGuard env;
+  env.set("PT10_GPU_STATE_RESIDENT", "0");
+  // 参考（默认 kSyncHost）：prefill {1,2,3,4} + decode {5} + chunk {6,7}
+  GpuModelState s_sync;
+  init_synth_state(p, g, s_sync);
+  std::vector<float> hs[3], ls[3];
+  gpu_forward_hc(g, p, weights, {1, 2, 3, 4}, s_sync, &hs[0], &ls[0]);
+  gpu_forward_hc(g, p, weights, {5}, s_sync, &hs[1], &ls[1]);
+  gpu_forward_hc(g, p, weights, {6, 7}, s_sync, &hs[2], &ls[2]);
+
+  // resident 同序列：逐调用逐位对比 + materialize helper 后 host 状态逐位一致。
+  env.set("PT10_GPU_STATE_RESIDENT", "1");
+  GpuModelState s_res;
+  init_synth_state(p, g, s_res);
+  std::vector<float> hr[3], lr[3];
+  gpu_forward_hc(g, p, weights, {1, 2, 3, 4}, s_res, &hr[0], &lr[0]);
+  gpu_forward_hc(g, p, weights, {5}, s_res, &hr[1], &lr[1]);
+  gpu_forward_hc(g, p, weights, {6, 7}, s_res, &hr[2], &lr[2]);
+  bool ok = true;
+  for (int i = 0; i < 3; ++i) {
+    ok = ok && same_bits(hs[i], hr[i]) && same_bits(ls[i], lr[i]);
+  }
+  CHECK(ok, "resident outputs diverge from kSyncHost (bitwise)");
+  CHECK(s_res.position == s_sync.position, "resident position %u != %u", s_res.position,
+        s_sync.position);
+  gpu_state_cache_materialize(s_res);
+  CHECK(same_state_bits(s_sync, s_res), "resident materialize state mismatch");
+  std::printf("[synthetic] state-cache resident: prefill+decode+chunk bitwise equal, materialize state equal\n");
+
+  // resident -> sync 自动惰性物化（不显式调 helper）：chunk 续跑对齐默认路径。
+  GpuModelState sw_sync, sw_res;
+  init_synth_state(p, g, sw_sync);
+  init_synth_state(p, g, sw_res);
+  env.set("PT10_GPU_STATE_RESIDENT", "0");
+  std::vector<float> sh0, sl0, sh1, sl1;
+  gpu_forward_hc(g, p, weights, {1, 2, 3, 4}, sw_sync, &sh0, &sl0);
+  env.set("PT10_GPU_STATE_RESIDENT", "1");
+  std::vector<float> rh0, rl0;
+  gpu_forward_hc(g, p, weights, {1, 2, 3, 4}, sw_res, &rh0, &rl0);
+  CHECK(same_bits(sh0, rh0) && same_bits(sl0, rl0),
+        "resident->sync setup prefill mismatch");
+  env.set("PT10_GPU_STATE_RESIDENT", "0");
+  gpu_forward_hc(g, p, weights, {5, 6}, sw_sync, &sh1, &sl1);
+  gpu_forward_hc(g, p, weights, {5, 6}, sw_res, &rh0, &rl0);
+  CHECK(same_bits(sh1, rh0) && same_bits(sl1, rl0),
+        "resident->sync lazy materialize output mismatch");
+  CHECK(same_state_bits(sw_sync, sw_res), "resident->sync lazy materialize state mismatch");
+
+  // 不同 state 对象：resident A 中途插入 fresh B；B 不得复用 A 的设备状态，A 可继续。
+  env.set("PT10_GPU_STATE_RESIDENT", "1");
+  GpuModelState sa, sb;
+  init_synth_state(p, g, sa);
+  init_synth_state(p, g, sb);
+  std::vector<float> ah0, al0, ah1, al1;
+  gpu_forward_hc(g, p, weights, {1, 2, 3}, sa, &ah0, &al0);
+  std::vector<float> bh0, bl0;
+  gpu_forward_hc(g, p, weights, {1, 2}, sb, &bh0, &bl0);
+  env.set("PT10_GPU_STATE_RESIDENT", "0");
+  GpuModelState sb_ref;
+  init_synth_state(p, g, sb_ref);
+  std::vector<float> brh, brl;
+  gpu_forward_hc(g, p, weights, {1, 2}, sb_ref, &brh, &brl);
+  CHECK(same_bits(bh0, brh) && same_bits(bl0, brl),
+        "resident different-state object reused stale device state");
+  GpuModelState sa_ref;
+  init_synth_state(p, g, sa_ref);
+  std::vector<float> arh, arl;
+  gpu_forward_hc(g, p, weights, {1, 2, 3}, sa_ref, &arh, &arl);
+  gpu_forward_hc(g, p, weights, {4}, sa_ref, &arh, &arl);
+  env.set("PT10_GPU_STATE_RESIDENT", "1");
+  gpu_forward_hc(g, p, weights, {4}, sa, &ah1, &al1);
+  CHECK(same_bits(ah1, arh) && same_bits(al1, arl),
+        "resident old-owner state lost after other state object");
+
+  // position 跳变：不得静默复用旧设备状态（应安全抛 Contract）。
+  env.set("PT10_GPU_STATE_RESIDENT", "1");
+  GpuModelState sj;
+  init_synth_state(p, g, sj);
+  std::vector<float> jh, jl;
+  gpu_forward_hc(g, p, weights, {1, 2}, sj, &jh, &jl);
+  sj.position = 5;  // 跳过 3 个 token，状态尺寸不匹配
+  bool threw = false;
+  try {
+    std::vector<float> jh2, jl2;
+    gpu_forward_hc(g, p, weights, {6}, sj, &jh2, &jl2);
+  } catch (const Error&) {
+    threw = true;
+  }
+  CHECK(threw, "resident position jump did not fail safely");
+  CHECK(sj.position == 5, "resident position jump changed position to %u", sj.position);
+  std::printf("[synthetic] state-cache resident: switch/other-object/jump safety ok\n");
+}
+
 // ---------------------------------------------------------------------------
 // 真实 bundle：GPU 整模跑 prompt {1,2,3}，对照 M2-1 golden（昂贵，opt-in）
 // ---------------------------------------------------------------------------
@@ -2790,6 +2916,7 @@ int main() {
   test_synthetic_qsa_sparse();
   test_synthetic_dense_ffn();
   test_synthetic_state_cache_edges();
+  test_synthetic_state_cache_resident();
   const bool skipped = test_real_golden();
   std::printf("test_gpu_model: %d failed\n", g_fail);
   if (skipped && g_fail == 0) return 77;  // bundle 缺失/env 未设 → SKIP
