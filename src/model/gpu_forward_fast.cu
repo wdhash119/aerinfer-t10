@@ -2875,6 +2875,10 @@ void FastForward::state_cache_prepare(std::uint32_t max_pos, int dev) {
   };
   if (dev < 0 || bytes_at(max_pos) > kStateCacheBudgetBytes) {
     sc.valid = false;  // 当次调用临时缓冲（仍做增量写回）；旧设备状态作废
+    // M11-1：退出 any resident 归属，避免后续调用误用陈旧 host GDN/阴影（无 full 层场景尤其）。
+    sc.resident_owned = false;
+    sc.resident_owner = nullptr;
+    sc.resident_host_pos = 0;
     return;
   }
   use_state_cache_ = true;

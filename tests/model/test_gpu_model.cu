@@ -2270,50 +2270,51 @@ void test_synthetic_state_cache_resident() {
   CHECK(same_state_bits(s_sync, s_res), "resident materialize state mismatch");
   std::printf("[synthetic] state-cache resident: prefill+decode+chunk bitwise equal, materialize state equal\n");
 
-  // resident -> sync 自动惰性物化（不显式调 helper）：chunk 续跑对齐默认路径。
-  GpuModelState sw_sync, sw_res;
-  init_synth_state(p, g, sw_sync);
-  init_synth_state(p, g, sw_res);
+  // P1（must-fix T1）：同一 st 先 resident 推进，再在同对象上直接切回 sync 续跑
+  // （真正命中 resident->sync 隐式物化分支；不得 miss 重算陈旧 host 或抱错）。
   env.set("PT10_GPU_STATE_RESIDENT", "0");
-  std::vector<float> sh0, sl0, sh1, sl1;
-  gpu_forward_hc(g, p, weights, {1, 2, 3, 4}, sw_sync, &sh0, &sl0);
+  GpuModelState ref;
+  init_synth_state(p, g, ref);
+  std::vector<float> rh1, rl1, rh2, rl2, ph2, pl2;
+  gpu_forward_hc(g, p, weights, {1, 2}, ref, &rh1, &rl1);
+  gpu_forward_hc(g, p, weights, {3}, ref, &rh2, &rl2);
   env.set("PT10_GPU_STATE_RESIDENT", "1");
-  std::vector<float> rh0, rl0;
-  gpu_forward_hc(g, p, weights, {1, 2, 3, 4}, sw_res, &rh0, &rl0);
-  CHECK(same_bits(sh0, rh0) && same_bits(sl0, rl0),
-        "resident->sync setup prefill mismatch");
+  GpuModelState pr;
+  init_synth_state(p, g, pr);
+  std::vector<float> ph1, pl1;
+  gpu_forward_hc(g, p, weights, {1, 2}, pr, &ph1, &pl1);
+  CHECK(same_bits(ph1, rh1) && same_bits(pl1, rl1), "P1 resident prefill mismatch");
   env.set("PT10_GPU_STATE_RESIDENT", "0");
-  gpu_forward_hc(g, p, weights, {5, 6}, sw_sync, &sh1, &sl1);
-  gpu_forward_hc(g, p, weights, {5, 6}, sw_res, &rh0, &rl0);
-  CHECK(same_bits(sh1, rh0) && same_bits(sl1, rl0),
-        "resident->sync lazy materialize output mismatch");
-  CHECK(same_state_bits(sw_sync, sw_res), "resident->sync lazy materialize state mismatch");
+  gpu_forward_hc(g, p, weights, {3}, pr, &ph2, &pl2);  // 同对象隐式物化后 sync 续跑
+  CHECK(same_bits(ph2, rh2) && same_bits(pl2, rl2),
+        "P1 resident->sync same-st mismatch");
+  CHECK(same_state_bits(ref, pr), "P1 materialized state mismatch");
+  std::printf("[synthetic] state-cache resident: P1 same-st resident->sync ok\n");
 
-  // 不同 state 对象：resident A 中途插入 fresh B；B 不得复用 A 的设备状态，A 可继续。
+  // P2：resident A {1,2} -> resident B {9} -> resident A {3}：换对象不得串状态，且 A 状态不得丢失。
+  env.set("PT10_GPU_STATE_RESIDENT", "0");
+  GpuModelState a_ref, b_ref;
+  init_synth_state(p, g, a_ref);
+  init_synth_state(p, g, b_ref);
+  std::vector<float> arh1, arl1, arh2, arl2, brh, brl;
+  gpu_forward_hc(g, p, weights, {1, 2}, a_ref, &arh1, &arl1);
+  gpu_forward_hc(g, p, weights, {3}, a_ref, &arh2, &arl2);
+  gpu_forward_hc(g, p, weights, {9}, b_ref, &brh, &brl);
   env.set("PT10_GPU_STATE_RESIDENT", "1");
   GpuModelState sa, sb;
   init_synth_state(p, g, sa);
   init_synth_state(p, g, sb);
-  std::vector<float> ah0, al0, ah1, al1;
-  gpu_forward_hc(g, p, weights, {1, 2, 3}, sa, &ah0, &al0);
-  std::vector<float> bh0, bl0;
-  gpu_forward_hc(g, p, weights, {1, 2}, sb, &bh0, &bl0);
-  env.set("PT10_GPU_STATE_RESIDENT", "0");
-  GpuModelState sb_ref;
-  init_synth_state(p, g, sb_ref);
-  std::vector<float> brh, brl;
-  gpu_forward_hc(g, p, weights, {1, 2}, sb_ref, &brh, &brl);
-  CHECK(same_bits(bh0, brh) && same_bits(bl0, brl),
+  std::vector<float> ah1, al1, bh, bl, ah2, al2;
+  gpu_forward_hc(g, p, weights, {1, 2}, sa, &ah1, &al1);
+  gpu_forward_hc(g, p, weights, {9}, sb, &bh, &bl);
+  CHECK(same_bits(bh, brh) && same_bits(bl, brl),
         "resident different-state object reused stale device state");
-  GpuModelState sa_ref;
-  init_synth_state(p, g, sa_ref);
-  std::vector<float> arh, arl;
-  gpu_forward_hc(g, p, weights, {1, 2, 3}, sa_ref, &arh, &arl);
-  gpu_forward_hc(g, p, weights, {4}, sa_ref, &arh, &arl);
-  env.set("PT10_GPU_STATE_RESIDENT", "1");
-  gpu_forward_hc(g, p, weights, {4}, sa, &ah1, &al1);
-  CHECK(same_bits(ah1, arh) && same_bits(al1, arl),
+  gpu_forward_hc(g, p, weights, {3}, sa, &ah2, &al2);
+  CHECK(same_bits(ah2, arh2) && same_bits(al2, arl2),
         "resident old-owner state lost after other state object");
+  gpu_state_cache_materialize(sa);
+  CHECK(same_state_bits(a_ref, sa), "resident A state mismatch after B");
+  std::printf("[synthetic] state-cache resident: P2 other-object isolation/continuation ok\n");
 
   // position 跳变：不得静默复用旧设备状态（应安全抛 Contract）。
   env.set("PT10_GPU_STATE_RESIDENT", "1");
