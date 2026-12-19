@@ -90,135 +90,244 @@ __global__ void hc_xn_batch_kernel(const float* const* __restrict__ stacks,
   }
 }
 
-// 每 block 一行 down[r, :]，8 个 warp 处理 8 个 token（t=warp,warp+8,...）。
-// USE_SHARED=true 时把该行缓存到 shared（宽度 <= 48KB 时由 host 选择）。
-template <bool USE_SHARED>
-__global__ void hc_lo_batch_kernel(const float* __restrict__ down, long long streams,
-                                   long long hidden, long long lowrank, long long ntok,
-                                   const float* __restrict__ xn, float* __restrict__ lo) {
-  const long long r = (long long)blockIdx.x;
-  if (r >= lowrank) return;
+// M11-3：融合 HC lo + inject。
+// down_inject 权重连续 [lowrank + streams, width]：行 r < lowrank 走 down 产生 lo，
+// 行 r >= lowrank 走 inject_rows 产生 inject_out（与旧 hc_inject 的 2*sigmoid 表达式一致）。
+// 网格 (token tile, row tile)：每 block 覆盖 RT 行 × BT=8 token（1 warp = 1 token），
+// 逐 K 块（KC=256）把 [BT, KC] xn 与 [RT, KC] 权重复用进 shared。
+// 逐位一致：每槽 k 对应原 256 线程 kernel 的 tid = lane + 32*k，块序递增 → 每槽 acc += w*x
+// 的累加顺序与旧 kernel 完全相同；收尾沿用 warp256_tree_sum（128→1 同一加法树）。
+template <int RT>
+__global__ void hc_lo_inject_fused_kernel(const float* __restrict__ down,
+                                          const float* __restrict__ inject_rows, long long streams,
+                                          long long hidden, long long lowrank, long long ntok,
+                                          const float* __restrict__ xn, float* __restrict__ lo,
+                                          float* __restrict__ inject_out, long long total_rows) {
+  constexpr int KC = 256;
+  constexpr int BT = 8;
   const long long width = streams * hidden;
-  const float* row = down + r * width;
-  extern __shared__ float sh_row[];
-  if (USE_SHARED) {
-    for (long long i = threadIdx.x; i < width; i += blockDim.x) sh_row[i] = row[i];
+  const long long r0 = (long long)blockIdx.y * RT;
+  const long long t0 = (long long)blockIdx.x * BT;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  __shared__ __align__(16) float sh_x[BT][KC];
+  __shared__ __align__(16) float sh_w[RT][KC];
+
+  const float* wrow[RT];
+#pragma unroll
+  for (int ri = 0; ri < RT; ++ri) {
+    const long long r = r0 + ri;
+    if (r >= total_rows) {
+      wrow[ri] = nullptr;
+    } else if (r < lowrank) {
+      wrow[ri] = down + r * width;
+    } else {
+      wrow[ri] = inject_rows + (r - lowrank) * width;
+    }
+  }
+
+  const long long t = t0 + warp;
+  const bool t_valid = (t < ntok);
+  float p[RT][8];
+#pragma unroll
+  for (int ri = 0; ri < RT; ++ri) {
+#pragma unroll
+    for (int k = 0; k < 8; ++k) p[ri][k] = 0.0f;
+  }
+
+  for (long long base = 0; base < width; base += KC) {
+    const bool full = (width - base) >= KC;
+    const bool vec = full && ((width & 3) == 0);
+    if (vec) {
+      constexpr int kVecPerRow = KC / 4;
+      for (int idx4 = threadIdx.x; idx4 < BT * kVecPerRow; idx4 += kThreads) {
+        const int ti = idx4 / kVecPerRow;
+        const int col = (idx4 % kVecPerRow) * 4;
+        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const long long tt = t0 + ti;
+        if (tt < ntok) {
+          v = *reinterpret_cast<const float4*>(xn + tt * width + base + col);
+        }
+        *reinterpret_cast<float4*>(&sh_x[ti][col]) = v;
+      }
+      for (int idx4 = threadIdx.x; idx4 < RT * kVecPerRow; idx4 += kThreads) {
+        const int ri = idx4 / kVecPerRow;
+        const int col = (idx4 % kVecPerRow) * 4;
+        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (wrow[ri] != nullptr) {
+          v = *reinterpret_cast<const float4*>(wrow[ri] + base + col);
+        }
+        *reinterpret_cast<float4*>(&sh_w[ri][col]) = v;
+      }
+    } else {
+      const long long col = threadIdx.x;
+      for (int ti = 0; ti < BT; ++ti) {
+        const long long tt = t0 + ti;
+        sh_x[ti][col] = (tt < ntok && base + col < width) ? xn[tt * width + base + col] : 0.0f;
+      }
+      for (int ri = 0; ri < RT; ++ri) {
+        sh_w[ri][col] = (wrow[ri] != nullptr && base + col < width)
+                            ? wrow[ri][base + col]
+                            : 0.0f;
+      }
+    }
+    __syncthreads();
+    if (t_valid) {
+      const float* sx = sh_x[warp];
+      if (full) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+          const int col = lane + 32 * k;
+          const float xv = sx[col];
+#pragma unroll
+          for (int ri = 0; ri < RT; ++ri) p[ri][k] += sh_w[ri][col] * xv;
+        }
+      } else {
+        const long long rem = width - base;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+          const int col = lane + 32 * k;
+          if ((long long)col < rem) {
+            const float xv = sx[col];
+#pragma unroll
+            for (int ri = 0; ri < RT; ++ri) p[ri][k] += sh_w[ri][col] * xv;
+          }
+        }
+      }
+    }
     __syncthreads();
   }
-  const int warp = threadIdx.x >> 5;
-  const int lane = threadIdx.x & 31;
-  for (long long t = warp; t < ntok; t += 8) {
-    const float* xnb = xn + t * width;
-    float p[8];
+
+  if (!t_valid) return;
 #pragma unroll
-    for (int k = 0; k < 8; ++k) {
-      const long long tid = lane + 32 * k;
-      float acc = 0.0f;
-      for (long long i = tid; i < width; i += 256) {
-        const float w = USE_SHARED ? sh_row[i] : row[i];
-        acc += w * xnb[i];
-      }
-      p[k] = acc;
-    }
-    const float v0 = warp256_tree_sum(p);
+  for (int ri = 0; ri < RT; ++ri) {
+    const long long r = r0 + ri;
+    if (r >= total_rows) continue;
+    const float v0 = warp256_tree_sum(p[ri]);
     if (lane == 0) {
       const float v = v0 / (float)streams;
-      lo[t * lowrank + r] = v / (1.0f + expf(-v));
+      if (r < lowrank) {
+        lo[t * lowrank + r] = v / (1.0f + expf(-v));
+      } else if (inject_out != nullptr) {
+        inject_out[t * streams + (r - lowrank)] = 2.0f / (1.0f + expf(-v));
+      }
     }
   }
 }
 
-// 每 block 一行 up[i, :]，8 个 warp 处理 8 个 token。SMALL=true（lowrank<=256）时把
-// 8 个权重槽位（每位 1 个低秩元素）预加载到寄存器跨 token 复用。
-template <bool SMALL>
-__global__ void hc_gate_batch_kernel(const float* __restrict__ up, long long streams,
-                                     long long hidden, long long lowrank, long long ntok,
-                                     const float* __restrict__ lo, float* __restrict__ gate) {
-  const long long i = (long long)blockIdx.x;
-  const long long width = streams * hidden;
-  if (i >= width) return;
-  const float* row = up + i * lowrank;
+// M11-3：融合 HC gate + mixed（低秩 <= 256 快路径，去 gate 中间张量）。
+// 网格 hidden/8 个 block，每 warp 负责一个输出列 d 的全部 STREAMS 个通道行
+// up[c*hidden+d, 0..lowrank)；权重槽位（每 lane 8 个 r = lane+32k）常驻寄存器跨 token 复用。
+// 每 block 按 BTG=16 token 分块把 [BTG, 256] lo 一次装入 shared 复用。
+// 逐位一致：gate 点积沿用旧 SMALL 路径的单槽表达式 + warp256_tree_sum；mixed 的 c 累加与
+// /streams 顺序与原 hc_mixed_kernel 相同（只有 lane 0 写回）。
+template <int STREAMS>
+__global__ void hc_gate_mixed_fused_kernel(const float* __restrict__ up, long long hidden,
+                                           long long lowrank, long long ntok,
+                                           const float* __restrict__ lo,
+                                           const float* __restrict__ xn, float* __restrict__ mixed) {
+  constexpr int BTG = 16;
+  constexpr int RL = 256;
+  const long long width = (long long)STREAMS * hidden;
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
-  float wreg[8];
+  const int tid = threadIdx.x;
+  const long long d = (long long)blockIdx.x * 8 + warp;
+  __shared__ __align__(16) float sh_lo[BTG][RL];
+
+  float wreg[STREAMS][8];
+  if (d < hidden) {
 #pragma unroll
-  for (int k = 0; k < 8; ++k) wreg[k] = 0.0f;
-  if (SMALL) {
+    for (int c = 0; c < STREAMS; ++c) {
+      const float* row = up + (c * hidden + d) * lowrank;
 #pragma unroll
-    for (int k = 0; k < 8; ++k) {
-      const long long tid = lane + 32 * k;
-      if (tid < lowrank) wreg[k] = row[tid];
+      for (int k = 0; k < 8; ++k) {
+        const int r = lane + 32 * k;
+        wreg[c][k] = (r < lowrank) ? row[r] : 0.0f;
+      }
     }
   }
-  for (long long t = warp; t < ntok; t += 8) {
-    const float* lob = lo + t * lowrank;
-    float p[8];
-#pragma unroll
-    for (int k = 0; k < 8; ++k) {
-      const long long tid = lane + 32 * k;
-      float acc = 0.0f;
-      if (SMALL) {
-        if (tid < lowrank) acc += wreg[k] * lob[tid];
-      } else {
-        for (long long r = tid; r < lowrank; r += 256) acc += row[r] * lob[r];
+
+  for (long long t0 = 0; t0 < ntok; t0 += BTG) {
+    if (lowrank == RL && t0 + BTG <= ntok) {
+      constexpr int kVecPerRow = RL / 4;
+      for (int idx4 = tid; idx4 < BTG * kVecPerRow; idx4 += kThreads) {
+        const int ti = idx4 / kVecPerRow;
+        const int col = (idx4 % kVecPerRow) * 4;
+        const float4 v = *reinterpret_cast<const float4*>(lo + (t0 + ti) * lowrank + col);
+        *reinterpret_cast<float4*>(&sh_lo[ti][col]) = v;
       }
-      p[k] = acc;
+    } else {
+      for (int ti = 0; ti < BTG; ++ti) {
+        const long long t = t0 + ti;
+        float v = 0.0f;
+        if (t < ntok && (long long)tid < lowrank) v = lo[t * lowrank + tid];
+        sh_lo[ti][tid] = v;
+      }
     }
-    const float v = warp256_tree_sum(p);
-    if (lane == 0) gate[t * width + i] = 1.0f / (1.0f + expf(-v));
+    __syncthreads();
+    if (d < hidden) {
+      for (int ti = 0; ti < BTG; ++ti) {
+        const long long t = t0 + ti;
+        if (t >= ntok) break;
+        float g[STREAMS];
+#pragma unroll
+        for (int c = 0; c < STREAMS; ++c) {
+          float p[8];
+#pragma unroll
+          for (int k = 0; k < 8; ++k) {
+            const int r = lane + 32 * k;
+            float acc = 0.0f;
+            if (r < lowrank) acc += wreg[c][k] * sh_lo[ti][r];
+            p[k] = acc;
+          }
+          const float v = warp256_tree_sum(p);
+          g[c] = 1.0f / (1.0f + expf(-v));
+        }
+        if (lane == 0) {
+          float acc = 0.0f;
+#pragma unroll
+          for (int c = 0; c < STREAMS; ++c) acc += g[c] * xn[t * width + c * hidden + d];
+          mixed[t * hidden + d] = acc / (float)STREAMS;
+        }
+      }
+    }
+    __syncthreads();
   }
 }
 
-__global__ void hc_mixed_batch_kernel(long long streams, long long hidden, long long ntok,
-                                      const float* __restrict__ gate, const float* __restrict__ xn,
-                                      float* __restrict__ mixed) {
-  const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= ntok * hidden) return;
-  const long long t = idx / hidden;
-  const long long d = idx % hidden;
+// M11-3：gate+mixed 融合的通用回退（lowrank > 256 或 streams > 4；非 shared float 路径）。
+// 每 warp 一个 (t, d)，直接读全局 lo/权重，点积/归约顺序与旧 hc_gate_kernel 完全一致。
+__global__ void hc_gate_mixed_generic_kernel(const float* __restrict__ up, long long streams,
+                                             long long hidden, long long lowrank, long long ntok,
+                                             const float* __restrict__ lo,
+                                             const float* __restrict__ xn,
+                                             float* __restrict__ mixed) {
+  const long long tasks = ntok * hidden;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const long long task = (long long)blockIdx.x * 8 + warp;
+  if (task >= tasks) return;
+  const long long t = task / hidden;
+  const long long d = task % hidden;
   const long long width = streams * hidden;
+  const float* lob = lo + t * lowrank;
   float acc = 0.0f;
   for (long long c = 0; c < streams; ++c) {
-    acc += gate[t * width + c * hidden + d] * xn[t * width + c * hidden + d];
-  }
-  mixed[t * hidden + d] = acc / (float)streams;
-}
-
-template <bool USE_SHARED>
-__global__ void hc_inject_batch_kernel(const float* __restrict__ inject_rows, long long streams,
-                                       long long hidden, long long ntok,
-                                       const float* __restrict__ xn,
-                                       float* __restrict__ inject_out) {
-  const long long c = (long long)blockIdx.x;
-  if (c >= streams) return;
-  const long long width = streams * hidden;
-  const float* row = inject_rows + c * width;
-  extern __shared__ float sh_row[];
-  if (USE_SHARED) {
-    for (long long i = threadIdx.x; i < width; i += blockDim.x) sh_row[i] = row[i];
-    __syncthreads();
-  }
-  const int warp = threadIdx.x >> 5;
-  const int lane = threadIdx.x & 31;
-  for (long long t = warp; t < ntok; t += 8) {
-    const float* xnb = xn + t * width;
+    const float* row = up + (c * hidden + d) * lowrank;
     float p[8];
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
       const long long tid = lane + 32 * k;
-      float acc = 0.0f;
-      for (long long i = tid; i < width; i += 256) {
-        const float w = USE_SHARED ? sh_row[i] : row[i];
-        acc += w * xnb[i];
-      }
-      p[k] = acc;
+      float a = 0.0f;
+      for (long long r = tid; r < lowrank; r += 256) a += row[r] * lob[r];
+      p[k] = a;
     }
-    const float v0 = warp256_tree_sum(p);
-    if (lane == 0) {
-      const float v = v0 / (float)streams;
-      inject_out[t * streams + c] = 2.0f / (1.0f + expf(-v));
-    }
+    const float v = warp256_tree_sum(p);
+    const float g = 1.0f / (1.0f + expf(-v));
+    if (lane == 0) acc += g * xn[t * width + c * hidden + d];
   }
+  if (lane == 0) mixed[t * hidden + d] = acc / (float)streams;
 }
 
 __global__ void hc_write_batch_kernel(const float* const* __restrict__ stacks,
@@ -553,54 +662,56 @@ __global__ void gather_rows_unchecked_vec4_kernel(const float4* __restrict__ x, 
 void hc_read_batch(const float* const* stacks_dev, const float* norm, const float* up,
                    const float* down, const float* inject_rows, long long streams, long long hidden,
                    long long lowrank, float offset, float eps, long long ntok, float* mixed,
-                   float* xn, float* lo, float* gate, float* inject_out, void* stream) {
+                   float* xn, float* lo, float* inject_out, void* stream) {
   if (ntok <= 0) return;
   if (streams <= 0 || hidden <= 0 || lowrank <= 0) {
     throw Error(Error::Code::InvalidArgument, "prefill::hc_read_batch: invalid geometry");
   }
   cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
-  const long long width = streams * hidden;
-  const bool use_shared = static_cast<std::size_t>(width) * sizeof(float) <= 48u * 1024u;
 
   // xn
   hc_xn_batch_kernel<<<grid_ceil(ntok * streams, 8), kThreads, 0, s>>>(
       stacks_dev, norm, streams, hidden, offset, eps, ntok, xn);
   ck(cudaGetLastError(), "hc_xn_batch launch");
-  // lo
-  const int lo_blocks = static_cast<int>(lowrank);
-  if (use_shared) {
-    hc_lo_batch_kernel<true><<<lo_blocks, kThreads, static_cast<std::size_t>(width) * sizeof(float), s>>>(
-        down, streams, hidden, lowrank, ntok, xn, lo);
-  } else {
-    hc_lo_batch_kernel<false><<<lo_blocks, kThreads, 0, s>>>(
-        down, streams, hidden, lowrank, ntok, xn, lo);
+  // lo + inject 融合（inject 条件与旧 hc_read_launch 一致：两者均非空才计算）
+  const bool has_inject = (inject_rows != nullptr && inject_out != nullptr);
+  const long long total_rows = lowrank + (has_inject ? streams : 0);
+  {
+    constexpr int RT = 4;
+    constexpr int BT = 8;
+    const dim3 grid(static_cast<unsigned>(grid_ceil(ntok, BT)),
+                    static_cast<unsigned>(grid_ceil(total_rows, RT)));
+    hc_lo_inject_fused_kernel<RT><<<grid, kThreads, 0, s>>>(
+        down, has_inject ? inject_rows : nullptr, streams, hidden, lowrank, ntok, xn, lo,
+        has_inject ? inject_out : nullptr, total_rows);
+    ck(cudaGetLastError(), "hc_lo_inject_fused launch");
   }
-  ck(cudaGetLastError(), "hc_lo_batch launch");
-  // gate
-  if (lowrank <= 256) {
-    hc_gate_batch_kernel<true><<<grid_ceil(width, 1), kThreads, 0, s>>>(
-        up, streams, hidden, lowrank, ntok, lo, gate);
-  } else {
-    hc_gate_batch_kernel<false><<<grid_ceil(width, 1), kThreads, 0, s>>>(
-        up, streams, hidden, lowrank, ntok, lo, gate);
-  }
-  ck(cudaGetLastError(), "hc_gate_batch launch");
-  // mixed
-  hc_mixed_batch_kernel<<<grid_ceil(ntok * hidden, kThreads), kThreads, 0, s>>>(
-      streams, hidden, ntok, gate, xn, mixed);
-  ck(cudaGetLastError(), "hc_mixed_batch launch");
-  // inject（可空：与旧 hc_read_launch 条件一致）
-  if (inject_rows != nullptr && inject_out != nullptr) {
-    const int inj_blocks = static_cast<int>(streams);
-    if (use_shared) {
-      hc_inject_batch_kernel<true><<<inj_blocks, kThreads,
-                                     static_cast<std::size_t>(width) * sizeof(float), s>>>(
-          inject_rows, streams, hidden, ntok, xn, inject_out);
-    } else {
-      hc_inject_batch_kernel<false><<<inj_blocks, kThreads, 0, s>>>(
-          inject_rows, streams, hidden, ntok, xn, inject_out);
+  // gate + mixed 融合（去 gate 中间张量；lowrank<=256 且 streams<=4 走 shared 快路径）
+  if (lowrank <= 256 && streams >= 1 && streams <= 4) {
+    const unsigned blocks = static_cast<unsigned>(grid_ceil(hidden, 8));
+    switch (streams) {
+      case 1:
+        hc_gate_mixed_fused_kernel<1><<<blocks, kThreads, 0, s>>>(up, hidden, lowrank, ntok, lo,
+                                                                  xn, mixed);
+        break;
+      case 2:
+        hc_gate_mixed_fused_kernel<2><<<blocks, kThreads, 0, s>>>(up, hidden, lowrank, ntok, lo,
+                                                                  xn, mixed);
+        break;
+      case 3:
+        hc_gate_mixed_fused_kernel<3><<<blocks, kThreads, 0, s>>>(up, hidden, lowrank, ntok, lo,
+                                                                  xn, mixed);
+        break;
+      default:
+        hc_gate_mixed_fused_kernel<4><<<blocks, kThreads, 0, s>>>(up, hidden, lowrank, ntok, lo,
+                                                                  xn, mixed);
+        break;
     }
-    ck(cudaGetLastError(), "hc_inject_batch launch");
+    ck(cudaGetLastError(), "hc_gate_mixed_fused launch");
+  } else {
+    hc_gate_mixed_generic_kernel<<<grid_ceil(ntok * hidden, 8), kThreads, 0, s>>>(
+        up, streams, hidden, lowrank, ntok, lo, xn, mixed);
+    ck(cudaGetLastError(), "hc_gate_mixed_generic launch");
   }
 }
 

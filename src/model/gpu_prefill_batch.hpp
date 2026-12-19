@@ -14,13 +14,16 @@
 namespace pt10::model::prefill {
 
 /// 批 HC read：对 ntok 个 token 的 stack 指针（stacks_dev 为 device 端 float* 数组，长度 ntok）
-/// 顺序执行 xn → lo → gate → mixed → inject 五个批处理 kernel。
-/// 输出布局：mixed/xn/gate [ntok, width]（width=streams*hidden），lo [ntok, lowrank]，
+/// 顺序执行 xn → 融合(lo+inject) → 融合(gate+mixed) 三个批处理 kernel（M11-3 起不再物化
+/// gate 中间张量；接口移除 gate 缓冲参数）。
+/// 输出布局：mixed/xn [ntok, width]（width=streams*hidden），lo [ntok, lowrank]，
 /// inject_out [ntok, streams]。算术与 kernels::gpu_hc_read_with_scratch 逐位一致。
+/// down 为 [lowrank+streams, width] 连续权重（前 lowrank 行产 lo，后 streams 行对应
+/// inject_rows）；inject_rows/inject_out 均为空时跳过 inject。
 void hc_read_batch(const float* const* stacks_dev, const float* norm, const float* up,
                    const float* down, const float* inject_rows, long long streams, long long hidden,
                    long long lowrank, float offset, float eps, long long ntok, float* mixed,
-                   float* xn, float* lo, float* gate, float* inject_out, void* stream);
+                   float* xn, float* lo, float* inject_out, void* stream);
 
 /// 批 HC write：对每个 token 的 stack[c,d] += y[t,d]*inject[t,c]（与 kernels::gpu_hc_write 同表达式）。
 void hc_write_batch(const float* const* stacks_dev, const float* y, const float* inject,

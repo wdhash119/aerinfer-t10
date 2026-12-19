@@ -1623,8 +1623,7 @@ class FastForward {
     float* mixer_out = nullptr;    ///< [ntok, hidden] mixer 输出
     float* inject_a = nullptr;     ///< [ntok, streams] HC attn inject
     float* xn = nullptr;           ///< HC scratch [ntok, width]
-    float* lo = nullptr;           ///< HC scratch [ntok, lowrank]
-    float* gate = nullptr;         ///< HC scratch [ntok, width]
+    float* lo = nullptr;           ///< HC scratch [ntok, lowrank]（M11-3 起不再分配 gate 中间张量）
     float* qkvz = nullptr;         ///< GDN scratch [ntok, 2kd+2vd]
     float* ba = nullptr;           ///< GDN scratch [ntok, 2*v_heads]
     float* alpha = nullptr;        ///< GDN scratch [ntok, v_heads]
@@ -2058,7 +2057,7 @@ void FastForward::ensure_batch_buffers() {
     const std::size_t q_dim = g_.q_dim;
     const std::size_t idx_total =
         g_.indexer ? static_cast<std::size_t>(g_.idx_heads) * g_.idx_dim : 0;
-    const std::size_t hc_floats = ntok_sz * (2 * width + lowrank);
+    const std::size_t hc_floats = ntok_sz * (width + lowrank);
     const std::size_t gdn_floats =
         ntok_sz * ((2 * kd + 2 * vd) + conv_ch + 2 * v_heads * hd_k + v_heads * hd_v + vd +
                    2 * v_heads + v_heads + v_heads);
@@ -2069,10 +2068,9 @@ void FastForward::ensure_batch_buffers() {
     pb.mixer_out = palloc(ntok_sz * hidden_sz, "prefill_mixer_out");
     pb.inject_a = palloc(ntok_sz * streams_sz, "prefill_inject_a");
     float* scratch = palloc(scratch_floats, "prefill_scratch");
-    // HC scratch 视图
+    // HC scratch 视图（M11-3：gate 已由融合 kernel 消费，不再物化）
     pb.xn = scratch;
     pb.lo = pb.xn + ntok_sz * width;
-    pb.gate = pb.lo + ntok_sz * lowrank;
     // GDN scratch 视图
     pb.qkvz = scratch;
     pb.conv_out = pb.qkvz + ntok_sz * (2 * kd + 2 * vd);
@@ -3504,7 +3502,7 @@ void FastForward::run_layer(std::uint32_t l) {
     }
     prefill::hc_read_batch(pre_.stacks_dev, nm_a, up_a, di_a, inj_a, streams, hidden, lowrank,
                            1.0f, g_.eps, static_cast<long long>(ntok_), pre_.mixed, pre_.xn,
-                           pre_.lo, pre_.gate, pre_.inject_a, nullptr);
+                           pre_.lo, pre_.inject_a, nullptr);
     bd_split(bd_hc);
     if (cur_full_) {
       full_attn_batch_step();
@@ -3516,7 +3514,7 @@ void FastForward::run_layer(std::uint32_t l) {
                             static_cast<long long>(ntok_), nullptr);
     prefill::hc_read_batch(pre_.stacks_dev, nm_f, up_f, di_f, inj_f, streams, hidden, lowrank,
                            1.0f, g_.eps, static_cast<long long>(ntok_), batch_.xb, pre_.xn,
-                           pre_.lo, pre_.gate, batch_.inject_f, nullptr);
+                           pre_.lo, batch_.inject_f, nullptr);
     bd_split(bd_hc);
     if (g_.layer_moe[l]) {
       moe_batch_step(l);

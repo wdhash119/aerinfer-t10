@@ -52,3 +52,13 @@ set_tests_properties(model_gpu_model_tp PROPERTIES
   SKIP_RETURN_CODE 77
   LABELS "gpu-model;tp"
   TIMEOUT 300)
+
+# pt10_test_hc_batch — M11-3：HC 批处理融合内核（lo+inject / gate+mixed）vs 旧单 token
+# 路径逐位对拍（合成几何：真实几何、ntok 边界、非对齐 width、lowrank>256 / streams>4 回退）。
+add_executable(pt10_test_hc_batch test_hc_batch.cu)
+target_link_libraries(pt10_test_hc_batch PRIVATE pt10_model pt10_kernels)
+target_compile_options(pt10_test_hc_batch PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>
+  $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffp-contract=off>)
+add_test(NAME model_hc_batch COMMAND pt10_test_hc_batch)
+set_tests_properties(model_hc_batch PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu-model;hc")
