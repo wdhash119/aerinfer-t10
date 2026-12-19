@@ -863,6 +863,402 @@ void test_moe_route() {
 }
 
 // ---------------------------------------------------------------------------
+// 4b) M11-2（T-2）：MoE 路由并行 top-k（gpu_moe_route / gpu_moe_route_multi）与旧路径
+//     （HEAD 0b18a35 tid==0 O(n²) 选择排序）逐位等价 + 全同分/±inf/NaN/group/边界/回退。
+//
+// moe_route_ref_kernel = HEAD 0b18a35 moe_route_kernel 的逐字副本（独立于库实现）：旧路径
+// 的参照。新版并行路径（n_experts<=1024 && top_k<=32 && s[] 无 NaN）与回退路径（大几何或
+// 含 NaN）都必须与它一致：expert id（含未写槽位的 -1 哨兵）逐元素相等；weight 按 IEEE 位
+// 模式相等（NaN 输入下两份 NaN 只要求同为 NaN，不比较 payload）。
+// ---------------------------------------------------------------------------
+
+constexpr int kRouteRefThreads = 256;
+
+__global__ void moe_route_ref_kernel(const float* __restrict__ score_in, long long n_experts,
+                                     long long top_k, long long n_group, long long topk_group,
+                                     int sigmoid_score, int renorm, int* __restrict__ sel_expert,
+                                     float* __restrict__ sel_weight) {
+  extern __shared__ unsigned char sh_raw[];
+  float* s = (float*)sh_raw;                                   // n_experts
+  unsigned char* p_order = sh_raw + ((n_experts * (long long)sizeof(float) + 3) & ~3LL);
+  int* order = (int*)p_order;                                  // n_experts
+  unsigned char* p_elig = p_order + ((n_experts * (long long)sizeof(int) + 3) & ~3LL);
+  char* eligible = (char*)p_elig;                              // n_experts
+  unsigned char* p_grp = p_elig + ((n_experts * (long long)sizeof(char) + 3) & ~3LL);
+  float* group_score = (float*)p_grp;                          // n_group
+  const long long tid = threadIdx.x;
+  for (long long e = tid; e < n_experts; e += blockDim.x) {
+    s[e] = sigmoid_score ? (1.0f / (1.0f + expf(-score_in[e]))) : score_in[e];
+  }
+  __syncthreads();
+  if (sigmoid_score == 0) {
+    __shared__ float red_max[kRouteRefThreads];
+    float local_max = -INFINITY;
+    for (long long e = tid; e < n_experts; e += blockDim.x) local_max = fmaxf(local_max, s[e]);
+    red_max[tid] = local_max;
+    __syncthreads();
+    for (int st = blockDim.x / 2; st > 0; st >>= 1) {
+      if (tid < st) red_max[tid] = fmaxf(red_max[tid], red_max[tid + st]);
+      __syncthreads();
+    }
+    const float max_logit = red_max[0];
+    float sum = 0.0f;
+    for (long long e = tid; e < n_experts; e += blockDim.x) {
+      s[e] = expf(s[e] - max_logit);
+      sum += s[e];
+    }
+    __shared__ float red[kRouteRefThreads];
+    red[tid] = sum;
+    __syncthreads();
+    for (int st = blockDim.x / 2; st > 0; st >>= 1) {
+      if (tid < st) red[tid] += red[tid + st];
+      __syncthreads();
+    }
+    if (red[0] > 0.0f) {
+      for (long long e = tid; e < n_experts; e += blockDim.x) s[e] /= red[0];
+    }
+  }
+  __syncthreads();
+  for (long long e = tid; e < n_experts; e += blockDim.x) eligible[e] = 1;
+  __syncthreads();
+  if (n_group > 0 && topk_group > 0 && n_group <= n_experts && n_experts % n_group == 0 &&
+      topk_group <= n_group) {
+    const long long group_size = n_experts / n_group;
+    for (long long g = tid; g < n_group; g += blockDim.x) {
+      float best = -INFINITY, second = -INFINITY;
+      for (long long i = 0; i < group_size; ++i) {
+        const float v = s[g * group_size + i];
+        if (v > best) {
+          second = best;
+          best = v;
+        } else if (v > second) {
+          second = v;
+        }
+      }
+      group_score[g] = (group_size >= 2) ? (best + second) : best;
+    }
+    __syncthreads();
+    if (tid == 0) {
+      int ord[256];
+      for (long long g = 0; g < n_group; ++g) ord[g] = (int)g;
+      for (long long a = 1; a < n_group; ++a) {
+        for (long long b = a; b > 0; --b) {
+          const int ia = ord[b], ib = ord[b - 1];
+          const bool swap = group_score[ia] > group_score[ib] ||
+                            (group_score[ia] == group_score[ib] && ia < ib);
+          if (!swap) break;
+          ord[b] = ib;
+          ord[b - 1] = ia;
+        }
+      }
+      for (long long g = 0; g < n_group; ++g) group_score[g] = -INFINITY;
+      for (long long i = 0; i < topk_group && i < n_group; ++i) group_score[ord[i]] = 0.0f;
+    }
+    __syncthreads();
+    for (long long g = tid; g < n_group; g += blockDim.x) {
+      if (group_score[g] < 0.0f) {
+        for (long long i = 0; i < group_size; ++i) eligible[g * group_size + i] = 0;
+      }
+    }
+  }
+  __syncthreads();
+  for (long long e = tid; e < n_experts; e += blockDim.x) order[e] = (int)e;
+  __syncthreads();
+  if (tid == 0) {
+    for (long long a = 0; a < n_experts; ++a) {
+      long long best_i = a;
+      for (long long b = a + 1; b < n_experts; ++b) {
+        const int ea = order[best_i], eb = order[b];
+        if (s[eb] > s[ea] || (s[eb] == s[ea] && eb < ea)) best_i = b;
+      }
+      const int tmp = order[a];
+      order[a] = order[best_i];
+      order[best_i] = tmp;
+    }
+  }
+  __syncthreads();
+  if (tid == 0) {
+    long long count = 0;
+    for (long long i = 0; i < n_experts && count < top_k; ++i) {
+      const int e = order[i];
+      if (!eligible[e]) continue;
+      sel_expert[count] = e;
+      sel_weight[count] = s[e];
+      ++count;
+    }
+    if (renorm && count > 0) {
+      float sum = 0.0f;
+      for (long long i = 0; i < count; ++i) sum += sel_weight[i];
+      if (sum > 0.0f) {
+        for (long long i = 0; i < count; ++i) sel_weight[i] /= sum;
+      }
+    }
+  }
+}
+
+void route_ref_launch(const float* d_logits, long long n_experts, long long top_k,
+                      bool sigmoid_score, long long n_group, long long topk_group, bool renorm,
+                      int* d_sel, float* d_w) {
+  const auto align4 = [](std::size_t x) { return (x + 3) & ~std::size_t(3); };
+  const std::size_t sh_bytes =
+      align4((std::size_t)n_experts * 4) + align4((std::size_t)n_experts * 4) +
+      align4((std::size_t)n_experts) + align4((std::size_t)(n_group > 0 ? n_group : 1) * 4);
+  moe_route_ref_kernel<<<1, kRouteRefThreads, sh_bytes, nullptr>>>(
+      d_logits, n_experts, top_k, n_group, topk_group, sigmoid_score ? 1 : 0, renorm ? 1 : 0,
+      d_sel, d_w);
+  cuda_check(cudaGetLastError(), "moe_route_ref launch");
+}
+
+// weight 位模式比较：两份 NaN 视为相等（payload 平台无关），其余必须逐 bit 相同。
+std::size_t route_weight_bitwise_mismatch(const std::vector<float>& a,
+                                          const std::vector<float>& b) {
+  std::size_t bad = 0;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    std::uint32_t ba = 0, bb = 0;
+    std::memcpy(&ba, &a[i], sizeof(ba));
+    std::memcpy(&bb, &b[i], sizeof(bb));
+    if (ba == bb) continue;
+    if (std::isnan(a[i]) && std::isnan(b[i])) continue;
+    ++bad;
+  }
+  return bad;
+}
+
+// 一个 case：new multi vs ref multi（全槽位）；m==1 时另比 new single vs ref single。
+void route_parity_check(const char* tag, const std::vector<float>& logits, std::int64_t m,
+                        std::int64_t n_experts, std::int64_t top_k, bool sigmoid_score,
+                        std::int64_t n_group, std::int64_t topk_group, bool renorm) {
+  const std::size_t sl = (std::size_t)(m * top_k);
+  float* dL = dalloc_and_copy(logits);
+  std::int32_t* dE = nullptr;
+  float* dW = nullptr;
+  std::int32_t* dEr = nullptr;
+  float* dWr = nullptr;
+  cuda_check(cudaMalloc(&dE, sl * sizeof(std::int32_t)), "route parity alloc E");
+  cuda_check(cudaMalloc(&dW, sl * sizeof(float)), "route parity alloc W");
+  cuda_check(cudaMalloc(&dEr, sl * sizeof(std::int32_t)), "route parity alloc Er");
+  cuda_check(cudaMalloc(&dWr, sl * sizeof(float)), "route parity alloc Wr");
+  const std::vector<float> Wsent(sl, 123.25f);
+  auto reset_sentinels = [&]() {
+    cuda_check(cudaMemset(dE, 0xFF, sl * sizeof(std::int32_t)), "route parity memset E");
+    cuda_check(cudaMemset(dEr, 0xFF, sl * sizeof(std::int32_t)), "route parity memset Er");
+    cuda_check(cudaMemcpy(dW, Wsent.data(), sl * sizeof(float), cudaMemcpyHostToDevice),
+               "route parity W sentinel");
+    cuda_check(cudaMemcpy(dWr, Wsent.data(), sl * sizeof(float), cudaMemcpyHostToDevice),
+               "route parity Wr sentinel");
+  };
+  std::vector<std::int32_t> gE(sl), rE(sl);
+  std::vector<float> gW(sl), rW(sl);
+  auto compare = [&](const char* what) {
+    cuda_check(cudaMemcpy(gE.data(), dE, sl * sizeof(std::int32_t), cudaMemcpyDeviceToHost),
+               "route parity D2H gE");
+    cuda_check(cudaMemcpy(gW.data(), dW, sl * sizeof(float), cudaMemcpyDeviceToHost),
+               "route parity D2H gW");
+    cuda_check(cudaMemcpy(rE.data(), dEr, sl * sizeof(std::int32_t), cudaMemcpyDeviceToHost),
+               "route parity D2H rE");
+    cuda_check(cudaMemcpy(rW.data(), dWr, sl * sizeof(float), cudaMemcpyDeviceToHost),
+               "route parity D2H rW");
+    std::size_t e_bad = 0, first = sl;
+    for (std::size_t i = 0; i < sl; ++i) {
+      if (gE[i] != rE[i]) {
+        ++e_bad;
+        if (first == sl) first = i;
+      }
+    }
+    const std::size_t w_bad = route_weight_bitwise_mismatch(gW, rW);
+    CHECK(e_bad == 0, "%s/%s (m=%lld ne=%lld tk=%lld): expert mismatch slots=%zu first[%zu] gpu=%d ref=%d",
+          tag, what, (long long)m, (long long)n_experts, (long long)top_k, e_bad, first,
+          first < sl ? (int)gE[first] : -999, first < sl ? (int)rE[first] : -999);
+    CHECK(w_bad == 0, "%s/%s (m=%lld ne=%lld tk=%lld): weight bitwise mismatch=%zu", tag, what,
+          (long long)m, (long long)n_experts, (long long)top_k, w_bad);
+  };
+
+  // multi 路径 vs 逐 token 旧 kernel（包括未写槽位哨兵）。
+  reset_sentinels();
+  gpu_moe_route_multi(dL, m, n_experts, top_k, sigmoid_score, n_group, topk_group, renorm, dE, dW,
+                      nullptr);
+  for (std::int64_t t = 0; t < m; ++t) {
+    route_ref_launch(dL + (std::size_t)(t * n_experts), n_experts, top_k, sigmoid_score, n_group,
+                     topk_group, renorm, dEr + (std::size_t)(t * top_k),
+                     dWr + (std::size_t)(t * top_k));
+  }
+  cuda_check(cudaDeviceSynchronize(), "route parity sync multi");
+  compare("multi");
+
+  // 单 token 路径（m == 1）。
+  if (m == 1) {
+    reset_sentinels();
+    gpu_moe_route(dL, n_experts, top_k, sigmoid_score, n_group, topk_group, renorm, dE, dW,
+                  nullptr);
+    route_ref_launch(dL, n_experts, top_k, sigmoid_score, n_group, topk_group, renorm, dEr, dWr);
+    cuda_check(cudaDeviceSynchronize(), "route parity sync single");
+    compare("single");
+  }
+  cudaFree(dL);
+  cudaFree(dE);
+  cudaFree(dW);
+  cudaFree(dEr);
+  cudaFree(dWr);
+}
+
+void test_moe_route_parallel_parity() {
+  std::printf("[test] gpu_moe_route/gpu_moe_route_multi parallel top-k vs legacy (bitwise)\n");
+  const float pinf = INFINITY;
+  const float nan_v = std::nanf("");
+  const auto make = [](std::int64_t n, std::uint32_t seed) { return uniform_f32(n, seed); };
+
+  // ---- m=1：逐位等价主矩阵（并行路径 + 回退路径 + 特殊值）----
+  {
+    // 真实几何：256 experts top8 sigmoid renorm（随机 + 跨 warp 同分）。
+    std::vector<float> L = make(256, 9001);
+    route_parity_check("real256-top8-sig renorm", L, 1, 256, 8, true, 0, 0, true);
+    L[3] = 2.0f;
+    L[130] = 2.0f;  // 跨 warp 同分
+    L[255] = 2.0f;
+    L[7] = 1.9999f;
+    L[129] = 1.9999f;
+    L[1] = 1.9999f;
+    route_parity_check("real256-top8-sig ties-crosswarp", L, 1, 256, 8, true, 0, 0, true);
+    route_parity_check("real256-top8-sig ties-norenorm", L, 1, 256, 8, true, 0, 0, false);
+    route_parity_check("real256-top8-softmax ties", L, 1, 256, 8, false, 0, 0, true);
+  }
+  {
+    // 全同分：sigmoid(0)=0.5 全等 -> 必须按 expert 号升序取 0..top_k-1（tie-break 方向）。
+    std::vector<float> L(256, 0.0f);
+    route_parity_check("all-equal256-top8", L, 1, 256, 8, true, 0, 0, true);
+    route_parity_check("all-equal256-top32", L, 1, 256, 32, true, 0, 0, true);
+    route_parity_check("all-equal256-top8-softmax", L, 1, 256, 8, false, 0, 0, true);
+    std::vector<float> L2(64, 1.0f);
+    route_parity_check("all-equal64-top8", L2, 1, 64, 8, true, 0, 0, false);
+    std::vector<float> L3(1024, 0.0f);
+    route_parity_check("all-equal1024-top32", L3, 1, 1024, 32, true, 0, 0, true);
+  }
+  {
+    // ±inf：sigmoid(+inf)=1 / sigmoid(-inf)=0（正 inf 同分 -> 小号优先）；softmax 下 +inf 产生 NaN。
+    std::vector<float> L = make(256, 9002);
+    L[3] = pinf;
+    L[4] = pinf;
+    L[200] = -pinf;
+    L[255] = pinf;
+    L[0] = -pinf;
+    route_parity_check("pm-infs sigmoid", L, 1, 256, 8, true, 0, 0, true);
+    route_parity_check("pm-infs softmax (+inf->NaN)", L, 1, 256, 8, false, 0, 0, true);
+    std::vector<float> Ln = make(256, 9003);
+    Ln[17] = -pinf;
+    Ln[99] = -pinf;
+    Ln[255] = -pinf;
+    route_parity_check("neg-infs softmax (exp->0)", Ln, 1, 256, 8, false, 0, 0, true);
+    route_parity_check("neg-infs sigmoid", Ln, 1, 256, 8, true, 0, 0, true);
+  }
+  {
+    // NaN：旧比较器非严格弱序（与位置相关），新版必须回退旧路径保持逐位一致。
+    std::vector<float> L = make(256, 9004);
+    L[7] = nan_v;
+    route_parity_check("nan sigmoid one", L, 1, 256, 8, true, 0, 0, true);
+    route_parity_check("nan softmax one", L, 1, 256, 8, false, 0, 0, true);
+    L[3] = nan_v;
+    L[200] = nan_v;
+    route_parity_check("nan sigmoid three", L, 1, 256, 8, true, 0, 0, true);
+    route_parity_check("nan softmax three", L, 1, 256, 8, false, 0, 0, true);
+    std::vector<float> La(16, nan_v);
+    route_parity_check("nan all sigmoid", La, 1, 16, 4, true, 0, 0, true);
+    route_parity_check("nan all softmax", La, 1, 16, 4, false, 0, 0, true);
+    // NaN 位于被 group 过滤掉的组内（旧路径下该组分数可能非 NaN，但 NaN 专家仍在 s[] 里）。
+    std::vector<float> Lg = make(16, 9005);
+    for (int i = 12; i < 16; ++i) Lg[(std::size_t)i] = -5.0f;
+    Lg[13] = nan_v;
+    route_parity_check("nan in filtered group", Lg, 1, 16, 8, true, 4, 2, true);
+    route_parity_check("nan in filtered group softmax", Lg, 1, 16, 8, false, 4, 2, true);
+  }
+  {
+    // group 约束：组分数同分小组号升序、eligible < top_k、组过滤跳过条件。
+    std::vector<float> L = make(256, 9006);
+    route_parity_check("group256 g8/4 sig", L, 1, 256, 8, true, 8, 4, true);
+    route_parity_check("group256 g8/4 soft", L, 1, 256, 8, false, 8, 4, true);
+    route_parity_check("group256 g8/2 sig norenorm", L, 1, 256, 8, true, 8, 2, false);
+    // 组分数同分：每个组的前 2 个专家设同样的值 -> 所有组分数相等，取小组 0..topk_group-1。
+    std::vector<float> Lt(256, -10.0f);
+    for (int g = 0; g < 8; ++g) {
+      Lt[(std::size_t)(g * 32 + 1)] = 1.0f;
+      Lt[(std::size_t)(g * 32 + 20)] = 0.5f;
+    }
+    route_parity_check("group-tie-sums g8/4", Lt, 1, 256, 8, true, 8, 4, true);
+    route_parity_check("group-tie-sums g8/3 soft", Lt, 1, 256, 8, false, 8, 3, true);
+    std::vector<float> Le(256, 0.0f);  // 全同分 + group：选小组 0..3，再选专家 0..7
+    route_parity_check("all-equal group g8/4", Le, 1, 256, 8, true, 8, 4, true);
+    // eligible < top_k（8 experts / 2 groups / topk_group=1 -> 4 eligible < top_k=8）。
+    std::vector<float> Ls = make(8, 9007);
+    route_parity_check("eligible<topk sentinel", Ls, 1, 8, 8, true, 2, 1, true);
+    route_parity_check("eligible<topk soft sentinel", Ls, 1, 8, 8, false, 2, 1, true);
+    // 组过滤不生效的几何（整除失败 / topk_group=0 / topk_group>n_group）。
+    std::vector<float> Lnd = make(10, 9008);
+    route_parity_check("group-not-divisible", Lnd, 1, 10, 8, true, 3, 1, true);
+    route_parity_check("group-topkgrp0", Lnd, 1, 10, 8, true, 2, 0, true);
+    route_parity_check("group-topkgrp-gt-ngroup", Lnd, 1, 10, 8, true, 2, 3, true);
+    route_parity_check("group n1/1", Lnd, 1, 10, 4, true, 1, 1, true);
+  }
+  {
+    // 几何边界：并行上限、top_k==n_experts、top_k==1、n_experts==1，以及回退路径。
+    std::vector<float> L1024 = make(1024, 9009);
+    L1024[500] = 3.0f;
+    L1024[4] = 3.0f;
+    route_parity_check("boundary-1024-32", L1024, 1, 1024, 32, true, 0, 0, true);
+    route_parity_check("boundary-1024-8 soft", L1024, 1, 1024, 8, false, 0, 0, true);
+    std::vector<float> L8 = make(8, 9010);
+    route_parity_check("topk==nexperts", L8, 1, 8, 8, true, 0, 0, true);
+    route_parity_check("topk==1", L8, 1, 8, 1, true, 0, 0, true);
+    std::vector<float> L1 = {0.25f};
+    route_parity_check("nexperts==1", L1, 1, 1, 1, true, 0, 0, true);
+    // 回退：n_experts>1024 或 top_k>32 -> 旧路径（逐字保留），仍须与 ref 一致。
+    std::vector<float> L1025 = make(1025, 9011);
+    L1025[1024] = 9.0f;
+    route_parity_check("fallback-1025-8", L1025, 1, 1025, 8, true, 0, 0, true);
+    route_parity_check("fallback-1025-8 soft", L1025, 1, 1025, 8, false, 0, 0, true);
+    std::vector<float> L64 = make(64, 9012);
+    route_parity_check("fallback-64-33", L64, 1, 64, 33, true, 0, 0, true);
+    std::vector<float> L4096 = make(4096, 9013);
+    route_parity_check("fallback-4096-4", L4096, 1, 4096, 4, true, 0, 0, true);
+  }
+
+  // ---- m>1：multi 路径（逐 token vs 旧 kernel）----
+  {
+    // 真实几何 m=2056：随机 + 每 token 注入一对同分（覆盖 tie-break）。
+    std::vector<float> L = make(2056 * 256, 9014);
+    for (std::int64_t t = 0; t < 2056; ++t) {
+      const std::size_t a = (std::size_t)(t * 256 + (t % 256));
+      const std::size_t b = (std::size_t)(t * 256 + ((t * 7 + 13) % 256));
+      const float v = 1.5f;
+      L[a] = v;
+      L[b] = v;
+    }
+    route_parity_check("multi-real256-top8-sig m=2056", L, 2056, 256, 8, true, 0, 0, true);
+    route_parity_check("multi-real256-top8-sig m=257", L, 257, 256, 8, true, 0, 0, true);
+  }
+  {
+    std::vector<float> L(16 * 256, 0.0f);  // 全同分 tie-break m=16
+    route_parity_check("multi-all-equal m=16", L, 16, 256, 8, true, 0, 0, true);
+    // 混合特殊值：每 token 不同（NaN 回退只影响自己的 block）。
+    std::vector<float> Lm = make(5 * 256, 9015);
+    Lm[(std::size_t)(1 * 256 + 7)] = nan_v;
+    Lm[(std::size_t)(2 * 256 + 3)] = pinf;
+    Lm[(std::size_t)(2 * 256 + 200)] = -pinf;
+    for (int e = 0; e < 256; ++e) Lm[(std::size_t)(3 * 256 + e)] = pinf;
+    route_parity_check("multi-special m=5", Lm, 5, 256, 8, false, 0, 0, true);
+    route_parity_check("multi-special-sig m=5", Lm, 5, 256, 8, true, 0, 0, true);
+  }
+  {
+    // multi 的 group 与回退几何。
+    std::vector<float> Lg = make(9 * 256, 9016);
+    route_parity_check("multi-group g8/4 m=9", Lg, 9, 256, 8, true, 8, 4, true);
+    std::vector<float> Lf = make(3 * 1025, 9017);
+    route_parity_check("multi-fallback-1025 m=3", Lf, 3, 1025, 8, true, 0, 0, true);
+    std::vector<float> Lt = make(2 * 64, 9018);
+    route_parity_check("multi-fallback-64-33 m=2", Lt, 2, 64, 33, true, 0, 0, true);
+  }
+  std::printf("  gpu_moe_route/multi parallel top-k parity: bitwise OK (parallel+fallback+NaN/inf/group)\n");
+}
+
+// ---------------------------------------------------------------------------
 // 5) QSA indexer block 选择（索引逐位一致）
 // ---------------------------------------------------------------------------
 
@@ -1340,6 +1736,206 @@ void test_qsa_select_parity() {
     for (int v : new_r.picked) nonzero += (v != 0);
     CHECK(ok && nonzero == (long long)sel.size(), "real qsa picked set mismatch vs cpu");
   }
+}
+
+// ---------------------------------------------------------------------------
+// 5b) M11-1（T-2）：gpu_qsa_expand_mask（picked -> pos_mask 设备端展开）vs 旧 host 循环
+// ---------------------------------------------------------------------------
+void test_qsa_expand_mask() {
+  std::printf("[test] gpu_qsa_expand_mask vs host reference (bitwise)\n");
+  // 旧实现（HEAD 0b18a35 gpu_forward_fast.cu 两个调用点）的 host 展开语义。
+  auto host_ref = [](const std::vector<int>& picked, std::int64_t n_blocks, std::int64_t compress,
+                     std::int64_t n_pos) {
+    std::vector<unsigned char> mask((std::size_t)n_pos, 0);
+    for (std::int64_t b = 0; b < n_blocks; ++b) {
+      if (!picked[(std::size_t)b]) continue;
+      const std::int64_t begin = b * compress;
+      const std::int64_t end = std::min((b + 1) * compress, n_pos);
+      for (std::int64_t q = begin; q < end; ++q) mask[(std::size_t)q] = 1;
+    }
+    return mask;
+  };
+  constexpr std::size_t kGuard = 32;
+  std::size_t ncases = 0;
+  auto run = [&](const char* tag, const std::vector<int>& picked, std::int64_t n_blocks,
+                 std::int64_t compress, std::int64_t n_pos) {
+    const std::vector<unsigned char> ref = host_ref(picked, n_blocks, compress, n_pos);
+    const std::size_t len = (std::size_t)n_pos;
+    // 预置非 0 垃圾 0x5A（验证 kernel 覆盖为 0/1），n_pos 之后 kGuard 字节 0xA5 哨兵。
+    std::vector<unsigned char> hbuf(len + kGuard, 0xA5);
+    for (std::size_t i = 0; i < len; ++i) hbuf[i] = 0x5A;
+    unsigned char* dbuf = dalloc_and_copy(hbuf);
+    int* dpicked = picked.empty() ? nullptr : dalloc_and_copy(picked);
+    gpu_qsa_expand_mask(dpicked, n_blocks, compress, n_pos, dbuf, nullptr);
+    cuda_check(cudaDeviceSynchronize(), "sync qsa_expand_mask");
+    cuda_check(cudaMemcpy(hbuf.data(), dbuf, hbuf.size(), cudaMemcpyDeviceToHost),
+               "D2H qsa_expand_mask");
+    std::size_t bad = 0, first = len;
+    for (std::size_t i = 0; i < len; ++i) {
+      if (hbuf[i] != ref[i]) {
+        ++bad;
+        if (first == len) first = i;
+      }
+    }
+    CHECK(bad == 0, "%s: mask mismatch elems=%zu first[%zu] gpu=%u ref=%u (n_pos=%lld c=%lld nb=%lld)",
+          tag, bad, first, first < len ? (unsigned)hbuf[first] : 9u,
+          first < len ? (unsigned)ref[first] : 9u, (long long)n_pos, (long long)compress,
+          (long long)n_blocks);
+    bool guard_ok = true;
+    for (std::size_t i = len; i < len + kGuard; ++i) {
+      if (hbuf[i] != 0xA5) guard_ok = false;
+    }
+    CHECK(guard_ok, "%s: wrote beyond n_pos (n_pos=%lld)", tag, (long long)n_pos);
+    bool binary = true;
+    for (std::size_t i = 0; i < len; ++i) {
+      if (hbuf[i] > 1) binary = false;
+    }
+    CHECK(binary, "%s: mask byte > 1", tag);
+    cudaFree(dbuf);
+    if (dpicked) cudaFree(dpicked);
+    ++ncases;
+  };
+
+  std::mt19937 rng(4242);
+  const std::int64_t comps[] = {1, 2, 3, 4, 7, 8, 16};
+  const std::int64_t nposs[] = {1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 64, 65, 257, 2056, 4095};
+  for (std::int64_t c : comps) {
+    for (std::int64_t np : nposs) {
+      const std::int64_t nb = (np - 1) / c + 1;  // ceil(np/c)（调用方 n_blocks=pos/compress+1）
+      std::vector<int> p01((std::size_t)nb), pany((std::size_t)nb), pzero((std::size_t)nb, 0),
+          pone((std::size_t)nb, 1), plast((std::size_t)nb, 0);
+      for (std::int64_t i = 0; i < nb; ++i) {
+        p01[(std::size_t)i] = (int)(rng() & 1u);
+        pany[(std::size_t)i] = (int)(rng() % 9u) - 3;  // 任意非 0/0/-3..5：验证 !=0 语义
+      }
+      plast[(std::size_t)(nb - 1)] = 1;
+      run("random01", p01, nb, c, np);
+      run("any-nonzero", pany, nb, c, np);
+      run("allzero", pzero, nb, c, np);
+      run("allone", pone, nb, c, np);
+      run("last-only", plast, nb, c, np);
+      // n_blocks 大于 ceil(np/c)：超出的 picked 不得影响 mask。
+      std::vector<int> pextra((std::size_t)(nb + 3), 1);
+      run("nblocks-extra", pextra, nb + 3, c, np);
+      // n_blocks 小于 ceil(np/c)：尾部位置按旧语义保持 0。
+      if (nb > 1) run("nblocks-partial", pone, nb - 1, c, np);
+      run("nblocks-zero", std::vector<int>(), 0, c, np);
+    }
+  }
+  // n_pos == 0：no-op（不写任何字节）。
+  {
+    std::vector<unsigned char> h(32, 0xA5);
+    unsigned char* d = dalloc_and_copy(h);
+    gpu_qsa_expand_mask(nullptr, 0, 4, 0, d, nullptr);
+    cuda_check(cudaDeviceSynchronize(), "sync qsa_expand_mask n_pos=0");
+    cuda_check(cudaMemcpy(h.data(), d, h.size(), cudaMemcpyDeviceToHost), "D2H n_pos=0");
+    bool ok = true;
+    for (unsigned char v : h) {
+      if (v != 0xA5) ok = false;
+    }
+    CHECK(ok, "n_pos=0 modified mask buffer");
+    cudaFree(d);
+  }
+  // 真实链路：gpu_qsa_select_blocks -> gpu_qsa_expand_mask（小几何，含非 compress 倍数尾部）。
+  {
+    const std::int64_t sh = 2, sd = 8, compress = 4;
+    for (std::int64_t position : {0, 3, 10, 39, 40, 63, 100}) {
+      const std::int64_t n_pos = position + 1;
+      const std::int64_t n_blocks = position / compress + 1;
+      const std::vector<float> q = uniform_f32(sh * sd, 901u + (std::uint32_t)position);
+      const std::vector<float> k = uniform_f32(n_pos * sd, 931u + (std::uint32_t)position);
+      float* dq = dalloc_and_copy(q);
+      float* dk = dalloc_and_copy(k);
+      float* dscores = nullptr;
+      int* dpicked = nullptr;
+      std::int64_t* dcount = nullptr;
+      unsigned char* dmask = nullptr;
+      cuda_check(cudaMalloc(&dscores, (std::size_t)n_blocks * sizeof(float)), "alloc chain scores");
+      cuda_check(cudaMalloc(&dpicked, (std::size_t)n_blocks * sizeof(int)), "alloc chain picked");
+      cuda_check(cudaMalloc(&dcount, sizeof(std::int64_t)), "alloc chain count");
+      cuda_check(cudaMalloc(&dmask, (std::size_t)n_pos), "alloc chain mask");
+      gpu_qsa_select_blocks(dq, dk, n_pos, position, sh, sd, compress, 5, dscores, dpicked, dcount,
+                            nullptr);
+      gpu_qsa_expand_mask(dpicked, n_blocks, compress, n_pos, dmask, nullptr);
+      cuda_check(cudaDeviceSynchronize(), "sync qsa chain");
+      std::vector<int> hp((std::size_t)n_blocks);
+      std::vector<unsigned char> hm((std::size_t)n_pos);
+      cuda_check(cudaMemcpy(hp.data(), dpicked, (std::size_t)n_blocks * sizeof(int),
+                            cudaMemcpyDeviceToHost),
+                 "D2H chain picked");
+      cuda_check(cudaMemcpy(hm.data(), dmask, (std::size_t)n_pos, cudaMemcpyDeviceToHost),
+                 "D2H chain mask");
+      const std::vector<unsigned char> ref = host_ref(hp, n_blocks, compress, n_pos);
+      bool ok = true;
+      for (std::size_t i = 0; i < (std::size_t)n_pos; ++i) {
+        if (hm[i] != ref[i]) ok = false;
+      }
+      CHECK(ok, "select->expand chain mismatch position=%lld", (long long)position);
+      cudaFree(dq);
+      cudaFree(dk);
+      cudaFree(dscores);
+      cudaFree(dpicked);
+      cudaFree(dcount);
+      cudaFree(dmask);
+    }
+  }
+  // 非默认 stream：expand 与 select 同流顺序执行。
+  {
+    cudaStream_t st = nullptr;
+    cuda_check(cudaStreamCreate(&st), "create qsa expand stream");
+    const std::int64_t nb = 16, c = 4, np = 63;
+    std::vector<int> p((std::size_t)nb);
+    for (std::int64_t i = 0; i < nb; ++i) p[(std::size_t)i] = (i % 3 == 0) ? 1 : 0;
+    int* dp = dalloc_and_copy(p);
+    unsigned char* d = nullptr;
+    cuda_check(cudaMalloc(&d, (std::size_t)np), "alloc stream mask");
+    gpu_qsa_expand_mask(dp, nb, c, np, d, st);
+    cuda_check(cudaStreamSynchronize(st), "sync qsa expand stream");
+    std::vector<unsigned char> h((std::size_t)np);
+    cuda_check(cudaMemcpy(h.data(), d, (std::size_t)np, cudaMemcpyDeviceToHost),
+               "D2H stream mask");
+    const std::vector<unsigned char> ref = host_ref(p, nb, c, np);
+    bool ok = true;
+    for (std::size_t i = 0; i < (std::size_t)np; ++i) {
+      if (h[i] != ref[i]) ok = false;
+    }
+    CHECK(ok, "custom stream expand mismatch");
+    cudaFree(d);
+    cudaFree(dp);
+    cuda_check(cudaStreamDestroy(st), "destroy qsa expand stream");
+  }
+  // 非法几何/空指针 -> InvalidArgument。
+  {
+    unsigned char* d = nullptr;
+    int* dp = nullptr;
+    cuda_check(cudaMalloc(&d, 16), "err alloc mask");
+    cuda_check(cudaMalloc(&dp, 4 * sizeof(int)), "err alloc picked");
+    cuda_check(cudaMemset(dp, 0, 4 * sizeof(int)), "err zero picked");
+    auto throws_invalid = [](auto&& fn) {
+      try {
+        fn();
+      } catch (const Error& e) {
+        return e.code() == Error::Code::InvalidArgument;
+      } catch (...) {
+        return false;
+      }
+      return false;
+    };
+    CHECK(throws_invalid([&] { gpu_qsa_expand_mask(dp, 4, 0, 8, d, nullptr); }),
+          "expand compress=0 should throw InvalidArgument");
+    CHECK(throws_invalid([&] { gpu_qsa_expand_mask(dp, 4, 2, -1, d, nullptr); }),
+          "expand n_pos=-1 should throw InvalidArgument");
+    CHECK(throws_invalid([&] { gpu_qsa_expand_mask(dp, -1, 2, 8, d, nullptr); }),
+          "expand n_blocks=-1 should throw InvalidArgument");
+    CHECK(throws_invalid([&] { gpu_qsa_expand_mask(nullptr, 4, 2, 8, d, nullptr); }),
+          "expand null picked should throw InvalidArgument");
+    CHECK(throws_invalid([&] { gpu_qsa_expand_mask(dp, 4, 2, 8, nullptr, nullptr); }),
+          "expand null mask should throw InvalidArgument");
+    cudaFree(d);
+    cudaFree(dp);
+  }
+  std::printf("  gpu_qsa_expand_mask: %zu cases bitwise OK (tail/guard/n_blocks edges/chain/stream)\n",
+              ncases);
 }
 
 // ---------------------------------------------------------------------------
@@ -4105,8 +4701,10 @@ int main() {
   test_full_attn();
   test_full_attn_variants();
   test_moe_route();
+  test_moe_route_parallel_parity();
   test_qsa_select();
   test_qsa_select_parity();
+  test_qsa_expand_mask();
   test_hc();
   test_embedding_finalnorm_lmhead();
   test_real_geometry_ops();

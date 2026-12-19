@@ -38,6 +38,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstdint>
 #include <string>
@@ -831,6 +832,125 @@ bool supported_dtype(DType dt) {
          dt == DType::Q6_K || dt == DType::IQ4_NL;
 }
 
+// M11-2（T-2）：MoE 路由 top-k 的两条实现，与 gpu_ops.cu 的 moe_route_kernel 逐字同构
+// （每文件私有副本，避免跨 TU 暴露内部符号）。
+//   - 旧路径（legacy）：tid==0 做 O(n_experts²) 选择排序，再顺序取前 top_k 个 eligible 专家；
+//     NaN 参与比较时旧比较器不是严格弱序，排序结果与元素位置相关。
+//   - 并行路径（parallel）：仅 n_experts<=1024 且 top_k<=32 且 s[] 无 NaN 时启用；每轮对
+//     eligible 专家做 block 并行精确 argmax（分数降序、同分小 expert 号优先），共 top_k 轮；
+//     仅 tid==0 按原顺序写 sel_expert/sel_weight，renorm 累加/除法顺序与旧路径相同。
+//     大几何与含 NaN 输入回退旧路径（逐字保留）。
+// ---------------------------------------------------------------------------
+constexpr long long kRouteParMaxExperts = 1024;
+constexpr long long kRouteParMaxTopK = 32;
+
+__device__ __forceinline__ void moe_route_legacy_topk(const float* s, const char* eligible,
+                                                      int* order, long long n_experts,
+                                                      long long top_k, int renorm,
+                                                      int* sel_expert, float* sel_weight) {
+  const long long tid = threadIdx.x;
+  // 3) 稳定排序：分数降序、同分 expert 升序（同 moe_route_kernel 选择排序）
+  for (long long e = tid; e < n_experts; e += blockDim.x) order[e] = (int)e;
+  __syncthreads();
+  if (tid == 0) {
+    for (long long a = 0; a < n_experts; ++a) {
+      long long best_i = a;
+      for (long long b = a + 1; b < n_experts; ++b) {
+        const int ea = order[best_i], eb = order[b];
+        if (s[eb] > s[ea] || (s[eb] == s[ea] && eb < ea)) best_i = b;
+      }
+      const int tmp = order[a];
+      order[a] = order[best_i];
+      order[best_i] = tmp;
+    }
+  }
+  __syncthreads();
+  // 4) top-k（eligible 过滤）+ renormalize；未写槽位不修改（与 gpu_moe_route 一致）
+  if (tid == 0) {
+    long long count = 0;
+    for (long long i = 0; i < n_experts && count < top_k; ++i) {
+      const int e = order[i];
+      if (!eligible[e]) continue;
+      sel_expert[count] = e;
+      sel_weight[count] = s[e];
+      ++count;
+    }
+    if (renorm && count > 0) {
+      float sum = 0.0f;
+      for (long long i = 0; i < count; ++i) sum += sel_weight[i];
+      if (sum > 0.0f) {
+        for (long long i = 0; i < count; ++i) sel_weight[i] /= sum;
+      }
+    }
+  }
+}
+
+__device__ __forceinline__ void moe_route_parallel_topk(const float* s, char* eligible,
+                                                        long long n_experts, long long top_k,
+                                                        int renorm, int* sel_expert,
+                                                        float* sel_weight, float* sh_val,
+                                                        int* sh_idx, int* sh_win) {
+  const long long tid = threadIdx.x;
+  const int lane = (int)(tid & 31);
+  const int warp = (int)(tid >> 5);
+  const int nwarps = (int)(blockDim.x >> 5);
+  long long count = 0;
+  for (long long r = 0; r < top_k; ++r) {
+    float bv = 0.0f;
+    int bi = -1;
+    for (long long e = tid; e < n_experts; e += blockDim.x) {
+      if (!eligible[e]) continue;
+      const float v = s[e];
+      if (bi < 0 || v > bv || (v == bv && e < bi)) {
+        bv = v;
+        bi = (int)e;
+      }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+      const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+      const int oi = __shfl_down_sync(0xffffffffu, bi, off);
+      if (oi >= 0 && (bi < 0 || ov > bv || (ov == bv && oi < bi))) {
+        bv = ov;
+        bi = oi;
+      }
+    }
+    if (lane == 0) {
+      sh_val[warp] = bv;
+      sh_idx[warp] = bi;
+    }
+    __syncthreads();
+    if (tid == 0) {
+      float wv = 0.0f;
+      int wi = -1;
+      for (int w = 0; w < nwarps; ++w) {
+        const int ci = sh_idx[w];
+        if (ci < 0) continue;
+        const float cv = sh_val[w];
+        if (wi < 0 || cv > wv || (cv == wv && ci < wi)) {
+          wv = cv;
+          wi = ci;
+        }
+      }
+      *sh_win = wi;
+      if (wi >= 0) {
+        eligible[wi] = 0;
+        sel_expert[r] = wi;
+        sel_weight[r] = s[wi];
+      }
+    }
+    __syncthreads();
+    if (*sh_win < 0) break;  // 已无 eligible 专家：其余槽位不写
+    count = r + 1;
+  }
+  if (tid == 0 && renorm && count > 0) {
+    float sum = 0.0f;
+    for (long long i = 0; i < count; ++i) sum += sel_weight[i];
+    if (sum > 0.0f) {
+      for (long long i = 0; i < count; ++i) sel_weight[i] /= sum;
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // MoE 路由批量：每 token 一个 block（blockIdx.x = token）。block 内算法与 gpu_ops.cu 的
 // moe_route_kernel 逐行同构，保证每 token 输出（含 tie-break / renorm）与单 token 版一致。
@@ -841,6 +961,9 @@ __global__ void moe_route_multi_kernel(const float* __restrict__ logits_all, lon
                                        int* __restrict__ sel_expert_all,
                                        float* __restrict__ sel_weight_all) {
   const long long tok = (long long)blockIdx.x;
+  __shared__ float sh_pval[32];
+  __shared__ int sh_pidx[32];
+  __shared__ int sh_pwin;
   const float* __restrict__ score_in = logits_all + tok * n_experts;
   int* __restrict__ sel_expert = sel_expert_all + tok * top_k;
   float* __restrict__ sel_weight = sel_weight_all + tok * top_k;
@@ -935,40 +1058,20 @@ __global__ void moe_route_multi_kernel(const float* __restrict__ logits_all, lon
   }
   __syncthreads();
 
-  // 3) 稳定排序：分数降序、同分 expert 升序（同 moe_route_kernel 选择排序）
-  for (long long e = tid; e < n_experts; e += blockDim.x) order[e] = (int)e;
-  __syncthreads();
-  if (tid == 0) {
-    for (long long a = 0; a < n_experts; ++a) {
-      long long best_i = a;
-      for (long long b = a + 1; b < n_experts; ++b) {
-        const int ea = order[best_i], eb = order[b];
-        if (s[eb] > s[ea] || (s[eb] == s[ea] && eb < ea)) best_i = b;
-      }
-      const int tmp = order[a];
-      order[a] = order[best_i];
-      order[best_i] = tmp;
-    }
+  // 3)+4) 稳定排序与 top-k（eligible 过滤）+ renormalize：见上方 moe_route_*_topk 说明。
+  // use_parallel 对整 block 一致（__syncthreads_or 汇总 NaN 标志）。
+  int local_nan = 0;
+  for (long long e = tid; e < n_experts; e += blockDim.x) {
+    if (isnan(s[e])) local_nan = 1;
   }
-  __syncthreads();
-
-  // 4) top-k（eligible 过滤）+ renormalize；未写槽位不修改（与 gpu_moe_route 一致）
-  if (tid == 0) {
-    long long count = 0;
-    for (long long i = 0; i < n_experts && count < top_k; ++i) {
-      const int e = order[i];
-      if (!eligible[e]) continue;
-      sel_expert[count] = e;
-      sel_weight[count] = s[e];
-      ++count;
-    }
-    if (renorm && count > 0) {
-      float sum = 0.0f;
-      for (long long i = 0; i < count; ++i) sum += sel_weight[i];
-      if (sum > 0.0f) {
-        for (long long i = 0; i < count; ++i) sel_weight[i] /= sum;
-      }
-    }
+  const bool any_nan = __syncthreads_or(local_nan) != 0;
+  const bool use_parallel = !any_nan && n_experts <= kRouteParMaxExperts &&
+                            top_k <= kRouteParMaxTopK && (blockDim.x % 32 == 0);
+  if (use_parallel) {
+    moe_route_parallel_topk(s, eligible, n_experts, top_k, renorm, sel_expert, sel_weight,
+                            sh_pval, sh_pidx, &sh_pwin);
+  } else {
+    moe_route_legacy_topk(s, eligible, order, n_experts, top_k, renorm, sel_expert, sel_weight);
   }
 }
 

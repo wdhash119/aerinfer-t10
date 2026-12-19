@@ -2028,21 +2028,9 @@ void FastForward::full_attn_batch_step() {
       kernels::gpu_qsa_select_blocks(idx_q_t, sd_.indexer_keys, n_pos, pos, g_.idx_heads,
                                      g_.idx_dim, compress, g_.idx_budget_blocks, w.qsa_scores,
                                      w.qsa_picked, w.qsa_count, nullptr);
-      ck(cudaMemcpyAsync(w.h_picked.data(), w.qsa_picked, n_blocks * sizeof(int),
-                         cudaMemcpyDeviceToHost, 0),
-         "qsa picked D2H");
-      ck(cudaMemcpyAsync(w.h_count.data(), w.qsa_count, sizeof(std::int64_t),
-                         cudaMemcpyDeviceToHost, 0),
-         "qsa count D2H");
-      ck(cudaStreamSynchronize(0), "qsa mask sync");
-      for (std::uint32_t i = 0; i < n_pos; ++i) w.h_mask[i] = 0;
-      for (std::uint32_t b = 0; b < n_blocks; ++b) {
-        if (!w.h_picked[b]) continue;
-        const std::uint32_t begin = b * compress;
-        const std::uint32_t end = std::min((b + 1) * compress, n_pos);
-        for (std::uint32_t q = begin; q < end; ++q) w.h_mask[q] = 1;
-      }
-      h2d(w.pos_mask, w.h_mask.data(), n_pos, "pos_mask H2D");
+      // M11-1（T-2）：设备端展开 picked -> pos_mask（消除 picked/count D2H、stream 同步、host 循环
+      // 与 pos_mask H2D）；与 select_blocks 同在默认 stream，顺序保证 picked 可见。
+      kernels::gpu_qsa_expand_mask(w.qsa_picked, n_blocks, compress, n_pos, w.pos_mask, nullptr);
       dmask = w.pos_mask;
     }
     const float* q_row = pre_.q_buf + static_cast<std::size_t>(t) * q_dim_ll;
@@ -3088,21 +3076,8 @@ void FastForward::full_attn_step(std::uint32_t pos, const float* xn, float* out)
     kernels::gpu_qsa_select_blocks(w.idx_q_buf, sd_.indexer_keys, n_pos, pos, g_.idx_heads,
                                    g_.idx_dim, compress, g_.idx_budget_blocks, w.qsa_scores,
                                    w.qsa_picked, w.qsa_count, nullptr);
-    ck(cudaMemcpyAsync(w.h_picked.data(), w.qsa_picked, n_blocks * sizeof(int),
-                       cudaMemcpyDeviceToHost, 0),
-       "qsa picked D2H");
-    ck(cudaMemcpyAsync(w.h_count.data(), w.qsa_count, sizeof(std::int64_t), cudaMemcpyDeviceToHost,
-                       0),
-       "qsa count D2H");
-    ck(cudaStreamSynchronize(0), "qsa mask sync");
-    for (std::uint32_t i = 0; i < n_pos; ++i) w.h_mask[i] = 0;
-    for (std::uint32_t b = 0; b < n_blocks; ++b) {
-      if (!w.h_picked[b]) continue;
-      const std::uint32_t begin = b * compress;
-      const std::uint32_t end = std::min((b + 1) * compress, n_pos);
-      for (std::uint32_t q = begin; q < end; ++q) w.h_mask[q] = 1;
-    }
-    h2d(w.pos_mask, w.h_mask.data(), n_pos, "pos_mask H2D");
+    // M11-1（T-2）：设备端展开 picked -> pos_mask（同 batch 调用点；默认 stream 顺序保证）。
+    kernels::gpu_qsa_expand_mask(w.qsa_picked, n_blocks, compress, n_pos, w.pos_mask, nullptr);
     dmask = w.pos_mask;
   }
   kernels::gpu_full_attn(w.q_buf, sd_.keys, sd_.values, n_pos, n_heads, n_kv_heads, hd, w.attn_out,

@@ -131,6 +131,18 @@ void gpu_qsa_select_blocks(const float* q_heads, const float* k_cache, std::int6
                            std::int64_t compress_ratio, std::int64_t block_budget,
                            float* scores, int* picked, std::int64_t* out_count, void* stream = nullptr);
 
+/// QSA 选中块 -> 逐位置遮罩（设备端展开，替代调用方 host 循环；M11-1/T-2）：
+/// picked[0..n_blocks-1]（device int，非 0 = 选中）按 compress 展开成 mask_out[0..n_pos-1]
+/// （device unsigned char，只写 0/1）。语义与旧 host 实现逐字节一致（先全 0，再对每个
+/// b < n_blocks 且 picked[b] != 0 把 [b*compress, min((b+1)*compress, n_pos)) 填 1）：
+///   mask_out[pos] = (pos/compress < n_blocks && picked[pos/compress] != 0) ? 1 : 0。
+/// 因此 n_pos 尾部（非 compress 倍数）与 n_blocks*compress < n_pos 的尾部均为 0。
+/// 纯异步：与同 stream 上先前的 gpu_qsa_select_blocks 顺序保证 picked 可见（无须 host 同步）。
+/// n_pos == 0 或 n_blocks == 0 时仍写入全 0（n_pos > 0、n_blocks == 0）；n_pos == 0 为 no-op；
+/// compress <= 0、n_pos < 0、n_blocks < 0、必要指针为空抛 Error{InvalidArgument}。
+void gpu_qsa_expand_mask(const int* picked, std::int64_t n_blocks, std::int64_t compress,
+                         std::int64_t n_pos, unsigned char* mask_out, void* stream = nullptr);
+
 /// HC 读（hyper-connection read）：残差流 xs [streams, hidden] -> xn [streams, hidden]。
 /// xn = xs / rms * (offset + norm)；lo = silu(down·xn / n)；gate = sigmoid(up·lo)；
 /// mixed = (1/n) Σ_c gate * xn。输出 mixed: [hidden]（供 mixer 用）。

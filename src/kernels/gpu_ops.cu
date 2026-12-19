@@ -528,10 +528,143 @@ __global__ __launch_bounds__(kAttnThreads) void full_attn_fast_kernel(
 // 打分 kernel：n_experts 个线程（grid 覆盖）；路由 kernel：单 block 256 线程。
 // ---------------------------------------------------------------------------
 
+// M11-2（T-2）：MoE 路由 top-k 的两条实现（gpu_ops.cu 的 moe_route_kernel 与
+// moe_batch.cu 的 moe_route_multi_kernel 各持一份逐字相同的私有副本）。
+//   - 旧路径（legacy）：tid==0 做 O(n_experts²) 选择排序（分数降序、同分 expert 升序），
+//     再顺序取前 top_k 个 eligible 专家。NaN 参与比较时旧比较器不是严格弱序（NaN 一旦
+//     成为当前最优就再不被替换，且会挡住其后的更大元素），排序结果与元素位置相关。
+//   - 并行路径（parallel）：仅在 n_experts<=1024 且 top_k<=32 且 s[] 无 NaN 时启用。
+//     无 NaN 时「分数降序、同分 expert 升序」构成严格全序，与旧选择排序的最终序列一一
+//     对应；每轮对 eligible 专家做 block 并行 argmax（逐元素精确比较，无近似/截断），
+//     选中者 eligible=0，共 top_k 轮；仅 tid==0 按原顺序写 sel_expert/sel_weight，renorm
+//     的累加与除法顺序与旧路径相同（逐位一致）。大几何与含 NaN 输入回退旧路径（逐字保留）。
+// ---------------------------------------------------------------------------
+
+constexpr long long kRouteParMaxExperts = 1024;
+constexpr long long kRouteParMaxTopK = 32;
+
+// 旧路径：tid==0 选择排序 + 顺序 top-k + renorm（原样保留，作为回退）。
+__device__ __forceinline__ void moe_route_legacy_topk(const float* s, const char* eligible,
+                                                      int* order, long long n_experts,
+                                                      long long top_k, int renorm,
+                                                      int* sel_expert, float* sel_weight) {
+  const long long tid = threadIdx.x;
+  // 3) 稳定排序：分数降序、同分 expert 升序（ops.cpp:140-144 stable_sort 语义）
+  for (long long e = tid; e < n_experts; e += blockDim.x) order[e] = (int)e;
+  __syncthreads();
+  if (tid == 0) {
+    // O(n^2) 选择排序（n_experts<=4096 时最坏 16M 次比较，可接受；正确性优先）
+    for (long long a = 0; a < n_experts; ++a) {
+      long long best_i = a;
+      for (long long b = a + 1; b < n_experts; ++b) {
+        const int ea = order[best_i], eb = order[b];
+        if (s[eb] > s[ea] || (s[eb] == s[ea] && eb < ea)) best_i = b;
+      }
+      const int tmp = order[a];
+      order[a] = order[best_i];
+      order[best_i] = tmp;
+    }
+  }
+  __syncthreads();
+  // 4) top-k（eligible 过滤）+ renormalize（ops.cpp:147-165）
+  if (tid == 0) {
+    long long count = 0;
+    for (long long i = 0; i < n_experts && count < top_k; ++i) {
+      const int e = order[i];
+      if (!eligible[e]) continue;
+      sel_expert[count] = e;
+      sel_weight[count] = s[e];
+      ++count;
+    }
+    if (renorm && count > 0) {
+      float sum = 0.0f;
+      for (long long i = 0; i < count; ++i) sum += sel_weight[i];
+      if (sum > 0.0f) {
+        for (long long i = 0; i < count; ++i) sel_weight[i] /= sum;
+      }
+    }
+  }
+}
+
+// 并行路径：top_k 轮 block 级精确 argmax（分数降序、同分小 expert 号优先）。
+// sh_val/sh_idx/sh_win 为调用方 kernel 内的静态 shared 暂存（>= blockDim/32 个条目与 1）。
+__device__ __forceinline__ void moe_route_parallel_topk(const float* s, char* eligible,
+                                                        long long n_experts, long long top_k,
+                                                        int renorm, int* sel_expert,
+                                                        float* sel_weight, float* sh_val,
+                                                        int* sh_idx, int* sh_win) {
+  const long long tid = threadIdx.x;
+  const int lane = (int)(tid & 31);
+  const int warp = (int)(tid >> 5);
+  const int nwarps = (int)(blockDim.x >> 5);
+  long long count = 0;
+  for (long long r = 0; r < top_k; ++r) {
+    // 每线程扫自己的 expert 子集（e = tid, tid+blockDim, ...），取局部最优。
+    float bv = 0.0f;
+    int bi = -1;
+    for (long long e = tid; e < n_experts; e += blockDim.x) {
+      if (!eligible[e]) continue;
+      const float v = s[e];
+      if (bi < 0 || v > bv || (v == bv && e < bi)) {
+        bv = v;
+        bi = (int)e;
+      }
+    }
+    // warp 内归约（严格全序 + 精确比较，归约次序不影响结果）。
+    for (int off = 16; off > 0; off >>= 1) {
+      const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+      const int oi = __shfl_down_sync(0xffffffffu, bi, off);
+      if (oi >= 0 && (bi < 0 || ov > bv || (ov == bv && oi < bi))) {
+        bv = ov;
+        bi = oi;
+      }
+    }
+    if (lane == 0) {
+      sh_val[warp] = bv;
+      sh_idx[warp] = bi;
+    }
+    __syncthreads();
+    if (tid == 0) {
+      float wv = 0.0f;
+      int wi = -1;
+      for (int w = 0; w < nwarps; ++w) {
+        const int ci = sh_idx[w];
+        if (ci < 0) continue;
+        const float cv = sh_val[w];
+        if (wi < 0 || cv > wv || (cv == wv && ci < wi)) {
+          wv = cv;
+          wi = ci;
+        }
+      }
+      *sh_win = wi;
+      if (wi >= 0) {
+        eligible[wi] = 0;
+        sel_expert[r] = wi;
+        sel_weight[r] = s[wi];
+      }
+    }
+    __syncthreads();
+    if (*sh_win < 0) break;  // 已无 eligible 专家：其余槽位不写（与旧路径一致）
+    count = r + 1;
+  }
+  // renormalize：与旧路径同一累加/除法顺序（同一 sel_weight 元素序列）。
+  if (tid == 0 && renorm && count > 0) {
+    float sum = 0.0f;
+    for (long long i = 0; i < count; ++i) sum += sel_weight[i];
+    if (sum > 0.0f) {
+      for (long long i = 0; i < count; ++i) sel_weight[i] /= sum;
+    }
+  }
+}
+
 __global__ void moe_route_kernel(const float* __restrict__ score_in, long long n_experts,
                                  long long top_k, long long n_group, long long topk_group,
                                  int sigmoid_score, int renorm, int* __restrict__ sel_expert,
                                  float* __restrict__ sel_weight) {
+  // 并行 top-k 的块内暂存（静态 shared，与下方 extern 动态 shared 区段独立）。
+  __shared__ float sh_pval[32];
+  __shared__ int sh_pidx[32];
+  __shared__ int sh_pwin;
   // shared 布局：score 副本（可修改，n_experts float）+ order（n_experts int）+
   // eligible（n_experts char）+ group_score（n_group float）。extern shared 只保证
   // 基础对齐，这里从字节基址手动对齐每个区段，避免 int/char 指针 misaligned。
@@ -630,41 +763,20 @@ __global__ void moe_route_kernel(const float* __restrict__ score_in, long long n
   }
   __syncthreads();
 
-  // 3) 稳定排序：分数降序、同分 expert 升序（ops.cpp:140-144 stable_sort 语义）
-  for (long long e = tid; e < n_experts; e += blockDim.x) order[e] = (int)e;
-  __syncthreads();
-  if (tid == 0) {
-    // O(n^2) 选择排序（n_experts<=4096 时最坏 16M 次比较，可接受；正确性优先）
-    for (long long a = 0; a < n_experts; ++a) {
-      long long best_i = a;
-      for (long long b = a + 1; b < n_experts; ++b) {
-        const int ea = order[best_i], eb = order[b];
-        if (s[eb] > s[ea] || (s[eb] == s[ea] && eb < ea)) best_i = b;
-      }
-      const int tmp = order[a];
-      order[a] = order[best_i];
-      order[best_i] = tmp;
-    }
+  // 3)+4) 稳定排序与 top-k（eligible 过滤）+ renormalize：见上方 moe_route_*_topk 说明。
+  // use_parallel 对整 block 一致（__syncthreads_or 汇总 NaN 标志）。
+  int local_nan = 0;
+  for (long long e = tid; e < n_experts; e += blockDim.x) {
+    if (isnan(s[e])) local_nan = 1;
   }
-  __syncthreads();
-
-  // 4) top-k（eligible 过滤）+ renormalize（ops.cpp:147-165）
-  if (tid == 0) {
-    long long count = 0;
-    for (long long i = 0; i < n_experts && count < top_k; ++i) {
-      const int e = order[i];
-      if (!eligible[e]) continue;
-      sel_expert[count] = e;
-      sel_weight[count] = s[e];
-      ++count;
-    }
-    if (renorm && count > 0) {
-      float sum = 0.0f;
-      for (long long i = 0; i < count; ++i) sum += sel_weight[i];
-      if (sum > 0.0f) {
-        for (long long i = 0; i < count; ++i) sel_weight[i] /= sum;
-      }
-    }
+  const bool any_nan = __syncthreads_or(local_nan) != 0;
+  const bool use_parallel = !any_nan && n_experts <= kRouteParMaxExperts &&
+                            top_k <= kRouteParMaxTopK && (blockDim.x % 32 == 0);
+  if (use_parallel) {
+    moe_route_parallel_topk(s, eligible, n_experts, top_k, renorm, sel_expert, sel_weight,
+                            sh_pval, sh_pidx, &sh_pwin);
+  } else {
+    moe_route_legacy_topk(s, eligible, order, n_experts, top_k, renorm, sel_expert, sel_weight);
   }
 }
 
@@ -758,6 +870,21 @@ __global__ void qsa_pick_kernel(const float* __restrict__ scores, long long n_bl
     }
     *out_count = c;
   }
+}
+
+// M11-1（T-2）：QSA 选中块 -> 逐位置遮罩的设备端展开（新增；替代调用方 host 循环）。
+// 旧 host 实现：先把 mask_out[0..n_pos) 置 0，再对每个 b < n_blocks 且 picked[b]!=0 把
+// [b*compress, min((b+1)*compress, n_pos)) 填 1。因此
+//   mask_out[pos] = (pos/compress < n_blocks && picked[pos/compress] != 0) ? 1 : 0
+// 逐字节等价（含 n_pos 非 compress 倍数尾部、n_blocks*compress < n_pos 的尾部保持 0、
+// picked 任意非 0 值、全 0/全 1）。
+__global__ void qsa_expand_mask_kernel(const int* __restrict__ picked, long long n_blocks,
+                                       long long compress, long long n_pos,
+                                       unsigned char* __restrict__ mask_out) {
+  const long long pos = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (pos >= n_pos) return;
+  const long long b = pos / compress;
+  mask_out[pos] = (b < n_blocks && picked[b] != 0) ? (unsigned char)1 : (unsigned char)0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1101,6 +1228,20 @@ void gpu_qsa_select_blocks(const float* q_heads, const float* k_cache, std::int6
   qsa_pick_kernel<<<1, kQsaPickThreads, 0, s>>>(
       scores, n_blocks, center_block, budget, picked, (long long*)out_count);
   ck(cudaGetLastError(), "gpu_qsa_select_blocks pick launch");
+}
+
+void gpu_qsa_expand_mask(const int* picked, std::int64_t n_blocks, std::int64_t compress,
+                         std::int64_t n_pos, unsigned char* mask_out, void* stream) {
+  if (n_pos < 0 || n_blocks < 0 || compress <= 0 ||
+      (n_pos > 0 && mask_out == nullptr) || (n_blocks > 0 && picked == nullptr)) {
+    throw Error(Error::Code::InvalidArgument, "gpu_qsa_expand_mask: invalid geometry");
+  }
+  if (n_pos == 0) return;
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const long long grid = (n_pos + kThreads - 1) / kThreads;
+  qsa_expand_mask_kernel<<<(unsigned)grid, kThreads, 0, s>>>(
+      picked, (long long)n_blocks, (long long)compress, (long long)n_pos, mask_out);
+  ck(cudaGetLastError(), "gpu_qsa_expand_mask launch");
 }
 
 // ---------------------------------------------------------------------------
