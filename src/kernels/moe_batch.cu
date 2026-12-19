@@ -1282,4 +1282,482 @@ void gpu_add_scaled_rows_f32(float* Y, std::int64_t m, std::int64_t cols, const 
   ck(cudaGetLastError(), "gpu_add_scaled_rows_f32 launch");
 }
 
+
+// ---------------------------------------------------------------------------
+// M13-P0（T-24）：设备端 MoE decode（device-route）融合内核。
+// 逐位契约见 gpu_ops.hpp；本段全部新增，默认路径不调用。
+// ---------------------------------------------------------------------------
+namespace devroute_detail {
+
+__device__ __forceinline__ float half_at(const void* p) { return pt10_half_to_float(ld_u16(p)); }
+
+template <DType DT>
+__device__ __forceinline__ float quant_row_dot(const void* __restrict__ wrow,
+                                               const float* __restrict__ x, long long cols,
+                                               int lane);
+
+template <>
+__device__ __forceinline__ float quant_row_dot<DType::Q8_0>(const void* __restrict__ wrow,
+                                                            const float* __restrict__ x,
+                                                            long long cols, int lane) {
+  const long long nb = cols / 32;
+  const uint8_t* base = reinterpret_cast<const uint8_t*>(wrow);
+  const int grp = lane >> 2;
+  const int sub = lane & 3;
+  float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f, a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
+  for (long long b0 = 0; b0 < nb; b0 += 8) {
+    const long long b = b0 + grp;
+    if (b >= nb) continue;
+    const uint8_t* blk = base + (std::size_t)b * sizeof(BlockQ8_0);
+    const float d = half_at(blk);
+    const uint32_t w0 = ld_u32_even(blk + 2 + sub * 8);
+    const uint32_t w1 = ld_u32_even(blk + 2 + sub * 8 + 4);
+    const long long e = b * 32 + sub * 8;
+    const float4 x0 = *reinterpret_cast<const float4*>(x + e);
+    const float4 x1 = *reinterpret_cast<const float4*>(x + e + 4);
+    a0 = fmaf(d * (float)(int8_t)(w0 & 0xFFu), x0.x, a0);
+    a1 = fmaf(d * (float)(int8_t)((w0 >> 8) & 0xFFu), x0.y, a1);
+    a2 = fmaf(d * (float)(int8_t)((w0 >> 16) & 0xFFu), x0.z, a2);
+    a3 = fmaf(d * (float)(int8_t)((w0 >> 24) & 0xFFu), x0.w, a3);
+    a4 = fmaf(d * (float)(int8_t)(w1 & 0xFFu), x1.x, a4);
+    a5 = fmaf(d * (float)(int8_t)((w1 >> 8) & 0xFFu), x1.y, a5);
+    a6 = fmaf(d * (float)(int8_t)((w1 >> 16) & 0xFFu), x1.z, a6);
+    a7 = fmaf(d * (float)(int8_t)((w1 >> 24) & 0xFFu), x1.w, a7);
+  }
+  return ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+}
+
+template <>
+__device__ __forceinline__ float quant_row_dot<DType::Q4_0>(const void* __restrict__ wrow,
+                                                            const float* __restrict__ x,
+                                                            long long cols, int lane) {
+  const long long nb = cols / 32;
+  const uint8_t* base = reinterpret_cast<const uint8_t*>(wrow);
+  const int grp = lane >> 2;
+  const int sub = lane & 3;
+  float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f, a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
+  for (long long b0 = 0; b0 < nb; b0 += 8) {
+    const long long b = b0 + grp;
+    if (b >= nb) continue;
+    const uint8_t* blk = base + (std::size_t)b * sizeof(BlockQ4_0);
+    const float d = half_at(blk);
+    const uint32_t w = ld_u32_even(blk + 2 + sub * 4);
+    const long long e = b * 32 + sub * 4;
+    const float4 x0 = *reinterpret_cast<const float4*>(x + e);
+    const float4 x1 = *reinterpret_cast<const float4*>(x + e + 16);
+    a0 = fmaf(d * (float)((int)(w & 0x0Fu) - 8), x0.x, a0);
+    a1 = fmaf(d * (float)((int)((w >> 8) & 0x0Fu) - 8), x0.y, a1);
+    a2 = fmaf(d * (float)((int)((w >> 16) & 0x0Fu) - 8), x0.z, a2);
+    a3 = fmaf(d * (float)((int)((w >> 24) & 0x0Fu) - 8), x0.w, a3);
+    a4 = fmaf(d * (float)((int)((w >> 4) & 0x0Fu) - 8), x1.x, a4);
+    a5 = fmaf(d * (float)((int)((w >> 12) & 0x0Fu) - 8), x1.y, a5);
+    a6 = fmaf(d * (float)((int)((w >> 20) & 0x0Fu) - 8), x1.z, a6);
+    a7 = fmaf(d * (float)((int)((w >> 28) & 0x0Fu) - 8), x1.w, a7);
+  }
+  return ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+}
+
+template <>
+__device__ __forceinline__ float quant_row_dot<DType::IQ4_NL>(const void* __restrict__ wrow,
+                                                              const float* __restrict__ x,
+                                                              long long cols, int lane) {
+  const long long nb = cols / 32;
+  const uint8_t* base = reinterpret_cast<const uint8_t*>(wrow);
+  const int grp = lane >> 2;
+  const int sub = lane & 3;
+  float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f, a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
+  for (long long b0 = 0; b0 < nb; b0 += 8) {
+    const long long b = b0 + grp;
+    if (b >= nb) continue;
+    const uint8_t* blk = base + (std::size_t)b * sizeof(BlockIQ4_NL);
+    const float d = half_at(blk);
+    const uint32_t w = ld_u32_even(blk + 2 + sub * 4);
+    const long long e = b * 32 + sub * 4;
+    const float4 x0 = *reinterpret_cast<const float4*>(x + e);
+    const float4 x1 = *reinterpret_cast<const float4*>(x + e + 16);
+    a0 = fmaf(d * (float)iq4nl_value((int)(w & 0x0Fu)), x0.x, a0);
+    a1 = fmaf(d * (float)iq4nl_value((int)((w >> 8) & 0x0Fu)), x0.y, a1);
+    a2 = fmaf(d * (float)iq4nl_value((int)((w >> 16) & 0x0Fu)), x0.z, a2);
+    a3 = fmaf(d * (float)iq4nl_value((int)((w >> 24) & 0x0Fu)), x0.w, a3);
+    a4 = fmaf(d * (float)iq4nl_value((int)((w >> 4) & 0x0Fu)), x1.x, a4);
+    a5 = fmaf(d * (float)iq4nl_value((int)((w >> 12) & 0x0Fu)), x1.y, a5);
+    a6 = fmaf(d * (float)iq4nl_value((int)((w >> 20) & 0x0Fu)), x1.z, a6);
+    a7 = fmaf(d * (float)iq4nl_value((int)((w >> 28) & 0x0Fu)), x1.w, a7);
+  }
+  return ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+}
+
+template <>
+__device__ __forceinline__ float quant_row_dot<DType::Q4_K>(const void* __restrict__ wrow,
+                                                            const float* __restrict__ x,
+                                                            long long cols, int lane) {
+  const long long nb = cols / 256;
+  const BlockQ4_K* blk = reinterpret_cast<const BlockQ4_K*>(wrow);
+  const int j = lane >> 3;
+  const int sub = lane & 7;
+  float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f, a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
+  for (long long k = 0; k < nb; ++k) {
+    const BlockQ4_K* bk = blk + k;
+    const uint32_t qw = ld_u32_aligned(reinterpret_cast<const uint32_t*>(bk->qs) + lane);
+    uint8_t sc0, mm0, sc1, mm1;
+    q4k_scale_min(bk->scales, 2 * j + 0, sc0, mm0);
+    q4k_scale_min(bk->scales, 2 * j + 1, sc1, mm1);
+    const float d = half_at(&bk->d);
+    const float mn = half_at(&bk->dmin);
+    const float d1 = d * (float)sc0;
+    const float m1 = mn * (float)mm0;
+    const float d2 = d * (float)sc1;
+    const float m2 = mn * (float)mm1;
+    const long long e = k * 256 + j * 64 + sub * 4;
+    const float4 x0 = *reinterpret_cast<const float4*>(x + e);
+    const float4 x1 = *reinterpret_cast<const float4*>(x + e + 32);
+    a0 = fmaf(d1 * (float)(int)(qw & 0x0Fu) - m1, x0.x, a0);
+    a1 = fmaf(d1 * (float)(int)((qw >> 8) & 0x0Fu) - m1, x0.y, a1);
+    a2 = fmaf(d1 * (float)(int)((qw >> 16) & 0x0Fu) - m1, x0.z, a2);
+    a3 = fmaf(d1 * (float)(int)((qw >> 24) & 0x0Fu) - m1, x0.w, a3);
+    a4 = fmaf(d2 * (float)(int)((qw >> 4) & 0x0Fu) - m2, x1.x, a4);
+    a5 = fmaf(d2 * (float)(int)((qw >> 12) & 0x0Fu) - m2, x1.y, a5);
+    a6 = fmaf(d2 * (float)(int)((qw >> 20) & 0x0Fu) - m2, x1.z, a6);
+    a7 = fmaf(d2 * (float)(int)((qw >> 28) & 0x0Fu) - m2, x1.w, a7);
+  }
+  return ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+}
+
+template <>
+__device__ __forceinline__ float quant_row_dot<DType::Q5_K>(const void* __restrict__ wrow,
+                                                            const float* __restrict__ x,
+                                                            long long cols, int lane) {
+  const long long nb = cols / 256;
+  const BlockQ5_K* blk = reinterpret_cast<const BlockQ5_K*>(wrow);
+  const int j = lane >> 3;
+  const int sub = lane & 7;
+  float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f, a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
+  for (long long k = 0; k < nb; ++k) {
+    const BlockQ5_K* bk = blk + k;
+    const uint32_t qw = ld_u32_aligned(reinterpret_cast<const uint32_t*>(bk->qs) + lane);
+    const uint32_t qhw = ld_u32_aligned(reinterpret_cast<const uint32_t*>(bk->qh) + sub);
+    const uint32_t lo_bits = (qhw >> (2 * j)) & 0x01010101u;
+    const uint32_t hi_bits = (qhw >> (2 * j + 1)) & 0x01010101u;
+    uint8_t sc0, mm0, sc1, mm1;
+    q4k_scale_min(bk->scales, 2 * j + 0, sc0, mm0);
+    q4k_scale_min(bk->scales, 2 * j + 1, sc1, mm1);
+    const float d = half_at(&bk->d);
+    const float mn = half_at(&bk->dmin);
+    const float d1 = d * (float)sc0;
+    const float m1 = mn * (float)mm0;
+    const float d2 = d * (float)sc1;
+    const float m2 = mn * (float)mm1;
+    const long long e = k * 256 + j * 64 + sub * 4;
+    const float4 x0 = *reinterpret_cast<const float4*>(x + e);
+    const float4 x1 = *reinterpret_cast<const float4*>(x + e + 32);
+    a0 = fmaf(d1 * (float)((int)(qw & 0x0Fu) + (((lo_bits) & 1u) ? 16 : 0)) - m1, x0.x, a0);
+    a1 = fmaf(d1 * (float)((int)((qw >> 8) & 0x0Fu) + (((lo_bits >> 8) & 1u) ? 16 : 0)) - m1, x0.y, a1);
+    a2 = fmaf(d1 * (float)((int)((qw >> 16) & 0x0Fu) + (((lo_bits >> 16) & 1u) ? 16 : 0)) - m1, x0.z, a2);
+    a3 = fmaf(d1 * (float)((int)((qw >> 24) & 0x0Fu) + (((lo_bits >> 24) & 1u) ? 16 : 0)) - m1, x0.w, a3);
+    a4 = fmaf(d2 * (float)((int)((qw >> 4) & 0x0Fu) + (((hi_bits) & 1u) ? 16 : 0)) - m2, x1.x, a4);
+    a5 = fmaf(d2 * (float)((int)((qw >> 12) & 0x0Fu) + (((hi_bits >> 8) & 1u) ? 16 : 0)) - m2, x1.y, a5);
+    a6 = fmaf(d2 * (float)((int)((qw >> 20) & 0x0Fu) + (((hi_bits >> 16) & 1u) ? 16 : 0)) - m2, x1.z, a6);
+    a7 = fmaf(d2 * (float)((int)((qw >> 28) & 0x0Fu) + (((hi_bits >> 24) & 1u) ? 16 : 0)) - m2, x1.w, a7);
+  }
+  return ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+}
+
+template <>
+__device__ __forceinline__ float quant_row_dot<DType::Q6_K>(const void* __restrict__ wrow,
+                                                            const float* __restrict__ x,
+                                                            long long cols, int lane) {
+  const long long nb = cols / 256;
+  const uint8_t* base = reinterpret_cast<const uint8_t*>(wrow);
+  const int h = lane >> 4;
+  const int p = (lane & 15) * 4;
+  const int isel = (p & 16) ? 1 : 0;
+  const int sbase = h * 8 + isel;
+  const int slo = (p < 32) ? sbase : sbase + 2;
+  const int shi = (p < 32) ? sbase + 4 : sbase + 6;
+  const int sh_lo = (p < 32) ? 0 : 2;
+  const int sh_hi = (p < 32) ? 4 : 6;
+  const int qh_off = 128 + h * 32 + (p & 31);
+  float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f, a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
+  for (long long k = 0; k < nb; ++k) {
+    const uint8_t* bk = base + (std::size_t)k * sizeof(BlockQ6_K);
+    const uint32_t qw = ld_u32_even(bk + h * 64 + p);
+    const uint32_t qhw = ld_u32_even(bk + qh_off);
+    const int8_t* sc = reinterpret_cast<const int8_t*>(bk + 192);
+    const float d = half_at(bk + 208);
+    const float dl = d * (float)sc[slo];
+    const float dh = d * (float)sc[shi];
+    const long long e = k * 256 + h * 128 + p;
+    const float4 x0 = *reinterpret_cast<const float4*>(x + e);
+    const float4 x1 = *reinterpret_cast<const float4*>(x + e + 64);
+    const int ql0 = (int)(qw & 0xFFu), ql1 = (int)((qw >> 8) & 0xFFu);
+    const int ql2 = (int)((qw >> 16) & 0xFFu), ql3 = (int)((qw >> 24) & 0xFFu);
+    const int qh0 = (int)(qhw & 0xFFu), qh1 = (int)((qhw >> 8) & 0xFFu);
+    const int qh2 = (int)((qhw >> 16) & 0xFFu), qh3 = (int)((qhw >> 24) & 0xFFu);
+    a0 = fmaf(dl * (float)(((ql0 & 0x0F) | (((qh0 >> sh_lo) & 3) << 4)) - 32), x0.x, a0);
+    a1 = fmaf(dl * (float)(((ql1 & 0x0F) | (((qh1 >> sh_lo) & 3) << 4)) - 32), x0.y, a1);
+    a2 = fmaf(dl * (float)(((ql2 & 0x0F) | (((qh2 >> sh_lo) & 3) << 4)) - 32), x0.z, a2);
+    a3 = fmaf(dl * (float)(((ql3 & 0x0F) | (((qh3 >> sh_lo) & 3) << 4)) - 32), x0.w, a3);
+    a4 = fmaf(dh * (float)(((ql0 >> 4) | (((qh0 >> sh_hi) & 3) << 4)) - 32), x1.x, a4);
+    a5 = fmaf(dh * (float)(((ql1 >> 4) | (((qh1 >> sh_hi) & 3) << 4)) - 32), x1.y, a5);
+    a6 = fmaf(dh * (float)(((ql2 >> 4) | (((qh2 >> sh_hi) & 3) << 4)) - 32), x1.z, a6);
+    a7 = fmaf(dh * (float)(((ql3 >> 4) | (((qh3 >> sh_hi) & 3) << 4)) - 32), x1.w, a7);
+  }
+  return ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+}
+
+__device__ __forceinline__ float f32_row_partial(const float* __restrict__ wr,
+                                                 const float* __restrict__ x, long long cols,
+                                                 int lane) {
+  float acc = 0.0f;
+  if ((cols & 3) == 0) {
+    for (long long i = lane * 4; i < cols; i += 128) {
+      const float4 wv = *reinterpret_cast<const float4*>(wr + i);
+      const float4 xv = *reinterpret_cast<const float4*>(x + i);
+      acc = fmaf(wv.x, xv.x, acc);
+      acc = fmaf(wv.y, xv.y, acc);
+      acc = fmaf(wv.z, xv.z, acc);
+      acc = fmaf(wv.w, xv.w, acc);
+    }
+  } else {
+    for (long long i = lane; i < cols; i += 32) acc = fmaf(wr[i], x[i], acc);
+  }
+  return acc;
+}
+
+__device__ __forceinline__ float row_dot_raw(std::uint32_t dtype, const std::uint8_t* slice,
+                                             const GpuDevRouteMeta& m, long long row,
+                                             const float* __restrict__ x, int lane) {
+  const void* wrow = slice + (std::size_t)row * m.row_bytes;
+  const long long cols = (long long)m.cols;
+  switch (dtype) {
+    case (std::uint32_t)DType::Q8_0:
+      return quant_row_dot<DType::Q8_0>(wrow, x, cols, lane);
+    case (std::uint32_t)DType::Q4_0:
+      return quant_row_dot<DType::Q4_0>(wrow, x, cols, lane);
+    case (std::uint32_t)DType::Q4_K:
+      return quant_row_dot<DType::Q4_K>(wrow, x, cols, lane);
+    case (std::uint32_t)DType::Q5_K:
+      return quant_row_dot<DType::Q5_K>(wrow, x, cols, lane);
+    case (std::uint32_t)DType::Q6_K:
+      return quant_row_dot<DType::Q6_K>(wrow, x, cols, lane);
+    case (std::uint32_t)DType::IQ4_NL:
+      return quant_row_dot<DType::IQ4_NL>(wrow, x, cols, lane);
+    case (std::uint32_t)DType::F32:
+      return f32_row_partial(reinterpret_cast<const float*>(wrow), x, cols, lane);
+    default:
+      return 0.0f;
+  }
+}
+
+}  // namespace devroute_detail
+
+__global__ void devroute_assign_kernel(
+    const std::int32_t* __restrict__ sel_expert, long long layer, long long n_experts,
+    long long top_k, const std::uint64_t* __restrict__ host_ptr,
+    std::uint64_t* __restrict__ ptr_table, unsigned char* __restrict__ state,
+    const GpuDevRouteMeta* __restrict__ meta, const GpuDevRouteClass* __restrict__ classes,
+    unsigned long long* __restrict__ class_counter, std::uint32_t* __restrict__ slot_owner,
+    std::uint64_t* __restrict__ route_src, std::uint64_t* __restrict__ route_dst,
+    std::int32_t* __restrict__ error_flag) {
+  if (threadIdx.x != 0) return;
+  for (long long i = 0; i < top_k; ++i) {
+    const int e = sel_expert[i];
+    for (int role = 0; role < 3; ++role) {
+      const long long sub = i * 3 + role;
+      route_src[sub] = 0;
+      route_dst[sub] = 0;
+      if (e < 0) continue;
+      if ((long long)e >= n_experts) {
+        *error_flag = 1;
+        continue;
+      }
+      const long long idx = (layer * n_experts + (long long)e) * 3 + role;
+      if (state[idx] != 0) continue;
+      const GpuDevRouteMeta m = meta[layer * 3 + role];
+      const GpuDevRouteClass c = classes[m.class_id];
+      const unsigned long long ctr = atomicAdd(&class_counter[m.class_id], 1ull);
+      const unsigned int slot = (unsigned int)(ctr % (unsigned long long)c.nslots);
+      const unsigned int gslot = c.owner_offset + slot;
+      const unsigned int victim = slot_owner[gslot];
+      if (victim != 0xFFFFFFFFu) {
+        state[victim] = 0;
+        ptr_table[victim] = host_ptr[victim];
+      }
+      slot_owner[gslot] = (unsigned int)idx;
+      const unsigned long long dst = c.base + (unsigned long long)slot * c.slot_bytes;
+      state[idx] = 1;
+      ptr_table[idx] = dst;
+      route_src[sub] = host_ptr[idx];
+      route_dst[sub] = dst;
+    }
+  }
+}
+
+__global__ void devroute_copy_kernel(const std::uint64_t* __restrict__ route_src,
+                                     const std::uint64_t* __restrict__ route_dst,
+                                     const GpuDevRouteMeta* __restrict__ meta, long long layer,
+                                     long long n_entries, int blocks_per_slice) {
+  const int entry = blockIdx.x / blocks_per_slice;
+  const int part = blockIdx.x - entry * blocks_per_slice;
+  if (entry >= n_entries) return;
+  const std::uint64_t src = route_src[entry];
+  const std::uint64_t dst = route_dst[entry];
+  if (dst == 0 || src == 0) return;
+  const long long role = entry % 3;
+  const unsigned long long bytes = meta[layer * 3 + role].slice_bytes;
+  const unsigned char* s = reinterpret_cast<const unsigned char*>(src);
+  unsigned char* d = reinterpret_cast<unsigned char*>(dst);
+  const int tid = threadIdx.x;
+  const int nthr = blockDim.x;
+  if ((((src | dst) & 15ull) == 0) && (bytes & 15ull) == 0) {
+    const unsigned long long units = bytes >> 4;
+    const unsigned long long per = (units + (unsigned long long)blocks_per_slice - 1) /
+                                   (unsigned long long)blocks_per_slice;
+    const unsigned long long u0 = (unsigned long long)part * per;
+    const unsigned long long u1 = (u0 + per < units) ? (u0 + per) : units;
+    const uint4* s4 = reinterpret_cast<const uint4*>(s);
+    uint4* d4 = reinterpret_cast<uint4*>(d);
+    for (unsigned long long u = u0 + (unsigned long long)tid; u < u1; u += (unsigned long long)nthr)
+      d4[u] = s4[u];
+  } else {
+    const unsigned long long per = (bytes + (unsigned long long)blocks_per_slice - 1) /
+                                   (unsigned long long)blocks_per_slice;
+    const unsigned long long b0 = (unsigned long long)part * per;
+    const unsigned long long b1 = (b0 + per < bytes) ? (b0 + per) : bytes;
+    for (unsigned long long i = b0 + (unsigned long long)tid; i < b1; i += (unsigned long long)nthr)
+      d[i] = s[i];
+  }
+}
+
+__global__ __launch_bounds__(kThreads) void devroute_gate_up_silu_kernel(
+    const std::int32_t* __restrict__ sel_expert, const std::uint64_t* __restrict__ ptr_table,
+    const GpuDevRouteMeta* __restrict__ meta, long long layer, long long n_experts,
+    long long top_k, long long exp_w, const float* __restrict__ x, float* __restrict__ prod,
+    std::int32_t* __restrict__ error_flag) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const long long row = (long long)blockIdx.x * kWarpsPerBlock + warp;
+  const long long slot = blockIdx.y;
+  if (row >= exp_w || slot >= top_k) return;
+  const int e = sel_expert[slot];
+  if ((long long)e >= n_experts) {
+    if (lane == 0 && row == 0 && error_flag != nullptr) *error_flag = 1;
+    return;
+  }
+  if (e < 0) return;
+  const long long base = (layer * n_experts + (long long)e) * 3;
+  const std::uint64_t pg = ptr_table[base + 0];
+  const std::uint64_t pu = ptr_table[base + 1];
+  if (pg == 0 || pu == 0) return;
+  const GpuDevRouteMeta mg = meta[layer * 3 + 0];
+  const GpuDevRouteMeta mu = meta[layer * 3 + 1];
+  const float graw = devroute_detail::row_dot_raw(
+      mg.dtype, reinterpret_cast<const std::uint8_t*>(pg), mg, row, x, lane);
+  const float gsum = warp_reduce_sum(graw);
+  const float uraw = devroute_detail::row_dot_raw(
+      mu.dtype, reinterpret_cast<const std::uint8_t*>(pu), mu, row, x, lane);
+  const float usum = warp_reduce_sum(uraw);
+  if (lane == 0) {
+    const float g = gsum;
+    const float silu = g / (1.0f + expf(-g));
+    prod[slot * exp_w + row] = silu * usum;
+  }
+}
+
+__global__ __launch_bounds__(kThreads) void devroute_down_accum_kernel(
+    const std::int32_t* __restrict__ sel_expert, const float* __restrict__ sel_weight,
+    const std::uint64_t* __restrict__ ptr_table, const GpuDevRouteMeta* __restrict__ meta,
+    long long layer, long long n_experts, long long top_k, long long exp_w, long long hidden,
+    const float* __restrict__ prod, float* __restrict__ out, int add_shared_now,
+    const float* __restrict__ sh, const float* __restrict__ sgate) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const long long row = (long long)blockIdx.x * kWarpsPerBlock + warp;
+  if (row >= hidden) return;
+  const GpuDevRouteMeta md = meta[layer * 3 + 2];
+  float acc = 0.0f;
+  for (long long slot = 0; slot < top_k; ++slot) {
+    const int e = sel_expert[slot];
+    if (e < 0 || (long long)e >= n_experts) continue;
+    const long long base = (layer * n_experts + (long long)e) * 3;
+    const std::uint64_t pd = ptr_table[base + 2];
+    if (pd == 0) continue;
+    const float raw = devroute_detail::row_dot_raw(
+        md.dtype, reinterpret_cast<const std::uint8_t*>(pd), md, row, prod + slot * exp_w, lane);
+    const float y = warp_reduce_sum(raw);
+    if (lane == 0) acc = __fmaf_rn(sel_weight[slot], y, acc);
+  }
+  if (lane == 0) {
+    if (add_shared_now != 0 && sh != nullptr && sgate != nullptr) {
+      acc = __fmaf_rn(sgate[0], sh[row], acc);
+    }
+    out[row] = acc;
+  }
+}
+
+void gpu_devroute_assign(const std::int32_t* sel_expert, std::int64_t top_k, std::int64_t layer,
+                         std::int64_t n_experts, const std::uint64_t* host_ptr,
+                         std::uint64_t* ptr_table, unsigned char* state,
+                         const GpuDevRouteMeta* meta, const GpuDevRouteClass* classes,
+                         std::uint64_t* class_counter, std::uint32_t* slot_owner,
+                         std::uint64_t* route_src, std::uint64_t* route_dst,
+                         std::int32_t* error_flag, void* stream) {
+  if (top_k <= 0 || layer < 0 || n_experts <= 0) {
+    throw Error(Error::Code::InvalidArgument, "gpu_devroute_assign: invalid geometry");
+  }
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  devroute_assign_kernel<<<1, 32, 0, s>>>(sel_expert, (long long)layer, (long long)n_experts,
+                                          (long long)top_k, host_ptr, ptr_table, state, meta,
+                                          classes, reinterpret_cast<unsigned long long*>(class_counter),
+                                          slot_owner, route_src, route_dst, error_flag);
+  ck(cudaGetLastError(), "gpu_devroute_assign launch");
+}
+
+void gpu_devroute_copy(const std::uint64_t* route_src, const std::uint64_t* route_dst,
+                       const GpuDevRouteMeta* meta, std::int64_t layer, std::int64_t n_entries,
+                       std::int64_t blocks_per_slice, void* stream) {
+  if (n_entries <= 0 || blocks_per_slice <= 0 || layer < 0) {
+    throw Error(Error::Code::InvalidArgument, "gpu_devroute_copy: invalid geometry");
+  }
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const unsigned grid = (unsigned)(n_entries * blocks_per_slice);
+  devroute_copy_kernel<<<grid, 256, 0, s>>>(route_src, route_dst, meta, (long long)layer,
+                                            (long long)n_entries, (int)blocks_per_slice);
+  ck(cudaGetLastError(), "gpu_devroute_copy launch");
+}
+
+void gpu_devroute_gate_up_silu(const std::int32_t* sel_expert,
+                               const std::uint64_t* ptr_table, const GpuDevRouteMeta* meta,
+                               std::int64_t layer, std::int64_t n_experts, std::int64_t top_k,
+                               std::int64_t exp_w, const float* x, float* prod,
+                               std::int32_t* error_flag, void* stream) {
+  if (top_k <= 0 || exp_w <= 0 || n_experts <= 0 || layer < 0) {
+    throw Error(Error::Code::InvalidArgument, "gpu_devroute_gate_up_silu: invalid geometry");
+  }
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const long long row_blocks = (exp_w + kWarpsPerBlock - 1) / kWarpsPerBlock;
+  dim3 grid((unsigned)row_blocks, (unsigned)top_k);
+  devroute_gate_up_silu_kernel<<<grid, kThreads, 0, s>>>(
+      sel_expert, ptr_table, meta, (long long)layer, (long long)n_experts, (long long)top_k,
+      (long long)exp_w, x, prod, error_flag);
+  ck(cudaGetLastError(), "gpu_devroute_gate_up_silu launch");
+}
+
+void gpu_devroute_down_accum(const std::int32_t* sel_expert, const float* sel_weight,
+                             const std::uint64_t* ptr_table, const GpuDevRouteMeta* meta,
+                             std::int64_t layer, std::int64_t n_experts, std::int64_t top_k,
+                             std::int64_t exp_w, std::int64_t hidden, const float* prod,
+                             float* out, int add_shared_now, const float* sh,
+                             const float* sgate, void* stream) {
+  if (top_k <= 0 || exp_w <= 0 || hidden <= 0 || n_experts <= 0 || layer < 0) {
+    throw Error(Error::Code::InvalidArgument, "gpu_devroute_down_accum: invalid geometry");
+  }
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const long long row_blocks = (hidden + kWarpsPerBlock - 1) / kWarpsPerBlock;
+  devroute_down_accum_kernel<<<(unsigned)row_blocks, kThreads, 0, s>>>(
+      sel_expert, sel_weight, ptr_table, meta, (long long)layer, (long long)n_experts,
+      (long long)top_k, (long long)exp_w, (long long)hidden, prod, out, add_shared_now, sh, sgate);
+  ck(cudaGetLastError(), "gpu_devroute_down_accum launch");
+}
+
 }  // namespace pt10::kernels

@@ -348,4 +348,75 @@ void gpu_scatter_add_rows_f32(float* Y, std::int64_t n_rows, std::int64_t cols, 
 void gpu_add_scaled_rows_f32(float* Y, std::int64_t m, std::int64_t cols, const float* X,
                              const float* scale, void* stream = nullptr);
 
+
+// ---------------------------------------------------------------------------
+// M13-P0（T-24）：设备端 MoE decode（device-route）+ 专家指针表。仅在
+// PT10_GPU_DEVICE_ROUTE=1 的 decode（ntok==1）分支由 gpu_forward_fast/tp_fast 调用；
+// 默认关闭时下列 API 不被调用，既有路径逐字节不变。
+//
+// 逐位契约：每 (layer, expert, row) 的 GEMV 点积/归约与 dot_gemv.cu 的 gemv_quant_kernel /
+// gemv_f32_kernel 完全同口径（quant_row_dot<Q8_0/Q4_0/Q4_K/Q5_K/Q6_K/IQ4_NL> 与
+// warp_partial_f32 的逐字复制 + 同一 warp_reduce_sum 树）；gate/up 各自得到 g/u 后按
+// glue::silu_mul_kernel 同表达式 `g / (1.0f + expf(-g)) * u` 写 prod；down 每行按槽
+// 0..top_k-1 顺序 `acc = __fmaf_rn(y, w_i, acc)`（与 add_scaled_dev 的 FFMA 口径一致），
+// shared 按同一式最后加。空槽（sel_expert<0）与不可用表项（ptr_table==0，如 TP 非 owned
+// 专家）跳过；routed 槽位顺序与旧逐槽调用完全一致 → 输出逐位相同。
+// ---------------------------------------------------------------------------
+
+/// 每 (layer, role) 专家切片元数据（设备数组 [n_layers*3]；role: 0=gate,1=up,2=down）。
+struct GpuDevRouteMeta {
+  std::uint32_t dtype;       ///< DType 枚举值（F32 或 6 种 quant）
+  std::uint32_t rows;        ///< 该角色切片行数（gate/up=exp_w；down=hidden）
+  std::uint32_t cols;        ///< 该角色切片列数（gate/up=hidden；down=exp_w）
+  std::uint32_t row_bytes;   ///< 每行原始字节
+  std::uint32_t slice_bytes; ///< 每专家切片字节
+  std::uint32_t class_id;    ///< 单卡 arena 尺寸 class（TP 无意义）
+};
+
+/// 单卡 arena 尺寸 class（设备数组；按 slice_bytes 归类，避免槽位浪费）。
+struct GpuDevRouteClass {
+  std::uint64_t base;        ///< 该类 arena 起始设备地址
+  std::uint64_t slot_bytes;  ///< 槽位大小（>= 该类最大 slice_bytes，256B 对齐）
+  std::uint32_t nslots;      ///< 槽位数
+  std::uint32_t owner_offset;///< 该类槽位在全局 slot_owner[] 的起始下标
+};
+
+/// 设备端路由分配（单卡 arena 环）：对 d_expert 的 top_k 槽 × 3 role 检查 state；
+/// 未驻留者从对应 class 环分配槽位（驱逐受害者：state 置 0、ptr_table 回退 host_ptr），
+/// 写 ptr_table=arena 槽位、route_src=host_ptr、route_dst=arena 槽位；已驻留者
+/// route_src/route_dst=0。e<0 跳过；e>=n_experts 置 error_flag。全部在 device 完成。
+void gpu_devroute_assign(const std::int32_t* sel_expert, std::int64_t top_k, std::int64_t layer,
+                         std::int64_t n_experts, const std::uint64_t* host_ptr,
+                         std::uint64_t* ptr_table, unsigned char* state,
+                         const GpuDevRouteMeta* meta, const GpuDevRouteClass* classes,
+                         std::uint64_t* class_counter, std::uint32_t* slot_owner,
+                         std::uint64_t* route_src, std::uint64_t* route_dst,
+                         std::int32_t* error_flag, void* stream = nullptr);
+
+/// 设备端切片拷贝：对 route_dst[i]!=0 的条目把 host-mapped 原始字节（route_src）复制到
+/// arena 槽位（route_dst）；字节数 = meta[layer*3 + i%3].slice_bytes；每切片
+/// blocks_per_slice 个 block 并行（dtype 无关）。
+void gpu_devroute_copy(const std::uint64_t* route_src, const std::uint64_t* route_dst,
+                       const GpuDevRouteMeta* meta, std::int64_t layer, std::int64_t n_entries,
+                       std::int64_t blocks_per_slice, void* stream = nullptr);
+
+/// MoE routed gate/up/silu 融合核：grid=(ceil(exp_w/8), top_k)；每 warp 一行，gate 与 up
+/// 两次行点积（逐位同 gemv_quant/gemv_f32），lane0 计算 silu_mul 写 prod[slot*exp_w+row]。
+void gpu_devroute_gate_up_silu(const std::int32_t* sel_expert,
+                               const std::uint64_t* ptr_table, const GpuDevRouteMeta* meta,
+                               std::int64_t layer, std::int64_t n_experts, std::int64_t top_k,
+                               std::int64_t exp_w, const float* x, float* prod,
+                               std::int32_t* error_flag = nullptr, void* stream = nullptr);
+
+/// MoE routed down + 槽序累加融合核：grid=ceil(hidden/8)；每 warp 一行，按槽 0..top_k-1
+/// 顺序点积并 `acc=__fmaf_rn(y, w_i, acc)`（同 add_scaled_dev）；add_shared_now 时最后
+/// `acc=__fmaf_rn(sh[row], sgate[0], acc)`；写 out[row]（替代 zero_fill + down gemv +
+/// n×add_scaled + 可选 shared add）。
+void gpu_devroute_down_accum(const std::int32_t* sel_expert, const float* sel_weight,
+                             const std::uint64_t* ptr_table, const GpuDevRouteMeta* meta,
+                             std::int64_t layer, std::int64_t n_experts, std::int64_t top_k,
+                             std::int64_t exp_w, std::int64_t hidden, const float* prod,
+                             float* out, int add_shared_now, const float* sh,
+                             const float* sgate, void* stream = nullptr);
+
 }  // namespace pt10::kernels

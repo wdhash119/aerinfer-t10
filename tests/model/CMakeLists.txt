@@ -88,3 +88,12 @@ target_compile_options(pt10_test_decode_opt PRIVATE
 add_test(NAME model_decode_opt COMMAND pt10_test_decode_opt)
 set_tests_properties(model_decode_opt PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu-model;decode")
 
+
+# pt10_test_device_route — M13-P0（T-24）：设备端 MoE decode（device-route）+ 专家指针表逐位对拍。
+add_executable(pt10_test_device_route test_device_route.cu)
+target_link_libraries(pt10_test_device_route PRIVATE pt10_model pt10_arch pt10_gguf)
+target_compile_options(pt10_test_device_route PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>
+  $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffp-contract=off>)
+add_test(NAME model_device_route COMMAND pt10_test_device_route)
+set_tests_properties(model_device_route PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu-model;decode")

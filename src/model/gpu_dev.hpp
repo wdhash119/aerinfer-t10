@@ -59,6 +59,29 @@ struct GpuWeightCacheInfo {
 /// 默认 kSyncHost 模式或 st 非当前 resident owner 时为无操作。
 void gpu_state_cache_materialize(GpuModelState& st);
 
+/// M13-P0（T-24）：单卡设备端 MoE decode（device-route）运行时只读信息（PT10_GPU_DEVICE_ROUTE=1）。
+/// mode: 0=off, 1=full_resident（整份专家上传设备）, 2=host_mapped_arena（UVA host 映射 + 设备 arena）。
+struct GpuDevRouteInfo {
+  bool active = false;
+  bool built = false;
+  bool last_build_disabled = false;
+  int mode = 0;
+  int device = -1;
+  std::uint32_t n_layers = 0;
+  std::uint32_t n_experts = 0;
+  std::uint32_t top_k = 0;
+  std::uint32_t n_classes = 0;
+  std::size_t n_slots_total = 0;
+  std::size_t arena_bytes = 0;
+  std::size_t full_arena_bytes = 0;
+  std::size_t registered_bytes = 0;
+  std::size_t total_expert_bytes = 0;
+  double build_ms = 0.0;
+};
+GpuDevRouteInfo gpu_devroute_info();
+/// 测试/隔离用：解除 host 注册并释放设备路由表（下一个 decode 调用会重建）。
+void gpu_devroute_reset();
+
 GpuWeightCacheInfo gpu_weight_cache_info();
 void gpu_weight_cache_reset_stats();
 

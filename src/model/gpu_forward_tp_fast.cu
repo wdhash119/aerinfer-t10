@@ -78,6 +78,9 @@
 namespace pt10::model {
 namespace {
 
+using kernels::GpuDevRouteClass;
+using kernels::GpuDevRouteMeta;
+
 using Clock = std::chrono::steady_clock;
 
 inline void ck(cudaError_t err, const char* what) {
@@ -689,6 +692,7 @@ struct TpExpertEntry {
   std::size_t bytes = 0;
   std::size_t aligned = 0;
   std::uint64_t last_epoch = 0;
+  bool pinned = false;  ///< M13-P0：device-route 指针表引用，禁止驱逐
 };
 
 struct TpExpertCache {
@@ -797,7 +801,7 @@ inline void tp_expert_remove_locked(TpExpertCache& c, std::list<TpExpertEntry>::
 inline bool tp_expert_evict_one_locked(TpExpertCache& c, std::uint64_t epoch) {
   for (auto it = c.lru.end(); it != c.lru.begin();) {
     --it;
-    if (it->last_epoch == epoch) continue;
+    if (it->last_epoch == epoch || it->pinned) continue;
     const std::size_t b = it->bytes;
     tp_expert_remove_locked(c, it);
     c.evictions += 1;
@@ -868,6 +872,81 @@ inline bool tp_expert_alloc_locked(TpExpertCache& c, std::size_t bytes, std::uin
     if (new_slab()) return true;
   }
   return false;
+}
+
+// ---------------------------------------------------------------------------
+// M13-P0（T-24）：TP 设备端 MoE decode（device-route）运行时。
+//   首次 decode（ntok==1、非批处理、env PT10_GPU_DEVICE_ROUTE=1）时把全部 owned 专家切片
+//   推进既有 M12-2 TpExpertCache（预算不足/回退则自动禁用并回退旧逐槽路径），pin 全部条目
+//   防止驱逐；随后把 [layer][expert][3 role] 设备指针表（owned=设备指针、非 owned=0）与
+//   每 (layer,role) 元数据表 H2D 到进程级设备缓存；之后每层 moe_step 只发设备端融合核，
+//   去掉逐层 route D2H + stream sync。
+// ---------------------------------------------------------------------------
+inline bool tp_expert_cache_verify_and_pin(const std::vector<std::uint64_t>& ptrs) {
+  TpExpertCache& c = tp_expert_cache();
+  std::lock_guard<std::recursive_mutex> lk(c.mu);
+  for (auto& e : c.lru) e.pinned = true;
+  for (std::uint64_t p : ptrs) {
+    if (p == 0) continue;  // 非 owned 槽位（表项 0，核内跳过）
+    bool found = false;
+    for (const auto& s : c.slabs) {
+      if (s.ptr == nullptr) continue;
+      const std::uintptr_t b = reinterpret_cast<std::uintptr_t>(s.ptr);
+      if (p >= b && p < b + s.capacity) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) return false;
+  }
+  return true;
+}
+
+inline void tp_expert_cache_unpin_all() {
+  TpExpertCache& c = tp_expert_cache();
+  std::lock_guard<std::recursive_mutex> lk(c.mu);
+  for (auto& e : c.lru) e.pinned = false;
+}
+
+struct TpDevRouteRuntime {
+  bool active = false;
+  bool built = false;
+  int device = -1;
+  std::uint64_t sig = 0;
+  std::uint32_t n_layers = 0, n_experts = 0, top_k = 0, hidden = 0, exp_w = 0;
+  GpuDevRouteMeta* meta_dev = nullptr;
+  std::uint64_t* ptr_dev = nullptr;
+  double preload_ms = 0.0;
+  std::size_t preload_slices = 0;      ///< 本次预加载 owned 切片数
+  std::size_t preload_new_entries = 0; ///< 新入缓存条目（misses delta）
+  std::size_t preload_bytes = 0;       ///< 新上传字节
+  std::size_t preload_hits = 0;        ///< 预加载时命中（已在缓存）
+  bool last_build_disabled = false;
+};
+
+inline TpDevRouteRuntime& tp_devroute_runtime() {
+  static TpDevRouteRuntime* r = new TpDevRouteRuntime();
+  return *r;
+}
+
+inline void tp_devroute_release(TpDevRouteRuntime& r) {
+  tp_expert_cache_unpin_all();
+  if (r.meta_dev != nullptr) {
+    (void)cudaFree(r.meta_dev);
+    r.meta_dev = nullptr;
+  }
+  if (r.ptr_dev != nullptr) {
+    (void)cudaFree(r.ptr_dev);
+    r.ptr_dev = nullptr;
+  }
+  const std::uint64_t keep_sig = r.sig;
+  const int keep_dev = r.device;
+  r = TpDevRouteRuntime{};
+  r.sig = keep_sig;
+  r.device = keep_dev;
+  r.built = true;
+  r.active = false;
+  r.last_build_disabled = true;
 }
 
 /// 把本地 KV cache 的 [p_begin, p_begin+p_count) 位置按旧 TP 的 GQA 映射展开到
@@ -1439,6 +1518,7 @@ class TpFastForward {
   void full_attn_batch_step(const float* Xb, float* out_b);
   void moe_step(const float* xn, float* out);
   void moe_batch_step(const float* Xb, float* out_b);
+  bool dev_route_prepare();
   void ensure_batch_buffers();
   void allreduce_batch(float* buf, std::size_t n_floats);
   void slice_gemv_multi(const RawExps& r, const void* dslice, const float* x, std::int64_t m,
@@ -1516,6 +1596,11 @@ class TpFastForward {
   std::size_t expert_budget_ = 0;
   int expert_dev_ = -1;
   GpuTpExpertCacheInfo expert_t0_info_{};
+  // M13-P0：设备端路由 decode（per-call 标志/缓冲；runtime 为进程级单例 tp_devroute_runtime）。
+  bool dev_route_ = false;
+  float* dr_prod_ = nullptr;
+  std::int32_t* dr_err_ = nullptr;
+  std::uint32_t cur_layer_ = 0;
   FullLayout full_layout_;
   // M12-1：预填批处理缓冲（ppool，整次前向复用）。
   bool batch_ready_ = false;
@@ -2329,6 +2414,174 @@ void TpFastForward::load_mixer(std::uint32_t l, bool full, const std::string& pr
     w.head_out = lalloc(static_cast<std::size_t>(v_heads) * hd_v, "tp_gdn_head_out");
     w.gated = lalloc(vd, "tp_gdn_gated");
   }
+}
+
+// M13-P0：构建/校验 TP 设备路由表（只对 ntok==1 非批处理 decode 调用；失败自动回退旧路径）。
+bool TpFastForward::dev_route_prepare() {
+  const arch::MoeDesc& md = p_.moe;
+  const std::uint32_t n_layers = g_.n_layers;
+  const std::uint64_t n_experts = md.n_experts;
+  const std::uint64_t top_k = md.experts_per_token;
+  const std::uint64_t hidden = g_.hidden;
+  const std::uint64_t exp_w = md.intermediate;
+  if (md.n_experts == 0 || top_k == 0 || exp_w == 0) return false;
+  if (top_k > 32 || static_cast<std::uint64_t>(n_layers) * n_experts * 3 > 0xFFFFFFFEull) return false;
+  const int dev = tp_current_cuda_device();
+
+  // 每层/角色元数据（用 host_full 取 raw 视图，不解码、不上传）。
+  std::vector<RawExps> allr(static_cast<std::size_t>(n_layers) * 3);
+  std::vector<GpuDevRouteMeta> meta_host(static_cast<std::size_t>(n_layers) * 3);
+  std::uint64_t sig = 1469598103934665603ull;
+  auto mix = [&sig](std::uint64_t v) {
+    sig ^= v;
+    sig *= 1099511628211ull;
+    sig ^= sig >> 29;
+  };
+  mix(reinterpret_cast<std::uintptr_t>(&w_));
+  mix(static_cast<std::uint64_t>(tp_.tp_rank()));
+  mix(static_cast<std::uint64_t>(tp_.tp()));
+  mix(static_cast<std::uint64_t>(dev));
+  mix(n_layers);
+  mix(n_experts);
+  mix(top_k);
+  mix(hidden);
+  mix(exp_w);
+  const char* roles[3] = {"tp_exp_gate", "tp_exp_up", "tp_exp_down"};
+  for (std::uint32_t l = 0; l < n_layers; ++l) {
+    if (!g_.layer_moe[l]) continue;
+    const std::string gate_name = adapter_->tensor_name(p_, l, arch::TensorRole::MoeExpGateUp);
+    const std::string up_name = moe_up_exps_name(gate_name);
+    const std::string down_name = adapter_->tensor_name(p_, l, arch::TensorRole::MoeExpDown);
+    const std::string names[3] = {gate_name, up_name, down_name};
+    for (int role = 0; role < 3; ++role) {
+      const std::uint64_t rpe = (role == 2) ? hidden : exp_w;
+      const std::uint64_t cols = (role == 2) ? exp_w : hidden;
+      HostFull h;
+      if (!host_full(names[role], h)) return false;
+      if (h.cols != cols || h.rows != n_experts * rpe) return false;
+      if (!(h.dtype == DType::F32 || is_quant_gemv_dtype(h.dtype))) return false;
+      const std::size_t rb = row_bytes_or_throw(h.dtype, h.cols, roles[role], names[role]);
+      if (static_cast<std::uint64_t>(rb) * h.rows != h.n_bytes) return false;
+      if (h.dtype != DType::F32) {
+        const std::int64_t be = kernels::gemv_block_elements(h.dtype);
+        if (be <= 0 || (cols % static_cast<std::uint64_t>(be)) != 0) return false;
+      }
+      RawExps r;
+      r.data = static_cast<const std::uint8_t*>(h.data);
+      r.dtype = h.dtype;
+      r.cols = h.cols;
+      r.rows_per_expert = rpe;
+      r.n_experts = n_experts;
+      r.row_bytes = rb;
+      r.name_hash = tp_fnv1a_update(names[role].data(), names[role].size(), 1469598103934665603ull);
+      allr[static_cast<std::size_t>(l) * 3 + role] = r;
+      GpuDevRouteMeta m{};
+      m.dtype = static_cast<std::uint32_t>(h.dtype);
+      m.rows = static_cast<std::uint32_t>(rpe);
+      m.cols = static_cast<std::uint32_t>(cols);
+      m.row_bytes = static_cast<std::uint32_t>(rb);
+      m.slice_bytes = static_cast<std::uint32_t>(rpe * rb);
+      m.class_id = 0;
+      meta_host[static_cast<std::size_t>(l) * 3 + role] = m;
+      mix(reinterpret_cast<std::uintptr_t>(h.data));
+      mix(h.n_bytes);
+      mix(static_cast<std::uint64_t>(h.dtype));
+      mix(h.rows);
+      mix(h.cols);
+    }
+  }
+  TpDevRouteRuntime& dr = tp_devroute_runtime();
+  if (dr.built && dr.sig == sig && dr.device == dev) return dr.active;
+
+  // 表结构/权重表/设备变化：重建（先解 pin 并释放设备表；缓存条目可复用）。
+  if (dr.built) tp_devroute_release(dr);
+  dr = TpDevRouteRuntime{};
+  dr.sig = sig;
+  dr.device = dev;
+  dr.n_layers = n_layers;
+  dr.n_experts = static_cast<std::uint32_t>(n_experts);
+  dr.top_k = static_cast<std::uint32_t>(top_k);
+  dr.hidden = static_cast<std::uint32_t>(hidden);
+  dr.exp_w = static_cast<std::uint32_t>(exp_w);
+
+  auto disable = [&]() -> bool {
+    tp_devroute_release(dr);
+    return false;
+  };
+  if (expert_budget_ == 0) return disable();
+
+  // 预算预检：sum(align256(slice_bytes)) + 8 MiB 余量（slab/对齐）需在预算内。
+  std::size_t total_aligned = 0;
+  std::size_t n_owned_slices = 0;
+  for (std::uint32_t l = 0; l < n_layers; ++l) {
+    if (!g_.layer_moe[l]) continue;
+    for (int role = 0; role < 3; ++role) {
+      const RawExps& r = allr[static_cast<std::size_t>(l) * 3 + role];
+      for (std::uint64_t e = 0; e < n_experts; ++e) {
+        if (!tp_.owns_expert(static_cast<std::uint32_t>(e))) continue;
+        const std::size_t aligned = (r.expert_bytes() + 255u) & ~static_cast<std::size_t>(255u);
+        total_aligned += aligned;
+        ++n_owned_slices;
+      }
+    }
+  }
+  if (total_aligned + (8ull << 20) > expert_budget_) return disable();
+
+  // 预加载全部 owned 专家切片进 M12-2 缓存（pin 保护）。
+  const Clock::time_point t0 = Clock::now();
+  const GpuTpExpertCacheInfo ei0 = gpu_tp_expert_cache_info();
+  const std::size_t bytes_before = bytes_uploaded_;
+  std::vector<std::uint64_t> ptrs(static_cast<std::size_t>(n_layers) * n_experts * 3, 0);
+  std::uint64_t preload_error = 0;
+  try {
+    for (std::uint32_t l = 0; l < n_layers && preload_error == 0; ++l) {
+      if (!g_.layer_moe[l]) continue;
+      for (int role = 0; role < 3 && preload_error == 0; ++role) {
+        const RawExps& r = allr[static_cast<std::size_t>(l) * 3 + role];
+        std::unordered_map<std::uint64_t, const void*> tmp;
+        for (std::uint64_t e = 0; e < n_experts; ++e) {
+          if (!tp_.owns_expert(static_cast<std::uint32_t>(e))) continue;
+          const void* p = expert_slice(r, e, tmp, roles[role]);
+          if (p == nullptr) {
+            preload_error = 1;
+            break;
+          }
+          ptrs[((static_cast<std::size_t>(l) * n_experts) + e) * 3 + role] =
+              reinterpret_cast<std::uint64_t>(p);
+        }
+      }
+    }
+  } catch (...) {
+    preload_error = 1;
+  }
+  if (preload_error != 0 || !tp_expert_cache_verify_and_pin(ptrs)) return disable();
+  const GpuTpExpertCacheInfo ei1 = gpu_tp_expert_cache_info();
+  dr.preload_ms = ms_since(t0);
+  dr.preload_slices = n_owned_slices;
+  dr.preload_new_entries = (ei1.misses >= ei0.misses) ? (ei1.misses - ei0.misses) : 0;
+  dr.preload_bytes = (bytes_uploaded_ >= bytes_before) ? (bytes_uploaded_ - bytes_before) : 0;
+  dr.preload_hits = (ei1.hits >= ei0.hits) ? (ei1.hits - ei0.hits) : 0;
+
+  // 上传设备表：[layer][expert][3] 指针 + [layer*3] 元数据。
+  const std::size_t n_ptr = static_cast<std::size_t>(n_layers) * n_experts * 3;
+  if (cudaMalloc(reinterpret_cast<void**>(&dr.meta_dev),
+                 meta_host.size() * sizeof(GpuDevRouteMeta)) != cudaSuccess ||
+      cudaMalloc(reinterpret_cast<void**>(&dr.ptr_dev), n_ptr * sizeof(std::uint64_t)) !=
+          cudaSuccess) {
+    (void)cudaGetLastError();
+    return disable();
+  }
+  if (cudaMemcpy(dr.meta_dev, meta_host.data(), meta_host.size() * sizeof(GpuDevRouteMeta),
+                 cudaMemcpyHostToDevice) != cudaSuccess ||
+      cudaMemcpy(dr.ptr_dev, ptrs.data(), n_ptr * sizeof(std::uint64_t),
+                 cudaMemcpyHostToDevice) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return disable();
+  }
+  dr.built = true;
+  dr.active = true;
+  dr.last_build_disabled = false;
+  return true;
 }
 
 void TpFastForward::load_moe(std::uint32_t l) {
@@ -3282,6 +3535,44 @@ void TpFastForward::moe_step(const float* xn, float* out) {
   const arch::MoeDesc& md = p_.moe;
   const std::uint32_t hidden = g_.hidden;
   const std::uint32_t top_k = md.experts_per_token;
+  if (dev_route_) {
+    // M13-P0：设备端路由（无每层 D2H/sync）。数值顺序与旧逐槽路径逐位一致：
+    // routed 槽 0..top_k-1 顺序（非 owned 在 ptr_table 为 0 跳过）→ shared_split 时
+    // shared 随后 → 1 次 allreduce → 非 split shared 最后；kernel 逐位口径见 gpu_ops.hpp。
+    TpDevRouteRuntime& dr = tp_devroute_runtime();
+    gemv_dev(m.router, xn, m.logits);
+    kernels::gpu_moe_route(m.logits, static_cast<std::int64_t>(md.n_experts),
+                           static_cast<std::int64_t>(top_k), md.score_function == "sigmoid",
+                           static_cast<std::int64_t>(md.n_group),
+                           static_cast<std::int64_t>(md.topk_group), md.renormalize, m.d_expert,
+                           m.d_weight, nullptr);
+    if (m.has_shared) {
+      gemv_dev(m.shared_router, xn, m.sscore);
+      kernels::gpu_sigmoid(m.sscore, m.sgate, 1, nullptr);
+      gemv_dev(m.s_gate, xn, m.sg);
+      gemv_dev(m.s_up, xn, m.su);
+      glue::silu_mul(m.sg, m.su, m.sp, m.sw_local, nullptr);
+      gemv_dev(m.s_down, m.sp, m.sh);
+    }
+    kernels::gpu_devroute_gate_up_silu(
+        m.d_expert, dr.ptr_dev, dr.meta_dev, static_cast<std::int64_t>(cur_layer_),
+        static_cast<std::int64_t>(md.n_experts), static_cast<std::int64_t>(top_k),
+        static_cast<std::int64_t>(m.exp_w), xn, dr_prod_, dr_err_, nullptr);
+    kernels::gpu_devroute_down_accum(
+        m.d_expert, m.d_weight, dr.ptr_dev, dr.meta_dev,
+        static_cast<std::int64_t>(cur_layer_), static_cast<std::int64_t>(md.n_experts),
+        static_cast<std::int64_t>(top_k), static_cast<std::int64_t>(m.exp_w),
+        static_cast<std::int64_t>(hidden), dr_prod_, out,
+        (m.has_shared && m.shared_split) ? 1 : 0, m.has_shared ? m.sh : nullptr,
+        m.has_shared ? m.sgate : nullptr, nullptr);
+    if (tp_.tp() > 1 || (m.has_shared && m.shared_split)) {
+      parallel::tp_allreduce_sum(rt_, out, hidden);
+    }
+    if (m.has_shared && !m.shared_split) {
+      glue::add_scaled_dev(out, m.sh, m.sgate, hidden, nullptr);
+    }
+    return;
+  }
   gemv_dev(m.router, xn, m.logits);
   kernels::gpu_moe_route(m.logits, static_cast<std::int64_t>(md.n_experts),
                          static_cast<std::int64_t>(top_k), md.score_function == "sigmoid",
@@ -3582,6 +3873,7 @@ void TpFastForward::moe_batch_step(const float* Xb, float* out_b) {
 
 void TpFastForward::run_layer(std::uint32_t l) {
   const Clock::time_point t_layer = Clock::now();
+  cur_layer_ = l;
   cur_full_ = g_.layer_full[l];
   lpool_.reset();
   sd_ = StateDev{};
@@ -3749,6 +4041,15 @@ void TpFastForward::finish() {
        "tp logits D2H");
   }
   ck(cudaStreamSynchronize(0), "gpu_model tp: final sync");
+  if (dev_route_) {
+    std::int32_t ef = 0;
+    ck(cudaMemcpy(&ef, dr_err_, sizeof(std::int32_t), cudaMemcpyDeviceToHost),
+       "tp devroute err D2H");
+    if (ef != 0) {
+      throw Error(Error::Code::Contract, "gpu_model tp: moe route expert out of range",
+                  "device-route flag");
+    }
+  }
   ppool_bytes_ = ppool_.total_bytes();
 }
 
@@ -3832,6 +4133,23 @@ void TpFastForward::run() {
     stacks_[t] = palloc(hcw, "stack");
   }
   ppool_bytes_ = ppool_.total_bytes();
+  // M13-P0：设备端路由 decode（仅 ntok==1 非批处理 + env=1；失败自动回退旧逐槽路径）。
+  dev_route_ = false;
+  dr_prod_ = nullptr;
+  dr_err_ = nullptr;
+  {
+    const char* dr = std::getenv("PT10_GPU_DEVICE_ROUTE");
+    if (dr != nullptr && std::strcmp(dr, "1") == 0 && ntok_ == 1 && !moe_batch_enabled_) {
+      if (dev_route_prepare()) {
+        dev_route_ = true;
+        const std::size_t kprod = static_cast<std::size_t>(p_.moe.experts_per_token) *
+                                  static_cast<std::size_t>(p_.moe.intermediate);
+        dr_prod_ = palloc(kprod, "tp_devroute_prod");
+        dr_err_ = static_cast<std::int32_t*>(ppool_.alloc(sizeof(std::int32_t), "tp_devroute_err"));
+        ck(cudaMemsetAsync(dr_err_, 0, sizeof(std::int32_t), 0), "tp devroute err clear");
+      }
+    }
+  }
   try {
     if (gpu_ple_env_enabled()) {
       ple_.begin(g_, p_, w_, st_, pos_base_);
@@ -3936,6 +4254,16 @@ void TpFastForward::run() {
                    static_cast<double>(state_cache_saved_bytes_) / 1048576.0,
                    static_cast<double>(sc.device_bytes) / 1048576.0,
                    state_cache_resident_ ? 1 : 0);
+    }
+    if (dev_route_) {
+      const TpDevRouteRuntime& dr = tp_devroute_runtime();
+      std::fprintf(stderr,
+                   "[gpu-devroute-tp] rank=%u active=1 mode=resident layers=%u experts=%u "
+                   "top_k=%u preload_ms=%.1f slices=%zu hits=%zu new_entries=%zu bytes=%.1f MB "
+                   "route_syncs=%zu\n",
+                   tp_.tp_rank(), dr.n_layers, dr.n_experts, dr.top_k, dr.preload_ms,
+                   dr.preload_slices, dr.preload_hits, dr.preload_new_entries,
+                   static_cast<double>(dr.preload_bytes) / 1048576.0, route_syncs_);
     }
     std::fflush(stderr);
   }
