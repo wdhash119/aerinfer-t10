@@ -93,6 +93,14 @@ void gpu_gdn_state_step(const float* q, const float* k, const float* v, const fl
                         const float* beta, float* ssm, std::int64_t v_heads, std::int64_t hd_v,
                         std::int64_t hd_k, float* out, void* stream = nullptr);
 
+/// GDN 状态递推（group 折叠输入，M11-4）：q/k 直接为 [k_heads, hd_k]（不物化 expand_heads），
+/// 逻辑 hv 头使用 hk = hv / (v_heads / k_heads) 的 q/k；其余布局与算术和 gpu_gdn_state_step
+/// 逐位一致（S: [v_heads, hd_v, hd_k]；v: [v_heads, hd_v]；out: [v_heads, hd_v]）。
+void gpu_gdn_state_step_grouped(const float* q, const float* k, const float* v,
+                                const float* alpha, const float* beta, float* ssm,
+                                std::int64_t v_heads, std::int64_t k_heads, std::int64_t hd_v,
+                                std::int64_t hd_k, float* out, void* stream = nullptr);
+
 /// GDN 输出 gated RMSNorm：y = rmsnorm(v_out, ssm_norm, hd_v) * sigmoid(z)。
 /// v_out: [v_heads, hd_v]；z: [v_heads, hd_v]（gate 行）；ssm_norm: [hd_v]。
 void gpu_gdn_out_norm(const float* v_out, const float* z, const float* ssm_norm,

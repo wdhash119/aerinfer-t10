@@ -62,3 +62,11 @@ target_compile_options(pt10_test_hc_batch PRIVATE
   $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffp-contract=off>)
 add_test(NAME model_hc_batch COMMAND pt10_test_hc_batch)
 set_tests_properties(model_hc_batch PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu-model;hc")
+
+# pt10_test_gdn_batch — M11-4 GDN 批处理/单步 state 核逐位对拍（group 折叠 vs 旧 expand 路径）。
+add_executable(pt10_test_gdn_batch test_gdn_batch.cu)
+target_link_libraries(pt10_test_gdn_batch PRIVATE pt10_model pt10_arch pt10_gguf)
+target_compile_options(pt10_test_gdn_batch PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>
+  $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffp-contract=off;-Xptxas=-v>)
+add_test(NAME model_gdn_batch COMMAND pt10_test_gdn_batch)

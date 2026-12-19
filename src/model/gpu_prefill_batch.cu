@@ -475,10 +475,14 @@ __global__ void expand_heads_batch_kernel(const float* __restrict__ src, long lo
 }
 
 // hd_k 编译期特化（寄存器驻留 S[HDK]，跨 token 顺序递推；逐 token 算术与旧 kernel 相同）。
+// M11-4：直接按 group 索引 q/k（hk = hv / (v_heads / k_heads)），等价于旧 expand_heads 物化；
+// q_t/k_{t+1} 先经 shared 广播（float4 LDS）复用，S_t 同时服务 o_t = S_t·q_t 与
+// pred_{t+1} = S_t·k_{t+1} 两条独立顺序链（每个累加/更新仍按 dk 升序逐项 fma，逐位一致）。
 template <int HDK>
 __global__ void gdn_state_reg_kernel(const float* __restrict__ q, const float* __restrict__ k,
                                      const float* __restrict__ v, long long v_offset,
                                      long long q_stride, long long k_stride, long long v_stride,
+                                     long long k_heads,
                                      const float* __restrict__ alpha,
                                      const float* __restrict__ beta, float* __restrict__ ssm,
                                      long long v_heads, long long hd_v, long long ntok,
@@ -487,28 +491,96 @@ __global__ void gdn_state_reg_kernel(const float* __restrict__ q, const float* _
   if (hv >= v_heads) return;
   const long long dv = (long long)threadIdx.x;
   if (dv >= hd_v) return;
+  const long long hk = hv / (v_heads / k_heads);
+  const float* __restrict__ qbase = q + hk * HDK;
+  const float* __restrict__ kbase = k + hk * HDK;
   float* S = ssm + hv * hd_v * HDK + dv * HDK;
+  __shared__ __align__(16) float qsh[HDK];
+  __shared__ __align__(16) float ksh[HDK];
   float sreg[HDK];
 #pragma unroll
   for (int dk = 0; dk < HDK; ++dk) sreg[dk] = S[dk];
-  for (long long t = 0; t < ntok; ++t) {
-    const float* qh = q + t * q_stride + hv * HDK;
-    const float* kh = k + t * k_stride + hv * HDK;
-    const float* vh = v + t * v_stride + v_offset + hv * hd_v;
-    const float a = alpha[t * v_heads + hv];
-    const float b = beta[t * v_heads + hv];
+  const int nthr = (int)blockDim.x;
+  // token 0：pred_0 / delta_0 / val_0（S_0 更新入 sreg）。
+  for (int i = (int)dv; i < HDK; i += nthr) ksh[i] = kbase[i];
+  __syncthreads();
+  {
+    const float a0 = alpha[hv];
+    const float b0 = beta[hv];
+    // 显式舍入模式固定为旧 kernel 编译结果：pred=FFMA(s,k,pred)、
+    // delta=FMUL(b, FFMA(pred,-a,v))、val=FFMA(a,s, FMUL(delta,k))（逐位一致的关键）。
     float pred = 0.0f;
 #pragma unroll
-    for (int dk = 0; dk < HDK; ++dk) pred += sreg[dk] * kh[dk];
-    const float delta = b * (vh[dv] - a * pred);
-    float o = 0.0f;
-#pragma unroll
-    for (int dk = 0; dk < HDK; ++dk) {
-      const float val = a * sreg[dk] + delta * kh[dk];
-      sreg[dk] = val;
-      o += val * qh[dk];
+    for (int d4 = 0; d4 < HDK / 4; ++d4) {
+      const float4 kv = *reinterpret_cast<const float4*>(ksh + 4 * d4);
+      pred = __fmaf_rn(sreg[4 * d4 + 0], kv.x, pred);
+      pred = __fmaf_rn(sreg[4 * d4 + 1], kv.y, pred);
+      pred = __fmaf_rn(sreg[4 * d4 + 2], kv.z, pred);
+      pred = __fmaf_rn(sreg[4 * d4 + 3], kv.w, pred);
     }
-    out[t * out_stride + hv * hd_v + dv] = o;
+    const float v0 = v[v_offset + hv * hd_v + dv];
+    const float delta = __fmul_rn(b0, __fmaf_rn(pred, -a0, v0));
+#pragma unroll
+    for (int d4 = 0; d4 < HDK / 4; ++d4) {
+      const float4 kv = *reinterpret_cast<const float4*>(ksh + 4 * d4);
+      sreg[4 * d4 + 0] = __fmaf_rn(a0, sreg[4 * d4 + 0], __fmul_rn(delta, kv.x));
+      sreg[4 * d4 + 1] = __fmaf_rn(a0, sreg[4 * d4 + 1], __fmul_rn(delta, kv.y));
+      sreg[4 * d4 + 2] = __fmaf_rn(a0, sreg[4 * d4 + 2], __fmul_rn(delta, kv.z));
+      sreg[4 * d4 + 3] = __fmaf_rn(a0, sreg[4 * d4 + 3], __fmul_rn(delta, kv.w));
+    }
+  }
+  __syncthreads();
+  for (long long t = 0; t < ntok; ++t) {
+    const long long t1 = t + 1;
+    const bool has_next = t1 < ntok;
+    const float* __restrict__ qt = qbase + t * q_stride;
+    for (int i = (int)dv; i < HDK; i += nthr) qsh[i] = qt[i];
+    if (has_next) {
+      const float* __restrict__ kt = kbase + t1 * k_stride;
+      for (int i = (int)dv; i < HDK; i += nthr) ksh[i] = kt[i];
+    }
+    __syncthreads();
+    float o = 0.0f;
+    if (has_next) {
+      float predn = 0.0f;
+#pragma unroll
+      for (int d4 = 0; d4 < HDK / 4; ++d4) {
+        const float4 qv = *reinterpret_cast<const float4*>(qsh + 4 * d4);
+        const float4 kv = *reinterpret_cast<const float4*>(ksh + 4 * d4);
+        o = __fmaf_rn(sreg[4 * d4 + 0], qv.x, o);
+        predn = __fmaf_rn(sreg[4 * d4 + 0], kv.x, predn);
+        o = __fmaf_rn(sreg[4 * d4 + 1], qv.y, o);
+        predn = __fmaf_rn(sreg[4 * d4 + 1], kv.y, predn);
+        o = __fmaf_rn(sreg[4 * d4 + 2], qv.z, o);
+        predn = __fmaf_rn(sreg[4 * d4 + 2], kv.z, predn);
+        o = __fmaf_rn(sreg[4 * d4 + 3], qv.w, o);
+        predn = __fmaf_rn(sreg[4 * d4 + 3], kv.w, predn);
+      }
+      out[t * out_stride + hv * hd_v + dv] = o;
+      const float an = alpha[t1 * v_heads + hv];
+      const float bn = beta[t1 * v_heads + hv];
+      const float vn = v[t1 * v_stride + v_offset + hv * hd_v + dv];
+      const float delta = __fmul_rn(bn, __fmaf_rn(predn, -an, vn));
+#pragma unroll
+      for (int d4 = 0; d4 < HDK / 4; ++d4) {
+        const float4 kv = *reinterpret_cast<const float4*>(ksh + 4 * d4);
+        sreg[4 * d4 + 0] = __fmaf_rn(an, sreg[4 * d4 + 0], __fmul_rn(delta, kv.x));
+        sreg[4 * d4 + 1] = __fmaf_rn(an, sreg[4 * d4 + 1], __fmul_rn(delta, kv.y));
+        sreg[4 * d4 + 2] = __fmaf_rn(an, sreg[4 * d4 + 2], __fmul_rn(delta, kv.z));
+        sreg[4 * d4 + 3] = __fmaf_rn(an, sreg[4 * d4 + 3], __fmul_rn(delta, kv.w));
+      }
+    } else {
+#pragma unroll
+      for (int d4 = 0; d4 < HDK / 4; ++d4) {
+        const float4 qv = *reinterpret_cast<const float4*>(qsh + 4 * d4);
+        o = __fmaf_rn(sreg[4 * d4 + 0], qv.x, o);
+        o = __fmaf_rn(sreg[4 * d4 + 1], qv.y, o);
+        o = __fmaf_rn(sreg[4 * d4 + 2], qv.z, o);
+        o = __fmaf_rn(sreg[4 * d4 + 3], qv.w, o);
+      }
+      out[t * out_stride + hv * hd_v + dv] = o;
+    }
+    __syncthreads();
   }
 #pragma unroll
   for (int dk = 0; dk < HDK; ++dk) S[dk] = sreg[dk];
@@ -517,6 +589,7 @@ __global__ void gdn_state_reg_kernel(const float* __restrict__ q, const float* _
 __global__ void gdn_state_gen_kernel(const float* __restrict__ q, const float* __restrict__ k,
                                      const float* __restrict__ v, long long v_offset,
                                      long long q_stride, long long k_stride, long long v_stride,
+                                     long long k_heads,
                                      const float* __restrict__ alpha,
                                      const float* __restrict__ beta, float* __restrict__ ssm,
                                      long long v_heads, long long hd_v, long long hd_k,
@@ -526,10 +599,13 @@ __global__ void gdn_state_gen_kernel(const float* __restrict__ q, const float* _
   if (hv >= v_heads) return;
   const long long dv = (long long)threadIdx.x;
   if (dv >= hd_v) return;
+  const long long hk = hv / (v_heads / k_heads);
+  const float* qbase = q + hk * hd_k;
+  const float* kbase = k + hk * hd_k;
   float* S = ssm + hv * hd_v * hd_k;
   for (long long t = 0; t < ntok; ++t) {
-    const float* qh = q + t * q_stride + hv * hd_k;
-    const float* kh = k + t * k_stride + hv * hd_k;
+    const float* qh = qbase + t * q_stride;
+    const float* kh = kbase + t * k_stride;
     const float* vh = v + t * v_stride + v_offset + hv * hd_v;
     const float a = alpha[t * v_heads + hv];
     const float b = beta[t * v_heads + hv];
@@ -840,11 +916,12 @@ void expand_heads_batch(const float* src, long long token_stride, long long src_
 
 void gdn_state_step_batch(const float* q, const float* k, const float* v, long long v_offset,
                           long long q_stride, long long k_stride, long long v_stride,
-                          const float* alpha, const float* beta, float* ssm, long long v_heads,
-                          long long hd_v, long long hd_k, long long ntok, float* out,
-                          long long out_stride, void* stream) {
+                          long long k_heads, const float* alpha, const float* beta, float* ssm,
+                          long long v_heads, long long hd_v, long long hd_k, long long ntok,
+                          float* out, long long out_stride, void* stream) {
   if (ntok <= 0) return;
-  if (v_heads <= 0 || hd_v <= 0 || hd_k <= 0 || hd_v > 256) {
+  if (v_heads <= 0 || k_heads <= 0 || v_heads % k_heads != 0 || hd_v <= 0 || hd_k <= 0 ||
+      hd_v > 256) {
     throw Error(Error::Code::InvalidArgument, "prefill::gdn_state_step_batch: invalid geometry");
   }
   cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
@@ -853,38 +930,38 @@ void gdn_state_step_batch(const float* q, const float* k, const float* v, long l
   switch (hd_k) {
     case 4:
       gdn_state_reg_kernel<4><<<grid, block, 0, s>>>(q, k, v, v_offset, q_stride, k_stride,
-                                                      v_stride, alpha, beta, ssm, v_heads, hd_v,
-                                                      ntok, out, out_stride);
+                                                      v_stride, k_heads, alpha, beta, ssm,
+                                                      v_heads, hd_v, ntok, out, out_stride);
       break;
     case 8:
       gdn_state_reg_kernel<8><<<grid, block, 0, s>>>(q, k, v, v_offset, q_stride, k_stride,
-                                                      v_stride, alpha, beta, ssm, v_heads, hd_v,
-                                                      ntok, out, out_stride);
+                                                      v_stride, k_heads, alpha, beta, ssm,
+                                                      v_heads, hd_v, ntok, out, out_stride);
       break;
     case 16:
       gdn_state_reg_kernel<16><<<grid, block, 0, s>>>(q, k, v, v_offset, q_stride, k_stride,
-                                                       v_stride, alpha, beta, ssm, v_heads, hd_v,
-                                                       ntok, out, out_stride);
+                                                       v_stride, k_heads, alpha, beta, ssm,
+                                                       v_heads, hd_v, ntok, out, out_stride);
       break;
     case 32:
       gdn_state_reg_kernel<32><<<grid, block, 0, s>>>(q, k, v, v_offset, q_stride, k_stride,
-                                                       v_stride, alpha, beta, ssm, v_heads, hd_v,
-                                                       ntok, out, out_stride);
+                                                       v_stride, k_heads, alpha, beta, ssm,
+                                                       v_heads, hd_v, ntok, out, out_stride);
       break;
     case 64:
       gdn_state_reg_kernel<64><<<grid, block, 0, s>>>(q, k, v, v_offset, q_stride, k_stride,
-                                                       v_stride, alpha, beta, ssm, v_heads, hd_v,
-                                                       ntok, out, out_stride);
+                                                       v_stride, k_heads, alpha, beta, ssm,
+                                                       v_heads, hd_v, ntok, out, out_stride);
       break;
     case 128:
       gdn_state_reg_kernel<128><<<grid, block, 0, s>>>(q, k, v, v_offset, q_stride, k_stride,
-                                                        v_stride, alpha, beta, ssm, v_heads, hd_v,
-                                                        ntok, out, out_stride);
+                                                        v_stride, k_heads, alpha, beta, ssm,
+                                                        v_heads, hd_v, ntok, out, out_stride);
       break;
     default:
       gdn_state_gen_kernel<<<grid, block, 0, s>>>(q, k, v, v_offset, q_stride, k_stride, v_stride,
-                                                   alpha, beta, ssm, v_heads, hd_v, hd_k, ntok,
-                                                   out, out_stride);
+                                                   k_heads, alpha, beta, ssm, v_heads, hd_v, hd_k,
+                                                   ntok, out, out_stride);
       break;
   }
   ck(cudaGetLastError(), "gdn_state_step_batch launch");

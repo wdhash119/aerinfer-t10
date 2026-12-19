@@ -49,11 +49,13 @@ void expand_heads_batch(const float* src, long long token_stride, long long src_
                         long long ntok, float* dst, void* stream);
 
 /// 批 GDN 状态递推（逐 token 顺序；原地更新 ssm，输出 out[t, v_heads, hd_v]）。
+/// M11-4：q/k 直接按 group=v_heads/k_heads 索引（hk=hv/group），等价于旧 expand_heads 物化；
+/// 逐位一致。
 void gdn_state_step_batch(const float* q, const float* k, const float* v, long long v_offset,
                           long long q_stride, long long k_stride, long long v_stride,
-                          const float* alpha, const float* beta, float* ssm, long long v_heads,
-                          long long hd_v, long long hd_k, long long ntok, float* out,
-                          long long out_stride, void* stream);
+                          long long k_heads, const float* alpha, const float* beta, float* ssm,
+                          long long v_heads, long long hd_v, long long hd_k, long long ntok,
+                          float* out, long long out_stride, void* stream);
 
 /// 批 GDN 输出 gated RMSNorm：v_out/z → y。
 void gdn_out_norm_batch(const float* v_out, long long v_stride, const float* z, long long z_offset,

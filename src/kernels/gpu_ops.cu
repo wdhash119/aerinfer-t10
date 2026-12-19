@@ -238,6 +238,38 @@ __global__ void gdn_state_kernel(const float* __restrict__ q, const float* __res
   out[hv * hd_v + dv] = o;
 }
 
+// M11-4：group 折叠版（q/k 为 [k_heads, hd_k]，hk = hv / (v_heads / k_heads)）；循环/表达式与
+// 上方 gdn_state_kernel 逐字相同（逐位一致）。
+__global__ void gdn_state_grouped_kernel(const float* __restrict__ q, const float* __restrict__ k,
+                                         const float* __restrict__ v,
+                                         const float* __restrict__ alpha,
+                                         const float* __restrict__ beta, float* __restrict__ ssm,
+                                         long long v_heads, long long k_heads, long long hd_v,
+                                         long long hd_k, float* __restrict__ out) {
+  const long long hv = (long long)blockIdx.x;
+  if (hv >= v_heads) return;
+  const long long dv = (long long)threadIdx.x;
+  if (dv >= hd_v) return;
+  const long long hk = hv / (v_heads / k_heads);
+  const float* qh = q + hk * hd_k;
+  const float* kh = k + hk * hd_k;
+  const float* vh = v + hv * hd_v;
+  float* S = ssm + hv * hd_v * hd_k;
+  const float a = alpha[hv];
+  const float b = beta[hv];
+
+  float pred = 0.0f;
+  for (long long dk = 0; dk < hd_k; ++dk) pred += S[dv * hd_k + dk] * kh[dk];
+  const float delta = b * (vh[dv] - a * pred);
+  float o = 0.0f;
+  for (long long dk = 0; dk < hd_k; ++dk) {
+    const float val = a * S[dv * hd_k + dk] + delta * kh[dk];
+    S[dv * hd_k + dk] = val;
+    o += val * qh[dk];
+  }
+  out[hv * hd_v + dv] = o;
+}
+
 // ---------------------------------------------------------------------------
 // GDN 输出 gated RMSNorm（model.cpp:271-275）
 // ---------------------------------------------------------------------------
@@ -1342,6 +1374,23 @@ void gpu_gdn_state_step(const float* q, const float* k, const float* v, const fl
   gdn_state_kernel<<<(int)v_heads, (int)hd_v, 0, s>>>(q, k, v, alpha, beta, ssm, (long long)v_heads,
                                                       (long long)hd_v, (long long)hd_k, out);
   ck(cudaGetLastError(), "gpu_gdn_state_step launch");
+}
+
+void gpu_gdn_state_step_grouped(const float* q, const float* k, const float* v,
+                                const float* alpha, const float* beta, float* ssm,
+                                std::int64_t v_heads, std::int64_t k_heads, std::int64_t hd_v,
+                                std::int64_t hd_k, float* out, void* stream) {
+  if (v_heads <= 0 || k_heads <= 0 || v_heads % k_heads != 0 || hd_v <= 0 || hd_k <= 0) {
+    throw Error(Error::Code::InvalidArgument, "gpu_gdn_state_step_grouped: invalid geometry");
+  }
+  if (hd_v > kThreads) {
+    throw Error(Error::Code::InvalidArgument, "gpu_gdn_state_step_grouped: hd_v must be <= 256");
+  }
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  gdn_state_grouped_kernel<<<(int)v_heads, (int)hd_v, 0, s>>>(
+      q, k, v, alpha, beta, ssm, (long long)v_heads, (long long)k_heads, (long long)hd_v,
+      (long long)hd_k, out);
+  ck(cudaGetLastError(), "gpu_gdn_state_step_grouped launch");
 }
 
 void gpu_gdn_out_norm(const float* v_out, const float* z, const float* ssm_norm,

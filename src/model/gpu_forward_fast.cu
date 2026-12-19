@@ -1162,8 +1162,6 @@ struct GdnW {
   float* alpha = nullptr;     ///< [v_heads]
   float* beta = nullptr;      ///< [v_heads]
   float* conv_out = nullptr;  ///< [conv_ch]（SiLU 后；q/k 段被 L2 norm in-place）
-  float* qrep = nullptr;      ///< [v_heads, hd_k]
-  float* krep = nullptr;      ///< [v_heads, hd_k]
   float* head_out = nullptr;  ///< [v_heads, hd_v]
   float* gated = nullptr;     ///< [vd]
 };
@@ -1292,7 +1290,9 @@ struct MoeW {
 // ---------------------------------------------------------------------------
 class MoeExpertUploader {
  public:
-  static constexpr std::size_t kSlots = 6;
+  // M11-4：kSlots 6→24（3 slices/expert → 8 个在途专家，~15MB pinned），配合 moe_batch_step
+  // 深度预取（D=7）让 copy_stream 持续有队列、不再每次专家切换等一个 2MB DMA。
+  static constexpr std::size_t kSlots = 24;
   static constexpr std::size_t kDoneRing = 64;
 
   MoeExpertUploader() = default;
@@ -1591,7 +1591,8 @@ class FastForward {
     std::uint32_t max_cols = 0;
     float* xb = nullptr;            ///< [ntok, hidden] 各 token 的 FFN 输入（ffn HC read mixed）
     float* out = nullptr;           ///< [ntok, hidden] 批量 FFN 输出（phase3 HC write 用）
-    float* ye = nullptr;            ///< [ntok, hidden] routed 专家输出暂存；shared 输出复用
+    float* ye = nullptr;            ///< [ntok, hidden] routed 专家输出暂存
+    float* sye = nullptr;           ///< M11-4 [ntok, hidden] shared 专家输出（提前计算，combine 后加）
     float* xg = nullptr;            ///< [ntok, max_cols] 每个专家 gather 后的输入 Xg
     float* ge = nullptr;            ///< [ntok, max_cols] gate / shared gate 投影
     float* ue = nullptr;            ///< [ntok, max_cols] up / shared up 投影
@@ -1610,6 +1611,7 @@ class FastForward {
     std::vector<float> h_sel_w;
     std::vector<std::uint32_t> counts, offsets;
     std::vector<std::size_t> expert_order;  ///< M10-1：非空专家按 token 序首次出现排序
+    std::vector<std::size_t> proc_order;    ///< M11-4：实际处理顺序（bypass 时重/轻交错）
     std::vector<std::int32_t> h_assign_t;
     std::vector<std::int32_t> h_assign_row;
     std::vector<float> h_wslot;
@@ -1629,8 +1631,6 @@ class FastForward {
     float* alpha = nullptr;        ///< GDN scratch [ntok, v_heads]
     float* beta = nullptr;         ///< GDN scratch [ntok, v_heads]
     float* conv_out = nullptr;     ///< GDN scratch [ntok, conv_ch]
-    float* qrep = nullptr;         ///< GDN scratch [ntok, v_heads, hd_k]
-    float* krep = nullptr;         ///< GDN scratch [ntok, v_heads, hd_k]
     float* head_out = nullptr;     ///< GDN scratch [ntok, v_heads, hd_v]
     float* gated = nullptr;        ///< GDN scratch [ntok, vd]
     float* qgate = nullptr;        ///< FullAttn scratch [ntok, 2*q_dim]
@@ -2012,6 +2012,7 @@ void FastForward::ensure_batch_buffers() {
   bb.xb = palloc(ntok * hidden, "moe_batch_xb");
   bb.out = palloc(ntok * hidden, "moe_batch_out");
   bb.ye = palloc(ntok * hidden, "moe_batch_ye");
+  bb.sye = palloc(ntok * hidden, "moe_batch_sye");
   // gather 后的专家输入行宽是 hidden（不是 intermediate）；旧实现按 max_cols 分配会在
   // cnt*hidden > ntok*max_cols 时越界写坏相邻的 gate 缓冲（M8-2 调试发现）。
   bb.xg = palloc(ntok * hidden, "moe_batch_xg");
@@ -2053,14 +2054,14 @@ void FastForward::ensure_batch_buffers() {
     const std::size_t conv_ch = g_.conv_ch;
     const std::size_t v_heads = g_.gdn_v_heads;
     const std::size_t hd_v = g_.gdn_hd_v;
-    const std::size_t hd_k = g_.gdn_hd_k;
     const std::size_t q_dim = g_.q_dim;
     const std::size_t idx_total =
         g_.indexer ? static_cast<std::size_t>(g_.idx_heads) * g_.idx_dim : 0;
     const std::size_t hc_floats = ntok_sz * (width + lowrank);
+    // M11-4：qrep/krep 不再物化（state 核 group 折叠直接读 conv_out）。
     const std::size_t gdn_floats =
-        ntok_sz * ((2 * kd + 2 * vd) + conv_ch + 2 * v_heads * hd_k + v_heads * hd_v + vd +
-                   2 * v_heads + v_heads + v_heads);
+        ntok_sz * ((2 * kd + 2 * vd) + conv_ch + v_heads * hd_v + vd + 2 * v_heads + v_heads +
+                   v_heads);
     const std::size_t fa_floats = ntok_sz * (5 * q_dim + idx_total) + q_dim;
     std::size_t scratch_floats = std::max(hc_floats, std::max(gdn_floats, fa_floats));
     if (scratch_floats == 0) scratch_floats = 1;
@@ -2074,9 +2075,7 @@ void FastForward::ensure_batch_buffers() {
     // GDN scratch 视图
     pb.qkvz = scratch;
     pb.conv_out = pb.qkvz + ntok_sz * (2 * kd + 2 * vd);
-    pb.qrep = pb.conv_out + ntok_sz * conv_ch;
-    pb.krep = pb.qrep + ntok_sz * v_heads * hd_k;
-    pb.head_out = pb.krep + ntok_sz * v_heads * hd_k;
+    pb.head_out = pb.conv_out + ntok_sz * conv_ch;
     pb.gated = pb.head_out + ntok_sz * vd;
     pb.ba = pb.gated + ntok_sz * vd;
     pb.alpha = pb.ba + ntok_sz * 2 * v_heads;
@@ -2125,7 +2124,6 @@ void FastForward::gdn_batch_step() {
   const std::uint32_t hd_k = g_.gdn_hd_k;
   const std::uint32_t hd_v = g_.gdn_hd_v;
   const long long qkvz_rows = 2ll * kd + 2ll * vd;
-  const long long qk_stride = static_cast<long long>(v_heads) * hd_k;
   const long long hv_stride = static_cast<long long>(v_heads) * hd_v;
   gemv_dev_multi(w.qkvz, pre_.mixed, ntok, pre_.qkvz);
   gemv_dev_multi(w.beta_alpha, pre_.mixed, ntok, pre_.ba);
@@ -2138,13 +2136,12 @@ void FastForward::gdn_batch_step() {
                                nullptr);
   prefill::l2norm_scaled_batch(pre_.conv_out, conv_ch, kd, k_heads, hd_k, 1.0e-6f, 1.0f, ntok,
                                nullptr);
-  prefill::expand_heads_batch(pre_.conv_out, conv_ch, 0, k_heads, v_heads, hd_k, ntok,
-                              pre_.qrep, nullptr);
-  prefill::expand_heads_batch(pre_.conv_out, conv_ch, kd, k_heads, v_heads, hd_k, ntok,
-                              pre_.krep, nullptr);
-  prefill::gdn_state_step_batch(pre_.qrep, pre_.krep, pre_.conv_out, 2ll * kd, qk_stride,
-                                qk_stride, conv_ch, pre_.alpha, pre_.beta, sd_.ssm, v_heads, hd_v,
-                                hd_k, ntok, pre_.head_out, hv_stride, nullptr);
+  // M11-4：state 核直接按 group 折叠索引 conv_out 里的 q/k（hk=hv/group），去掉两次
+  // expand_heads_batch 物化（~67MB qrep/krep 读写）。
+  prefill::gdn_state_step_batch(pre_.conv_out, pre_.conv_out + kd, pre_.conv_out, 2ll * kd,
+                                conv_ch, conv_ch, conv_ch, k_heads, pre_.alpha, pre_.beta,
+                                sd_.ssm, v_heads, hd_v, hd_k, ntok, pre_.head_out, hv_stride,
+                                nullptr);
   prefill::gdn_out_norm_batch(pre_.head_out, hv_stride, pre_.qkvz, 2ll * kd + vd, qkvz_rows,
                               w.ssm_norm, v_heads, hd_v, g_.eps, ntok, pre_.gated, vd, nullptr);
   gemv_dev_multi(w.ssm_out, pre_.gated, ntok, pre_.mixer_out);
@@ -2354,38 +2351,78 @@ void FastForward::moe_batch_step(std::uint32_t l) {
      "moe batch yslot zero");
   ck(cudaMemsetAsync(bb.out, 0, ntok * hidden * sizeof(float), 0), "moe batch out zero");
 
-  // M10-1（T-55）：专家流水线。主机按 expert_order 顺序解析 cache 目标与异步上传，GPU 在
-  // copy event 之后计算当前专家；resolve(k+1) 在发射 compute(k) 之后进行，从而让下一专家
-  // 的 H2D 与本专家计算重叠。resolve 顺序（以及其缓存查找/插入/驱逐/回退/统计副作用）与
-  // 旧逐 token 路径的首次出现顺序严格一致。gather 使用无 host 校验的设备 kernel（idx 由
-  // 上面的 host 分组循环构造，保证 token ∈ [0, ntok)），逐位等价且不再每专家 D2H+sync。
+  // M10-1（T-55）+ M11-4：专家流水线。主机按处理顺序解析 cache 目标与异步上传（深度预取 D=7），
+  // GPU 在 copy event 之后计算当前专家；共享专家在首批 DMA 入队后立即在主 stream 计算（结果写
+  // bb.sye，combine 后再加到 out，加法顺序与原路径逐位一致），隐藏首批冷启动 DMA。
+  // bypass_cache（大批量预填）时按 counts 重/轻交错处理顺序以平滑 DMA/计算重叠；slot-major
+  // Yslot 保证 combine 仍按槽位 i 升序，数值逐位不变（bypass 不读写 expert cache，无副作用差）。
+  // 非 bypass（小 batch）保持 token-major 首次出现顺序（缓存 LRU 副作用与旧路径一致）。
   const std::size_t n_active = bb.expert_order.size();
   const bool bypass_cache = ntok >= kMoeBatchCacheBypassMinTokens;
+  bb.proc_order.clear();
+  if (bypass_cache && n_active > 1) {
+    std::vector<std::size_t> sorted(bb.expert_order.begin(), bb.expert_order.end());
+    std::stable_sort(sorted.begin(), sorted.end(), [&](std::size_t a, std::size_t b) {
+      return bb.counts[a] > bb.counts[b];
+    });
+    bb.proc_order.resize(n_active);
+    std::size_t front = 0, back = n_active - 1;
+    for (std::size_t i = 0; i < n_active; ++i) {
+      if ((i & 1u) == 0) {
+        bb.proc_order[i] = sorted[front++];
+      } else {
+        bb.proc_order[i] = sorted[back--];
+      }
+    }
+  } else {
+    bb.proc_order = bb.expert_order;
+  }
+  const std::vector<std::size_t>& order = bb.proc_order;
   struct ExpertPtrs {
     const void* g;
     const void* u;
     const void* d;
   };
-  auto resolve_expert = [&](std::size_t k, ExpertPtrs& p, bool& has_ev, std::size_t& ev_slot) {
-    const std::size_t e = bb.expert_order[k];
+  // 深度预取 D=7（24 个 pinned 槽位 = 8 个专家 ×3 切片；当前专家 + 7 个在途/待算）。
+  constexpr std::size_t kPrefetchDepth = 7;
+  ExpertPtrs pending[MoeExpertUploader::kDoneRing];
+  bool pending_has_ev[MoeExpertUploader::kDoneRing] = {};
+  auto resolve_expert = [&](std::size_t k) {
+    const std::size_t e = order[k];
     const std::uint64_t ue = static_cast<std::uint64_t>(e);
     bool ug = false, uu = false, ud = false;
+    ExpertPtrs p{nullptr, nullptr, nullptr};
     p.g = expert_slice_async(m.gate_exps, ue, m.cache_gate, "exp_gate", &ug, bypass_cache);
     p.u = expert_slice_async(m.up_exps, ue, m.cache_up, "exp_up", &uu, bypass_cache);
     p.d = expert_slice_async(m.down_exps, ue, m.cache_down, "exp_down", &ud, bypass_cache);
-    has_ev = (ug || uu || ud);
-    if (has_ev) {
-      ev_slot = k % MoeExpertUploader::kDoneRing;
-      uploader_.record_done(ev_slot);
-    }
+    const bool has_ev = (ug || uu || ud);
+    const std::size_t ev_slot = k % MoeExpertUploader::kDoneRing;
+    pending[ev_slot] = p;
+    pending_has_ev[ev_slot] = has_ev;
+    if (has_ev) uploader_.record_done(ev_slot);
   };
-  ExpertPtrs cur{nullptr, nullptr, nullptr};
-  bool cur_has_ev = false;
-  std::size_t cur_ev = 0;
-  if (n_active > 0) resolve_expert(0, cur, cur_has_ev, cur_ev);
+  const std::size_t pre = std::min<std::size_t>(kPrefetchDepth, n_active);
+  const auto launch_shared = [&]() {
+    if (!m.has_shared) return;
+    gemv_dev_multi(m.shared_router, bb.xb, static_cast<std::int64_t>(ntok), bb.sscore);
+    kernels::gpu_sigmoid(bb.sscore, bb.sgate, static_cast<std::int64_t>(ntok), nullptr);
+    gemv_dev_multi(m.s_gate, bb.xb, static_cast<std::int64_t>(ntok), bb.ge);
+    gemv_dev_multi(m.s_up, bb.xb, static_cast<std::int64_t>(ntok), bb.ue);
+    glue::silu_mul(bb.ge, bb.ue, bb.pe, static_cast<std::int64_t>(ntok * m.sw), nullptr);
+    gemv_dev_multi(m.s_down, bb.pe, static_cast<std::int64_t>(ntok), bb.sye);
+  };
+  if (n_active > 0) {
+    resolve_expert(0);
+    if (m.has_shared) launch_shared();
+    for (std::size_t k = 1; k < pre; ++k) resolve_expert(k);
+  } else if (m.has_shared) {
+    launch_shared();
+  }
   for (std::size_t k = 0; k < n_active; ++k) {
-    if (cur_has_ev) uploader_.wait_on_main(cur_ev);
-    const std::size_t e = bb.expert_order[k];
+    const std::size_t slot = k % MoeExpertUploader::kDoneRing;
+    if (pending_has_ev[slot]) uploader_.wait_on_main(slot);
+    const ExpertPtrs cur = pending[slot];
+    const std::size_t e = order[k];
     const std::size_t cnt = bb.counts[e];
     const std::size_t off = bb.offsets[e];
     prefill::gather_rows_f32_unchecked(bb.xb, static_cast<long long>(ntok),
@@ -2399,15 +2436,7 @@ void FastForward::moe_batch_step(std::uint32_t l) {
     glue::scatter_store_rows(bb.ye, bb.yslot, bb.assign_row + off,
                              static_cast<std::int64_t>(cnt),
                              static_cast<std::int64_t>(hidden), nullptr);
-    if (k + 1 < n_active) {
-      ExpertPtrs nxt{nullptr, nullptr, nullptr};
-      bool nxt_has_ev = false;
-      std::size_t nxt_ev = 0;
-      resolve_expert(k + 1, nxt, nxt_has_ev, nxt_ev);
-      cur = nxt;
-      cur_has_ev = nxt_has_ev;
-      cur_ev = nxt_ev;
-    }
+    if (k + pre < n_active) resolve_expert(k + pre);
   }
   const std::size_t nonempty = n_active;
   // M8-5（T-44）slot 顺序累积：与旧 moe_step 的 `for i: out += w_i * y_e` 同顺序
@@ -2420,14 +2449,9 @@ void FastForward::moe_batch_step(std::uint32_t l) {
                               static_cast<std::int64_t>(hidden), nullptr);
   }
   if (m.has_shared) {
-    gemv_dev_multi(m.shared_router, bb.xb, static_cast<std::int64_t>(ntok), bb.sscore);
-    kernels::gpu_sigmoid(bb.sscore, bb.sgate, static_cast<std::int64_t>(ntok), nullptr);
-    gemv_dev_multi(m.s_gate, bb.xb, static_cast<std::int64_t>(ntok), bb.ge);
-    gemv_dev_multi(m.s_up, bb.xb, static_cast<std::int64_t>(ntok), bb.ue);
-    glue::silu_mul(bb.ge, bb.ue, bb.pe, static_cast<std::int64_t>(ntok * m.sw), nullptr);
-    gemv_dev_multi(m.s_down, bb.pe, static_cast<std::int64_t>(ntok), bb.ye);
-    // 与旧 moe_step 的 glue::add_scaled_dev(out, m.sh, m.sgate) 同 FFMA 口径（逐位对齐）。
-    glue::add_scaled_rows_dev(bb.out, bb.ye, bb.sgate, static_cast<std::int64_t>(ntok),
+    // 与旧 moe_step 的 glue::add_scaled_dev(out, m.sh, m.sgate) 同 FFMA 口径（逐位对齐）；
+    // 值已在 launch_shared() 中提前算出，这里只按原顺序（routed combine 之后）加到 out。
+    glue::add_scaled_rows_dev(bb.out, bb.sye, bb.sgate, static_cast<std::int64_t>(ntok),
                               static_cast<std::int64_t>(hidden), nullptr);
   }
   if (std::getenv("PT10_MOE_BATCH_DEBUG") && ntok == 3) {
@@ -2778,8 +2802,6 @@ void FastForward::load_mixer(std::uint32_t l, bool full, const std::string& pref
     w.alpha = lalloc(v_heads, "gdn_alpha");
     w.beta = lalloc(v_heads, "gdn_beta");
     w.conv_out = lalloc(conv_ch, "gdn_conv_out");
-    w.qrep = lalloc(static_cast<std::size_t>(v_heads) * g_.gdn_hd_k, "gdn_qrep");
-    w.krep = lalloc(static_cast<std::size_t>(v_heads) * g_.gdn_hd_k, "gdn_krep");
     w.head_out = lalloc(static_cast<std::size_t>(v_heads) * hd_v, "gdn_head_out");
     w.gated = lalloc(vd, "gdn_gated");
   }
@@ -3272,10 +3294,10 @@ void FastForward::gdn_step(const float* xn, float* out) {
   const float qk_scale = 1.0f / std::sqrt(static_cast<float>(hd_k));
   kernels::gpu_l2norm_scaled(w.conv_out, k_heads, hd_k, 1.0e-6f, qk_scale, nullptr);
   kernels::gpu_l2norm_scaled(w.conv_out + kd, k_heads, hd_k, 1.0e-6f, 1.0f, nullptr);
-  glue::expand_heads(w.conv_out, w.qrep, k_heads, v_heads, hd_k, nullptr);
-  glue::expand_heads(w.conv_out + kd, w.krep, k_heads, v_heads, hd_k, nullptr);
-  kernels::gpu_gdn_state_step(w.qrep, w.krep, w.conv_out + 2 * kd, w.alpha, w.beta, sd_.ssm,
-                             v_heads, hd_v, hd_k, w.head_out, nullptr);
+  // M11-4：state 核直接按 group 折叠索引 conv_out 的 q/k，跳过两次 expand_heads 物化。
+  kernels::gpu_gdn_state_step_grouped(w.conv_out, w.conv_out + kd, w.conv_out + 2 * kd, w.alpha,
+                                      w.beta, sd_.ssm, v_heads, k_heads, hd_v, hd_k, w.head_out,
+                                      nullptr);
   kernels::gpu_gdn_out_norm(w.head_out, w.qkvz_out + 2 * kd + vd, w.ssm_norm, v_heads, hd_v,
                             g_.eps, w.gated, nullptr);
   gemv_dev(w.ssm_out, w.gated, out);
