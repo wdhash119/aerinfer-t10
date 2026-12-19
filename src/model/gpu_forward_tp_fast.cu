@@ -574,6 +574,302 @@ inline std::string make_tp_weight_key(int dev, const WeightTable* table, const s
   return k;
 }
 
+// ---------------------------------------------------------------------------
+// M12-2（T-20）TP 路由专家切片跨调用 VRAM 缓存。
+//
+// 背景：TP 路径的路由专家切片此前只存在于调用内 lpool_（按层 reset），每 token/次前向都
+// 重新 H2D（TP4 decode ~150 MB/tok、TP2 ~302 MB/tok）。本缓存与 TpWeightCache 分开管理
+// （预算独立 env PT10_GPU_TP_EXPERT_CACHE_MB），把按 owned 专家切出的原始权重字节常驻
+// VRAM：命中时直接把设备指针交给现有 gemv_quant/gemv_f32（不改算术/布局/流序，故逐位
+// 等价）；未命中上传进缓存；预算不足按 LRU 驱逐整条目，仍不足则回退旧 lpool_ 上传。
+//
+// 约定：
+//   * PT10_GPU_TP_EXPERT_CACHE_MB：MiB（可小数）；未设/0/非法=禁用（旧路径逐字节不变）；
+//     默认禁用保持安全不回归。
+//   * 键含 dev|基表对象(&w_)|host 切片基址|张量名哈希|专家号|dtype|几何(rows_per_expert,
+//     cols,row_bytes)|内容抽样摘要（32×8 B = 256 B，覆盖整个切片）；换表/改内容/换几何/
+//     换设备/换 rank 全部 miss，不发生跨模型脏读。
+//   * slab ≤64 MiB、256 B 对齐；slab 内空闲区间首适配 + 相邻合并；条目从 LRU 尾驱逐；
+//     当前 epoch（一次 forward run）用到的条目不可被驱逐，跨调用前一次 run 结尾已在
+//     stream 0 同步，故跨 epoch 驱逐/释放安全。
+//   * 启动前守卫：预算 > 设备总显存 → InvalidArgument（明确报错）；预算内 cudaMalloc
+//     失败/无可驱逐条目 → 安全回退旧 lpool_ 路径并计入 fallbacks。
+constexpr std::size_t kTpExpertSlabMaxBytes = 64ull << 20;  // 64 MiB
+
+inline std::size_t tp_expert_cache_budget_bytes() {
+  const char* e = std::getenv("PT10_GPU_TP_EXPERT_CACHE_MB");
+  if (e == nullptr || e[0] == '\0') return 0;
+  char* end = nullptr;
+  const double mb = std::strtod(e, &end);
+  if (end == e || !std::isfinite(mb) || mb <= 0.0) return 0;
+  const double capped = std::min(mb, 1.0e9);
+  return static_cast<std::size_t>(capped * 1048576.0);
+}
+
+/// 专家切片内容抽样摘要（≤256 B 全量；否则等距 32×8 B），用于键/防换表脏读。
+inline std::uint64_t tp_host_slice_digest(const void* data, std::size_t n_bytes) {
+  std::uint64_t h = 1469598103934665603ull ^
+                    (static_cast<std::uint64_t>(n_bytes) * 1099511628211ull);
+  if (data == nullptr || n_bytes == 0) return h;
+  const unsigned char* p = static_cast<const unsigned char*>(data);
+  std::uint64_t x = 0;
+  if (n_bytes <= 256) {
+    std::size_t off = 0;
+    for (; off + 8 <= n_bytes; off += 8) {
+      std::memcpy(&x, p + off, 8);
+      h = (h ^ x) * 1099511628211ull;
+    }
+    for (; off < n_bytes; ++off) h = (h ^ p[off]) * 1099511628211ull;
+    return h;
+  }
+  constexpr std::size_t kChunk = 8;
+  constexpr std::size_t kSamples = 32;
+  for (std::size_t i = 0; i < kSamples; ++i) {
+    const std::size_t off = (n_bytes - kChunk) * i / (kSamples - 1);
+    std::memcpy(&x, p + off, kChunk);
+    h = (h ^ x) * 1099511628211ull;
+  }
+  return h;
+}
+
+struct TpExpertKey {
+  std::uint64_t table = 0;          ///< &w_（基表对象身份）
+  std::uint64_t data = 0;           ///< 专家栈 host 基址（raw_view 指针）
+  std::uint64_t name_hash = 0;      ///< 张量名 FNV1a
+  std::uint64_t digest = 0;         ///< 切片内容抽样摘要
+  std::uint64_t expert = 0;
+  std::uint64_t rows_per_expert = 0;
+  std::uint64_t cols = 0;
+  std::uint64_t row_bytes = 0;
+  std::uint32_t dtype = 0;
+  std::int32_t dev = -1;
+  bool operator==(const TpExpertKey& o) const noexcept {
+    return table == o.table && data == o.data && name_hash == o.name_hash &&
+           digest == o.digest && expert == o.expert &&
+           rows_per_expert == o.rows_per_expert && cols == o.cols &&
+           row_bytes == o.row_bytes && dtype == o.dtype && dev == o.dev;
+  }
+};
+
+struct TpExpertKeyHash {
+  std::size_t operator()(const TpExpertKey& k) const noexcept {
+    std::uint64_t h = 1469598103934665603ull;
+    auto mix = [&h](std::uint64_t v) {
+      h ^= v;
+      h *= 1099511628211ull;
+      h ^= h >> 29;
+    };
+    mix(k.table);
+    mix(k.data);
+    mix(k.name_hash);
+    mix(k.digest);
+    mix(k.expert);
+    mix(k.rows_per_expert);
+    mix(k.cols);
+    mix(k.row_bytes);
+    mix(k.dtype);
+    mix(static_cast<std::uint64_t>(static_cast<std::uint32_t>(k.dev)));
+    return static_cast<std::size_t>(h);
+  }
+};
+
+struct TpExpertSlab {
+  void* ptr = nullptr;
+  std::size_t capacity = 0;
+  int device = -1;
+  std::size_t live_entries = 0;
+  /// 空闲区间按 offset 升序、互不相邻（释放时合并）。
+  std::vector<std::pair<std::size_t, std::size_t>> free_ranges;
+};
+
+struct TpExpertEntry {
+  TpExpertKey key;
+  TpExpertSlab* slab = nullptr;
+  std::size_t offset = 0;
+  std::size_t bytes = 0;
+  std::size_t aligned = 0;
+  std::uint64_t last_epoch = 0;
+};
+
+struct TpExpertCache {
+  std::recursive_mutex mu;
+  int device = -1;
+  std::list<TpExpertSlab> slabs;
+  /// LRU：front=最近使用。
+  std::list<TpExpertEntry> lru;
+  std::unordered_map<TpExpertKey, std::list<TpExpertEntry>::iterator, TpExpertKeyHash> index;
+  std::size_t slab_bytes = 0;
+  std::size_t entry_bytes = 0;
+  std::uint64_t epoch = 0;
+  std::uint64_t hits = 0, misses = 0, bytes_saved = 0;
+  std::uint64_t evictions = 0, evicted_bytes = 0;
+  std::uint64_t fallbacks = 0, fallback_bytes = 0;
+};
+
+inline TpExpertCache& tp_expert_cache() {
+  static TpExpertCache* c = new TpExpertCache();
+  return *c;
+}
+
+inline void tp_expert_slab_free_locked(TpExpertCache& c, std::list<TpExpertSlab>::iterator sit,
+                                       int cur_dev) {
+  TpExpertSlab& s = *sit;
+  if (s.ptr != nullptr) {
+    const bool sw = (s.device >= 0 && cur_dev >= 0 && s.device != cur_dev);
+    if (sw) cudaSetDevice(s.device);
+    cudaFree(s.ptr);
+    if (sw) cudaSetDevice(cur_dev);
+    s.ptr = nullptr;
+  }
+  if (c.slab_bytes >= s.capacity) c.slab_bytes -= s.capacity; else c.slab_bytes = 0;
+  c.slabs.erase(sit);
+}
+
+inline bool tp_expert_slab_take(TpExpertSlab& s, std::size_t aligned, std::size_t* off) {
+  for (auto it = s.free_ranges.begin(); it != s.free_ranges.end(); ++it) {
+    if (it->second < aligned) continue;
+    *off = it->first;
+    if (it->second == aligned) {
+      s.free_ranges.erase(it);
+    } else {
+      it->first += aligned;
+      it->second -= aligned;
+    }
+    return true;
+  }
+  return false;
+}
+
+inline void tp_expert_slab_give(TpExpertSlab& s, std::size_t off, std::size_t aligned) {
+  auto it = s.free_ranges.begin();
+  while (it != s.free_ranges.end() && it->first < off) ++it;
+  it = s.free_ranges.insert(it, {off, aligned});
+  if (it != s.free_ranges.begin()) {
+    auto prev = std::prev(it);
+    if (prev->first + prev->second == it->first) {
+      prev->second += it->second;
+      it = s.free_ranges.erase(it);
+      it = prev;
+    }
+  }
+  auto next = std::next(it);
+  if (next != s.free_ranges.end() && it->first + it->second == next->first) {
+    it->second += next->second;
+    s.free_ranges.erase(next);
+  }
+}
+
+inline void tp_expert_cache_sync_device_locked(TpExpertCache& c, int dev) {
+  if (c.device == dev) return;
+  const int cur = tp_current_cuda_device();
+  while (!c.slabs.empty()) tp_expert_slab_free_locked(c, c.slabs.begin(), cur);
+  c.lru.clear();
+  c.index.clear();
+  c.slab_bytes = 0;
+  c.entry_bytes = 0;
+  c.device = dev;
+}
+
+inline void tp_expert_release_slot_locked(TpExpertCache& c, TpExpertSlab* s, std::size_t off,
+                                          std::size_t aligned) {
+  if (s == nullptr) return;
+  tp_expert_slab_give(*s, off, aligned);
+  if (s->live_entries > 0) s->live_entries -= 1;
+  if (s->live_entries == 0) {
+    const int cur = tp_current_cuda_device();
+    for (auto sit = c.slabs.begin(); sit != c.slabs.end(); ++sit) {
+      if (&*sit == s) {
+        tp_expert_slab_free_locked(c, sit, cur);
+        break;
+      }
+    }
+  }
+}
+
+inline void tp_expert_remove_locked(TpExpertCache& c, std::list<TpExpertEntry>::iterator it) {
+  TpExpertEntry& e = *it;
+  c.index.erase(e.key);
+  if (c.entry_bytes >= e.bytes) c.entry_bytes -= e.bytes; else c.entry_bytes = 0;
+  tp_expert_release_slot_locked(c, e.slab, e.offset, e.aligned);
+  c.lru.erase(it);
+}
+
+inline bool tp_expert_evict_one_locked(TpExpertCache& c, std::uint64_t epoch) {
+  for (auto it = c.lru.end(); it != c.lru.begin();) {
+    --it;
+    if (it->last_epoch == epoch) continue;
+    const std::size_t b = it->bytes;
+    tp_expert_remove_locked(c, it);
+    c.evictions += 1;
+    c.evicted_bytes += b;
+    return true;
+  }
+  return false;
+}
+
+/// 取得 aligned 字节槽位（优先现有 slab 空闲区间，其次在预算内新建 slab，再其次驱逐
+/// 非当前 epoch 的 LRU 条目直到可放置）；失败返回 false（调用方走旧 lpool_ 回退）。
+inline bool tp_expert_alloc_locked(TpExpertCache& c, std::size_t bytes, std::uint64_t epoch,
+                                   std::size_t budget, int dev, TpExpertSlab** out_slab,
+                                   std::size_t* out_off, std::size_t* out_aligned) {
+  const std::size_t aligned = tp_weight_slab_align(bytes);
+  *out_aligned = aligned;
+  // 预算下调（env 变更）或先前超额：先驱逐旧 epoch 条目直到已分配 slab 容量回到预算内；
+  // 当前 epoch 条目保留（仍被本次前向的局部表引用）；若仍超预算则拒绝新分配（走回退）。
+  while (c.slab_bytes > budget) {
+    if (!tp_expert_evict_one_locked(c, epoch)) break;
+  }
+  if (c.slab_bytes > budget) return false;
+  auto take_existing = [&]() -> bool {
+    for (auto& s : c.slabs) {
+      if (s.device != dev) continue;
+      if (tp_expert_slab_take(s, aligned, out_off)) {
+        s.live_entries += 1;
+        *out_slab = &s;
+        return true;
+      }
+    }
+    return false;
+  };
+  if (take_existing()) return true;
+  std::size_t failed_slab_bytes = static_cast<std::size_t>(-1);
+  auto new_slab = [&]() -> bool {
+    if (aligned > budget) return false;
+    if (c.slab_bytes + aligned > budget) return false;
+    if (failed_slab_bytes != static_cast<std::size_t>(-1) &&
+        c.slab_bytes >= failed_slab_bytes) {
+      return false;
+    }
+    std::size_t cap = std::min(kTpExpertSlabMaxBytes, budget - c.slab_bytes);
+    cap = cap / kTpWeightSlabAlign * kTpWeightSlabAlign;
+    if (cap < aligned) cap = aligned;
+    if (c.slab_bytes + cap > budget) cap = aligned;
+    void* ptr = nullptr;
+    if (cudaMalloc(&ptr, cap) != cudaSuccess) {
+      (void)cudaGetLastError();
+      failed_slab_bytes = c.slab_bytes;
+      return false;
+    }
+    TpExpertSlab s;
+    s.ptr = ptr;
+    s.capacity = cap;
+    s.device = dev;
+    s.live_entries = 1;
+    if (cap > aligned) s.free_ranges.push_back({aligned, cap - aligned});
+    c.slabs.push_back(std::move(s));
+    c.slab_bytes += cap;
+    *out_slab = &c.slabs.back();
+    *out_off = 0;
+    return true;
+  };
+  if (new_slab()) return true;
+  while (tp_expert_evict_one_locked(c, epoch)) {
+    if (take_existing()) return true;
+    if (new_slab()) return true;
+  }
+  return false;
+}
+
 /// 把本地 KV cache 的 [p_begin, p_begin+p_count) 位置按旧 TP 的 GQA 映射展开到
 /// [p, heads_local, head_dim] 视图（n_heads=n_kv_heads=heads_local 喂 gpu_full_attn）。
 __global__ void expand_kv_map_kernel(const float* __restrict__ src, float* __restrict__ dst,
@@ -1012,6 +1308,7 @@ struct RawExps {
   std::uint64_t rows_per_expert = 0;
   std::uint64_t n_experts = 0;
   std::size_t row_bytes = 0;
+  std::uint64_t name_hash = 0;  ///< M12-2：张量名 FNV1a（专家缓存键）
   bool valid() const noexcept {
     return data != nullptr && cols != 0 && rows_per_expert != 0 && row_bytes != 0 &&
            n_experts != 0;
@@ -1214,6 +1511,11 @@ class TpFastForward {
   std::size_t state_upload_bytes_ = 0;
   std::size_t state_writeback_bytes_ = 0;
   std::size_t state_cache_saved_bytes_ = 0;
+  // M12-2：TP 专家 VRAM 缓存 epoch（每次 run 递增）、预算/设备缓存与起始计数快照。
+  std::uint64_t expert_epoch_ = 0;
+  std::size_t expert_budget_ = 0;
+  int expert_dev_ = -1;
+  GpuTpExpertCacheInfo expert_t0_info_{};
   FullLayout full_layout_;
   // M12-1：预填批处理缓冲（ppool，整次前向复用）。
   bool batch_ready_ = false;
@@ -1630,6 +1932,7 @@ RawExps TpFastForward::make_exps(const std::string& name, std::uint64_t n_expert
   r.rows_per_expert = rows_per_exp;
   r.n_experts = n_experts;
   r.row_bytes = rb;
+  r.name_hash = tp_fnv1a_update(name.data(), name.size(), 1469598103934665603ull);
   return r;
 }
 
@@ -1664,6 +1967,71 @@ const void* TpFastForward::expert_slice(const RawExps& r, std::uint64_t e,
   auto it = cache.find(e);
   if (it != cache.end()) return it->second;
   const std::size_t bytes = r.expert_bytes();
+  const std::size_t budget = expert_budget_;
+  const int dev = expert_dev_;
+  if (budget > 0 && dev >= 0) {
+    const std::uint8_t* src = r.data + e * bytes;
+    TpExpertKey key;
+    key.table = reinterpret_cast<std::uintptr_t>(&w_);
+    key.data = reinterpret_cast<std::uintptr_t>(r.data);
+    key.name_hash = r.name_hash;
+    key.digest = tp_host_slice_digest(src, bytes);
+    key.expert = e;
+    key.rows_per_expert = r.rows_per_expert;
+    key.cols = r.cols;
+    key.row_bytes = r.row_bytes;
+    key.dtype = static_cast<std::uint32_t>(r.dtype);
+    key.dev = dev;
+    TpExpertCache& ec = tp_expert_cache();
+    void* ptr = nullptr;
+    {
+      std::lock_guard<std::recursive_mutex> lk(ec.mu);
+      tp_expert_cache_sync_device_locked(ec, dev);
+      auto hit = ec.index.find(key);
+      if (hit != ec.index.end()) {
+        auto eit = hit->second;
+        eit->last_epoch = expert_epoch_;
+        ec.lru.splice(ec.lru.begin(), ec.lru, eit);
+        ec.hits += 1;
+        ec.bytes_saved += eit->bytes;
+        ptr = static_cast<unsigned char*>(eit->slab->ptr) + eit->offset;
+      } else {
+        TpExpertSlab* slab = nullptr;
+        std::size_t off = 0;
+        std::size_t aligned = 0;
+        if (tp_expert_alloc_locked(ec, bytes, expert_epoch_, budget, dev, &slab, &off, &aligned)) {
+          ptr = static_cast<unsigned char*>(slab->ptr) + off;
+          try {
+            h2d(ptr, src, bytes, what);
+          } catch (...) {
+            tp_expert_release_slot_locked(ec, slab, off, aligned);
+            throw;
+          }
+          TpExpertEntry ent;
+          ent.key = key;
+          ent.slab = slab;
+          ent.offset = off;
+          ent.bytes = bytes;
+          ent.aligned = aligned;
+          ent.last_epoch = expert_epoch_;
+          ec.lru.push_front(ent);
+          ec.index.emplace(key, ec.lru.begin());
+          ec.entry_bytes += bytes;
+          ec.misses += 1;
+        } else {
+          ec.misses += 1;
+          ec.fallbacks += 1;
+          ec.fallback_bytes += bytes;
+          ptr = nullptr;
+        }
+      }
+    }
+    if (ptr != nullptr) {
+      cache.emplace(e, ptr);
+      ++expert_slices_;
+      return ptr;
+    }
+  }
   void* d = lpool_.alloc(bytes, what);
   h2d(d, r.data + e * bytes, bytes, what);
   cache.emplace(e, d);
@@ -3402,6 +3770,28 @@ void TpFastForward::run() {
     epoch_ = ++wc.epoch;
   }
   cache_t0_info_ = gpu_tp_weight_cache_info();
+  // M12-2：TP 专家 VRAM 缓存（PT10_GPU_TP_EXPERT_CACHE_MB）。启动前守卫：预算超设备总显存
+  // 明确拒绝；预算内 cudaMalloc 失败/无可驱逐条目回退旧 lpool_ 上传（不计入错误）。
+  {
+    const std::size_t ebudget = tp_expert_cache_budget_bytes();
+    expert_budget_ = ebudget;
+    expert_dev_ = tp_current_cuda_device();
+    if (ebudget > 0) {
+      std::size_t free_b = 0;
+      std::size_t total_b = 0;
+      if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b > 0 &&
+          ebudget > total_b) {
+        throw Error(Error::Code::InvalidArgument,
+                    "gpu_model tp: expert cache budget exceeds device memory: need=" +
+                        std::to_string(ebudget >> 20) + " MB > device=" +
+                        std::to_string(total_b >> 20) + " MB");
+      }
+    }
+    TpExpertCache& ec = tp_expert_cache();
+    std::lock_guard<std::recursive_mutex> lk(ec.mu);
+    expert_epoch_ = ++ec.epoch;
+  }
+  expert_t0_info_ = gpu_tp_expert_cache_info();
 
   // M12-1：先由首个 full 层推导本 rank full-attn 本地布局（与 load_mixer 同规则），用于
   // StateCache 几何检查；多个 full 层布局不一致时禁缓存回退临时缓冲。
@@ -3495,6 +3885,26 @@ void TpFastForward::run() {
                  tpc_delta(ci.fallbacks, cache_t0_info_.fallbacks),
                  static_cast<double>(tpc_delta(ci.fallback_bytes, cache_t0_info_.fallback_bytes)) /
                      1048576.0);
+    {
+      const GpuTpExpertCacheInfo ei = gpu_tp_expert_cache_info();
+      const auto d = [](std::size_t a, std::size_t b) { return a >= b ? a - b : 0; };
+      std::fprintf(stderr,
+                   "[gpu-model-tp-expert] rank=%u hits=%zu misses=%zu bytes_saved=%.1f MB "
+                   "cache=%.1f MB cache_device=%.1f MB budget=%.1f MB entries=%zu "
+                   "evicted=%zu evicted_bytes=%.1f MB fallbacks=%zu fallback_bytes=%.1f MB\n",
+                   tp_.tp_rank(), d(ei.hits, expert_t0_info_.hits),
+                   d(ei.misses, expert_t0_info_.misses),
+                   static_cast<double>(d(ei.bytes_saved, expert_t0_info_.bytes_saved)) / 1048576.0,
+                   static_cast<double>(ei.entry_bytes) / 1048576.0,
+                   static_cast<double>(ei.slab_bytes) / 1048576.0,
+                   static_cast<double>(ei.budget_bytes) / 1048576.0, ei.entry_count,
+                   d(ei.evictions, expert_t0_info_.evictions),
+                   static_cast<double>(d(ei.evicted_bytes, expert_t0_info_.evicted_bytes)) /
+                       1048576.0,
+                   d(ei.fallbacks, expert_t0_info_.fallbacks),
+                   static_cast<double>(d(ei.fallback_bytes, expert_t0_info_.fallback_bytes)) /
+                       1048576.0);
+    }
     if (ple_on_) {
       const pt10::ple::gpu::PleGpuStagingStats pst = pt10::ple::gpu::ple_gpu_staging_stats();
       std::fprintf(stderr,
@@ -3554,6 +3964,36 @@ GpuTpWeightCacheInfo gpu_tp_weight_cache_info() {
 
 void gpu_tp_weight_cache_reset_stats() {
   TpWeightCache& c = tp_weight_cache();
+  std::lock_guard<std::recursive_mutex> lk(c.mu);
+  c.hits = 0;
+  c.misses = 0;
+  c.bytes_saved = 0;
+  c.evictions = 0;
+  c.evicted_bytes = 0;
+  c.fallbacks = 0;
+  c.fallback_bytes = 0;
+}
+
+GpuTpExpertCacheInfo gpu_tp_expert_cache_info() {
+  TpExpertCache& c = tp_expert_cache();
+  std::lock_guard<std::recursive_mutex> lk(c.mu);
+  GpuTpExpertCacheInfo info;
+  info.hits = static_cast<std::size_t>(c.hits);
+  info.misses = static_cast<std::size_t>(c.misses);
+  info.bytes_saved = static_cast<std::size_t>(c.bytes_saved);
+  info.evictions = static_cast<std::size_t>(c.evictions);
+  info.evicted_bytes = static_cast<std::size_t>(c.evicted_bytes);
+  info.fallbacks = static_cast<std::size_t>(c.fallbacks);
+  info.fallback_bytes = static_cast<std::size_t>(c.fallback_bytes);
+  info.entry_bytes = c.entry_bytes;
+  info.slab_bytes = c.slab_bytes;
+  info.budget_bytes = tp_expert_cache_budget_bytes();
+  info.entry_count = c.lru.size();
+  return info;
+}
+
+void gpu_tp_expert_cache_reset_stats() {
+  TpExpertCache& c = tp_expert_cache();
   std::lock_guard<std::recursive_mutex> lk(c.mu);
   c.hits = 0;
   c.misses = 0;

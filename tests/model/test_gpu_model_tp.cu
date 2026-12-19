@@ -1308,6 +1308,178 @@ int run_worker(int rank, int nranks, const std::string& key) {
     std::fflush(stdout);
   }
 
+  // ---- M12-2：TP 路由专家切片 VRAM 缓存（PT10_GPU_TP_EXPERT_CACHE_MB） ----
+  {
+    env_guard.unset("PT10_GPU_PLE");
+    EnvGuardTp eenv;
+    eenv.save("PT10_GPU_TP_EXPERT_CACHE_MB");
+    eenv.save("PT10_GPU_TP_CACHE_MB");
+    eenv.set("PT10_GPU_TP_CACHE_MB", "4096");  // 层权重缓存大预算，隔离专家缓存统计
+    SyntheticWeights ew(71, p, *adapter);
+    const std::vector<int> ets = {1, 2, 3};
+
+    // (a) 禁用（未设）参考：无条目/无命中，预算 0。
+    eenv.unset("PT10_GPU_TP_EXPERT_CACHE_MB");
+    gpu_tp_expert_cache_reset_stats();
+    std::vector<float> h_off, l_off;
+    {
+      GpuModelState st = make_state(p, g);
+      gpu_forward_hc_tp(g, p, ew, ets, st, &h_off, &l_off, pv, *rt);
+    }
+    const GpuTpExpertCacheInfo eoff = gpu_tp_expert_cache_info();
+    std::printf("[rank %d] TP-expert-cache disabled: budget=%zu hits=%zu misses=%zu entries=%zu\n",
+                rank, eoff.budget_bytes, eoff.hits, eoff.misses, eoff.entry_count);
+    CHECK(eoff.budget_bytes == 0 && eoff.hits == 0 && eoff.entry_bytes == 0 &&
+              eoff.slab_bytes == 0 && eoff.entry_count == 0 && eoff.misses == 0,
+          "TP expert cache disabled stats: budget=%zu hits=%zu entries=%zu", eoff.budget_bytes,
+          eoff.hits, eoff.entry_count);
+
+    // (b) 开启 4096 MiB：首调 miss 无 hit；次调同权重/同 token/新 state → 全命中且与禁用逐位同值。
+    eenv.set("PT10_GPU_TP_EXPERT_CACHE_MB", "4096");
+    gpu_tp_expert_cache_reset_stats();
+    std::vector<float> h1, l1, h2, l2;
+    {
+      GpuModelState st = make_state(p, g);
+      gpu_forward_hc_tp(g, p, ew, ets, st, &h1, &l1, pv, *rt);
+    }
+    const GpuTpExpertCacheInfo e1 = gpu_tp_expert_cache_info();
+    {
+      GpuModelState st = make_state(p, g);
+      gpu_forward_hc_tp(g, p, ew, ets, st, &h2, &l2, pv, *rt);
+    }
+    const GpuTpExpertCacheInfo e2 = gpu_tp_expert_cache_info();
+    const double e_l1 = max_abs_diff_tp(l1, l_off);
+    const double e_h1 = max_abs_diff_tp(h1, h_off);
+    const double e_l2 = max_abs_diff_tp(l2, l_off);
+    const double e_h2 = max_abs_diff_tp(h2, h_off);
+    std::printf("[rank %d] TP-expert-cache warm: 1st(misses=%zu hits=%zu entries=%zu bytes=%zu "
+                "slab=%zu budget=%zu) 2nd(hits_add=%zu misses_add=%zu saved_add=%.3f MB "
+                "evict_add=%zu fb_add=%zu) diff1 logits=%.3e hidden=%.3e diff2 logits=%.3e "
+                "hidden=%.3e\n",
+                rank, e1.misses, e1.hits, e1.entry_count, e1.entry_bytes, e1.slab_bytes,
+                e1.budget_bytes, e2.hits - e1.hits, e2.misses - e1.misses,
+                static_cast<double>(e2.bytes_saved - e1.bytes_saved) / 1048576.0,
+                e2.evictions - e1.evictions, e2.fallbacks - e1.fallbacks, e_l1, e_h1, e_l2, e_h2);
+    CHECK(e1.budget_bytes == (4096ull << 20), "TP expert cache budget=%zu", e1.budget_bytes);
+    CHECK(e1.hits == 0 && e1.misses > 0 && e1.entry_count > 0 && e1.entry_bytes > 0,
+          "TP expert cache first call: hits=%zu misses=%zu entries=%zu", e1.hits, e1.misses,
+          e1.entry_count);
+    CHECK(e1.evictions == 0 && e1.fallbacks == 0,
+          "TP expert cache first call evict=%zu fb=%zu", e1.evictions, e1.fallbacks);
+    CHECK(e2.hits > e1.hits && e2.misses == e1.misses,
+          "TP expert cache second call: hits %zu->%zu misses %zu->%zu", e1.hits, e2.hits,
+          e1.misses, e2.misses);
+    CHECK(e2.bytes_saved > e1.bytes_saved && e2.evictions == 0 && e2.fallbacks == 0,
+          "TP expert cache second call: saved=%zu evict=%zu fb=%zu",
+          static_cast<size_t>(e2.bytes_saved - e1.bytes_saved), e2.evictions, e2.fallbacks);
+    CHECK(e2.slab_bytes >= e2.entry_bytes && e2.slab_bytes <= e2.budget_bytes,
+          "TP expert cache slab=%zu entry=%zu budget=%zu", e2.slab_bytes, e2.entry_bytes,
+          e2.budget_bytes);
+    CHECK(e_l1 <= 1e-6 && e_h1 <= 1e-6 && e_l2 <= 1e-6 && e_h2 <= 1e-6,
+          "TP expert cache diverge: 1st l=%.3e h=%.3e 2nd l=%.3e h=%.3e", e_l1, e_h1, e_l2,
+          e_h2);
+
+    // (c) 小预算驱逐：0.005 MiB 下换表 ew2 → 驱逐旧条目，slab<=budget，数值与禁用一致。
+    eenv.set("PT10_GPU_TP_EXPERT_CACHE_MB", "0.005");
+    gpu_tp_expert_cache_reset_stats();
+    SyntheticWeights ew2(73, p, *adapter);
+    std::vector<float> hs, ls;
+    {
+      GpuModelState st = make_state(p, g);
+      gpu_forward_hc_tp(g, p, ew2, ets, st, &hs, &ls, pv, *rt);
+    }
+    const GpuTpExpertCacheInfo es = gpu_tp_expert_cache_info();
+    eenv.unset("PT10_GPU_TP_EXPERT_CACHE_MB");
+    std::vector<float> hsr, lsr;
+    {
+      GpuModelState st = make_state(p, g);
+      gpu_forward_hc_tp(g, p, ew2, ets, st, &hsr, &lsr, pv, *rt);
+    }
+    const double es_l = max_abs_diff_tp(ls, lsr);
+    const double es_h = max_abs_diff_tp(hs, hsr);
+    std::printf("[rank %d] TP-expert-cache evict(0.005MiB): evicted=%zu evicted_bytes=%zu "
+                "fallbacks=%zu hits=%zu entries=%zu slab=%zu budget=%zu diff logits=%.3e "
+                "hidden=%.3e\n",
+                rank, es.evictions, es.evicted_bytes, es.fallbacks, es.hits, es.entry_count,
+                es.slab_bytes, es.budget_bytes, es_l, es_h);
+    CHECK(es.evictions > 0 && es.evicted_bytes > 0,
+          "TP expert cache small budget did not evict: evictions=%zu", es.evictions);
+    CHECK(es.slab_bytes <= es.budget_bytes && es.slab_bytes > 0,
+          "TP expert cache small budget slab=%zu budget=%zu", es.slab_bytes, es.budget_bytes);
+    CHECK(es_l <= 1e-6 && es_h <= 1e-6,
+          "TP expert cache eviction diverge: logits=%.3e hidden=%.3e", es_l, es_h);
+
+    // (d) 外部修改专家权重内容：摘要变化 → 相应切片 miss 重传，输出与禁用一致。
+    eenv.set("PT10_GPU_TP_EXPERT_CACHE_MB", "4096");
+    EditableSyntheticWeightsTp ew3(79, p, *adapter);
+    gpu_tp_expert_cache_reset_stats();
+    std::vector<float> h3a, l3a;
+    {
+      GpuModelState st = make_state(p, g);
+      gpu_forward_hc_tp(g, p, ew3, ets, st, &h3a, &l3a, pv, *rt);
+    }
+    const GpuTpExpertCacheInfo e3a = gpu_tp_expert_cache_info();
+    std::uint32_t mod_layer = g.n_layers;
+    for (std::uint32_t l = 0; l < g.n_layers; ++l) {
+      if (g.layer_moe[l]) { mod_layer = l; break; }
+    }
+    CHECK(mod_layer < g.n_layers, "TP expert cache: no MoE layer in synthetic geom");
+    if (mod_layer < g.n_layers) {
+      const std::string ename =
+          adapter->tensor_name(p, mod_layer, arch::TensorRole::MoeExpGateUp);
+      Matrix* em = ew3.mutable_find(ename);
+      CHECK(em != nullptr && !em->data.empty(), "TP expert cache edit target missing: %s",
+            ename.c_str());
+      if (em != nullptr && !em->data.empty()) {
+        const std::uint64_t rpe = p.moe.intermediate;
+        for (std::uint64_t e = 0; e < p.moe.n_experts; ++e) {
+          const std::size_t idx = static_cast<std::size_t>(e * rpe) *
+                                  static_cast<std::size_t>(em->cols);
+          if (idx < em->data.size()) em->data[idx] += 0.5f;
+        }
+      }
+      std::vector<float> h3b, l3b;
+      {
+        GpuModelState st = make_state(p, g);
+        gpu_forward_hc_tp(g, p, ew3, ets, st, &h3b, &l3b, pv, *rt);
+      }
+      const GpuTpExpertCacheInfo e3b = gpu_tp_expert_cache_info();
+      eenv.unset("PT10_GPU_TP_EXPERT_CACHE_MB");
+      std::vector<float> h3r, l3r;
+      {
+        GpuModelState st = make_state(p, g);
+        gpu_forward_hc_tp(g, p, ew3, ets, st, &h3r, &l3r, pv, *rt);
+      }
+      const double e3_l = max_abs_diff_tp(l3b, l3r);
+      const double e3_h = max_abs_diff_tp(h3b, h3r);
+      std::printf("[rank %d] TP-expert-cache content-edit: 1st misses=%zu 2nd misses_add=%zu "
+                  "hits_add=%zu saved_add=%.3f MB diff logits=%.3e hidden=%.3e\n",
+                  rank, e3a.misses, e3b.misses - e3a.misses, e3b.hits - e3a.hits,
+                  static_cast<double>(e3b.bytes_saved - e3a.bytes_saved) / 1048576.0, e3_l,
+                  e3_h);
+      CHECK(e3b.misses > e3a.misses && e3b.hits > e3a.hits,
+            "TP expert cache edit did not miss: misses %zu->%zu hits %zu->%zu", e3a.misses,
+            e3b.misses, e3a.hits, e3b.hits);
+      CHECK(e3_l <= 1e-6 && e3_h <= 1e-6,
+            "TP expert cache edited weights diverge: logits=%.3e hidden=%.3e", e3_l, e3_h);
+    }
+
+    // (e) 守卫：预算 > 设备总显存 → 明确异常（不进入任何集合通信）。
+    eenv.set("PT10_GPU_TP_EXPERT_CACHE_MB", "1000000");
+    bool guard_threw = false;
+    try {
+      GpuModelState st = make_state(p, g);
+      std::vector<float> hg, lg;
+      gpu_forward_hc_tp(g, p, ew, ets, st, &hg, &lg, pv, *rt);
+    } catch (const std::exception& ex) {
+      guard_threw = std::string(ex.what()).find("expert cache budget") != std::string::npos;
+    }
+    std::printf("[rank %d] TP-expert-cache guard(1000000MiB): threw=%d\n", rank,
+                guard_threw ? 1 : 0);
+    CHECK(guard_threw, "TP expert cache budget guard did not throw");
+    std::fflush(stdout);
+  }
+
   // ---- M8-3：TP 路径 MoE 预填批处理（PT10_GPU_MOE_BATCH） ----
   // 合成几何 hidden=32、4 层（2 FullAttn + 2 GDN，均 MoE），10 token 强制/自动跨阈值：
   //   旧路径 rounds：emb 10 + attn 2×10=20 + MoE 4×10=40 + lm 1 = 71

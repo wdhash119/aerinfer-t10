@@ -71,4 +71,24 @@ struct GpuTpWeightCacheInfo {
 GpuTpWeightCacheInfo gpu_tp_weight_cache_info();
 void gpu_tp_weight_cache_reset_stats();
 
+/// M12-2（T-20）TP 路由专家切片跨调用 VRAM 缓存只读统计/容量快照。预算由
+/// PT10_GPU_TP_EXPERT_CACHE_MB（MiB；未设/0=禁用，走旧逐层 lpool 上传）控制。
+/// bytes_saved/fallback_bytes 为 host 源字节；计数为进程累计值，reset 只清计数不清条目。
+struct GpuTpExpertCacheInfo {
+  std::size_t hits = 0;
+  std::size_t misses = 0;
+  std::size_t bytes_saved = 0;
+  std::size_t evictions = 0;
+  std::size_t evicted_bytes = 0;
+  std::size_t fallbacks = 0;
+  std::size_t fallback_bytes = 0;
+  std::size_t entry_bytes = 0;
+  std::size_t slab_bytes = 0;
+  std::size_t budget_bytes = 0;
+  std::size_t entry_count = 0;
+};
+
+GpuTpExpertCacheInfo gpu_tp_expert_cache_info();
+void gpu_tp_expert_cache_reset_stats();
+
 }  // namespace pt10::model
