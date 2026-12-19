@@ -60,11 +60,13 @@
 #include <unordered_map>
 #include <vector>
 
+#include "full_attn_batch.hpp"
 #include "geom.hpp"
 #include "gpu_glue.hpp"
 #include "gpu_model.hpp"
 #include "gpu_ops.hpp"
 #include "gpu_ple.hpp"
+#include "gpu_prefill_batch.hpp"
 #include "kernels.hpp"
 #include "pt10/arch.hpp"
 #include "pt10/device.hpp"
@@ -593,6 +595,353 @@ __global__ void expand_kv_map_kernel(const float* __restrict__ src, float* __res
 }
 
 // ---------------------------------------------------------------------------
+// M12-1：TP 跨调用 GPU 状态缓存（与单卡 M11-1 StateCache 同设计，按 TP 本地切片布局）。
+//   默认 sync：设备缓存加速（命中免历史上传，写回仅提交新位置）；host GpuModelState 仍在
+//   每次成功后完整可见（与旧路径语义一致）。
+//   PT10_GPU_STATE_RESIDENT=1：设备缓存为权威、跳过 host memcmp 校验与 D2H/shadow 写回，
+//   host st_ 暂留旧 position（resident_host_pos）；切回 sync/换 owner/position 跳变/设备变化时
+//   惰性物化回 host 或丢弃，失败不提交。
+//   TP 特有：同时持久化 GQA 展开后的 rep_keys/rep_values（仅新位置扩展，免每调用重展历史）。
+// ---------------------------------------------------------------------------
+constexpr std::size_t kTpStateCacheBudgetBytes = 768ull << 20;
+
+struct TpStateLayerDev {
+  float* conv = nullptr;        ///< [(K-1)*conv_ch]
+  float* ssm = nullptr;         ///< [v_heads, hd_v, hd_k]
+  float* keys = nullptr;        ///< [cap_pos, kv_local_dim]
+  float* values = nullptr;      ///< [cap_pos, kv_local_dim]
+  float* rep_keys = nullptr;    ///< [cap_pos, heads_local * head_dim]
+  float* rep_values = nullptr;  ///< [cap_pos, heads_local * head_dim]
+  float* indexer = nullptr;     ///< [cap_pos, idx_dim]（g_.indexer 时）
+};
+
+struct TpStateCache {
+  int device = -1;
+  std::uint64_t geom_hash = 0;
+  bool valid = false;
+  std::uint32_t n_layers = 0;
+  std::uint32_t cached_position = 0;
+  std::uint32_t cap_pos = 0;
+  std::uint32_t kv_local_dim = 0;
+  std::uint32_t rep_dim = 0;   ///< heads_local * head_dim
+  std::uint32_t idx_dim = 0;
+  std::uint32_t conv_n = 0;
+  std::uint32_t ssm_n = 0;
+  bool indexer = false;
+  bool plan_known = false;     ///< 至少一个 full 层已登记布局
+  std::uint32_t plan_heads_local = 0;
+  std::uint32_t plan_kv_heads_local = 0;
+  std::uint32_t plan_q_head_base = 0;
+  std::uint32_t plan_kv_head_base = 0;
+  std::uint32_t plan_gqa = 0;
+  std::vector<bool> layer_full;
+  std::vector<TpStateLayerDev> layers;
+  // host 状态影子（校验外部改写 + 增量提交）
+  std::vector<std::vector<float>> sh_conv, sh_ssm, sh_keys, sh_values, sh_idx;
+  std::size_t device_bytes = 0;
+  std::uint64_t hits = 0, misses = 0;
+  bool resident_owned = false;
+  const GpuModelState* resident_owner = nullptr;
+  std::uint32_t resident_host_pos = 0;
+};
+
+inline TpStateCache& tp_state_cache() {
+  static TpStateCache* c = new TpStateCache();
+  return *c;
+}
+
+inline void tp_state_cache_free_buffers(TpStateCache& c, int cur_dev) {
+  const int old = c.device;
+  bool switched = false;
+  if (old >= 0 && cur_dev >= 0 && old != cur_dev) {
+    cudaSetDevice(old);
+    switched = true;
+  }
+  for (auto& l : c.layers) {
+    if (l.conv != nullptr) cudaFree(l.conv);
+    if (l.ssm != nullptr) cudaFree(l.ssm);
+    if (l.keys != nullptr) cudaFree(l.keys);
+    if (l.values != nullptr) cudaFree(l.values);
+    if (l.rep_keys != nullptr) cudaFree(l.rep_keys);
+    if (l.rep_values != nullptr) cudaFree(l.rep_values);
+    if (l.indexer != nullptr) cudaFree(l.indexer);
+  }
+  if (switched) cudaSetDevice(cur_dev);
+  c.layers.clear();
+  c.sh_conv.clear();
+  c.sh_ssm.clear();
+  c.sh_keys.clear();
+  c.sh_values.clear();
+  c.sh_idx.clear();
+  c.layer_full.clear();
+  c.device_bytes = 0;
+  c.cap_pos = 0;
+  c.valid = false;
+  c.plan_known = false;
+  c.resident_owned = false;
+  c.resident_owner = nullptr;
+  c.resident_host_pos = 0;
+}
+
+inline void tp_state_cache_sync_device(TpStateCache& c, int dev) {
+  if (c.device != dev) {
+    tp_state_cache_free_buffers(c, dev);
+    c.device = dev;
+    c.n_layers = 0;
+    c.geom_hash = 0;
+    c.cached_position = 0;
+    c.kv_local_dim = 0;
+    c.rep_dim = 0;
+    c.idx_dim = 0;
+    c.plan_known = false;
+  }
+}
+
+inline std::uint64_t tp_state_geom_hash(const GpuModelGeom& g) {
+  std::uint64_t h = 1469598103934665603ull;
+  auto mix = [&](std::uint64_t v) {
+    h ^= v;
+    h *= 1099511628211ull;
+  };
+  mix(g.n_layers);
+  mix(g.hidden);
+  mix(g.indexer ? 1u : 0u);
+  mix(g.idx_dim);
+  mix(g.conv_k);
+  mix(g.conv_ch);
+  mix(g.gdn_v_heads);
+  mix(g.gdn_hd_v);
+  mix(g.gdn_hd_k);
+  for (std::uint32_t l = 0; l < g.n_layers; ++l) mix(g.layer_full[l] ? 1u : 0u);
+  return h;
+}
+
+// host st_ 与 shadow 在 pos_base 处逐字节一致。
+inline bool tp_state_validate_state(const TpStateCache& sc, const GpuModelState& st,
+                                    std::uint32_t pos_base) {
+  if (st.full.size() != sc.n_layers || st.gdn.size() != sc.n_layers) return false;
+  if (sc.layer_full.size() != sc.n_layers || sc.layers.size() != sc.n_layers) return false;
+  for (std::uint32_t l = 0; l < sc.n_layers; ++l) {
+    if (sc.layer_full[l]) {
+      const std::size_t n = static_cast<std::size_t>(pos_base) * sc.kv_local_dim;
+      const GpuModelState::FullSlot& fs = st.full[l];
+      if (fs.keys.size() != n || fs.values.size() != n) return false;
+      if (sc.sh_keys[l].size() != n || sc.sh_values[l].size() != n) return false;
+      if (n > 0) {
+        if (std::memcmp(fs.keys.data(), sc.sh_keys[l].data(), n * sizeof(float)) != 0)
+          return false;
+        if (std::memcmp(fs.values.data(), sc.sh_values[l].data(), n * sizeof(float)) != 0)
+          return false;
+      }
+      if (sc.indexer) {
+        const std::size_t ni = static_cast<std::size_t>(pos_base) * sc.idx_dim;
+        if (fs.indexer_keys.size() != ni) return false;
+        if (sc.sh_idx[l].size() != ni) return false;
+        if (ni > 0 &&
+            std::memcmp(fs.indexer_keys.data(), sc.sh_idx[l].data(), ni * sizeof(float)) != 0)
+          return false;
+      }
+    } else {
+      const std::size_t nh = sc.conv_n;
+      const std::size_t ns = sc.ssm_n;
+      const GpuModelState::GdnSlot& gs = st.gdn[l];
+      if (gs.conv_hist.size() != nh || gs.ssm.size() != ns) return false;
+      if (sc.sh_conv[l].size() != nh || sc.sh_ssm[l].size() != ns) return false;
+      if (nh > 0 &&
+          std::memcmp(gs.conv_hist.data(), sc.sh_conv[l].data(), nh * sizeof(float)) != 0)
+        return false;
+      if (ns > 0 && std::memcmp(gs.ssm.data(), sc.sh_ssm[l].data(), ns * sizeof(float)) != 0)
+        return false;
+    }
+  }
+  return true;
+}
+
+// resident 基线核对：pos_base==0 时 host GDN 空向量等价于全零（与 prepare_state zero_fill 一致）。
+inline bool tp_state_baseline_matches(const TpStateCache& sc, const GpuModelState& st,
+                                      std::uint32_t pos_base) {
+  if (st.full.size() != sc.n_layers || st.gdn.size() != sc.n_layers) return false;
+  if (sc.layer_full.size() != sc.n_layers || sc.layers.size() != sc.n_layers) return false;
+  for (std::uint32_t l = 0; l < sc.n_layers; ++l) {
+    if (sc.layer_full[l]) {
+      const std::size_t n = static_cast<std::size_t>(pos_base) * sc.kv_local_dim;
+      const GpuModelState::FullSlot& fs = st.full[l];
+      if (fs.keys.size() != n || fs.values.size() != n) return false;
+      if (sc.sh_keys[l].size() != n || sc.sh_values[l].size() != n) return false;
+      if (n > 0) {
+        if (std::memcmp(fs.keys.data(), sc.sh_keys[l].data(), n * sizeof(float)) != 0)
+          return false;
+        if (std::memcmp(fs.values.data(), sc.sh_values[l].data(), n * sizeof(float)) != 0)
+          return false;
+      }
+      if (sc.indexer) {
+        const std::size_t ni = static_cast<std::size_t>(pos_base) * sc.idx_dim;
+        if (fs.indexer_keys.size() != ni) return false;
+        if (sc.sh_idx[l].size() != ni) return false;
+        if (ni > 0 &&
+            std::memcmp(fs.indexer_keys.data(), sc.sh_idx[l].data(), ni * sizeof(float)) != 0)
+          return false;
+      } else if (!fs.indexer_keys.empty()) {
+        return false;
+      }
+    } else {
+      const std::size_t nh = sc.conv_n;
+      const std::size_t ns = sc.ssm_n;
+      const GpuModelState::GdnSlot& gs = st.gdn[l];
+      if (sc.sh_conv[l].size() != nh || sc.sh_ssm[l].size() != ns) return false;
+      auto matches = [](const std::vector<float>& host, const std::vector<float>& sh,
+                        std::size_t n, bool allow_empty_zero) {
+        if (host.size() == n) {
+          return n == 0 || std::memcmp(host.data(), sh.data(), n * sizeof(float)) == 0;
+        }
+        if (!allow_empty_zero || !host.empty()) return false;
+        for (std::size_t i = 0; i < n; ++i) {
+          if (sh[i] != 0.0f) return false;
+        }
+        return true;
+      };
+      if (!matches(gs.conv_hist, sc.sh_conv[l], nh, pos_base == 0)) return false;
+      if (!matches(gs.ssm, sc.sh_ssm[l], ns, pos_base == 0)) return false;
+    }
+  }
+  return true;
+}
+
+// host 形状与 resident 基线一致（cheap，不做内容 memcmp）。
+inline bool tp_state_host_shape_ok(const TpStateCache& sc, const GpuModelState& st,
+                                   std::uint32_t host_pos) {
+  if (st.full.size() != sc.n_layers || st.gdn.size() != sc.n_layers) return false;
+  if (sc.layer_full.size() != sc.n_layers || sc.layers.size() != sc.n_layers) return false;
+  if (sc.sh_keys.size() != sc.n_layers || sc.sh_values.size() != sc.n_layers ||
+      sc.sh_idx.size() != sc.n_layers || sc.sh_conv.size() != sc.n_layers ||
+      sc.sh_ssm.size() != sc.n_layers)
+    return false;
+  for (std::uint32_t l = 0; l < sc.n_layers; ++l) {
+    if (sc.layer_full[l]) {
+      const std::size_t n = static_cast<std::size_t>(host_pos) * sc.kv_local_dim;
+      if (st.full[l].keys.size() != n || st.full[l].values.size() != n) return false;
+      if (sc.sh_keys[l].size() != n || sc.sh_values[l].size() != n) return false;
+      if (sc.indexer) {
+        const std::size_t ni = static_cast<std::size_t>(host_pos) * sc.idx_dim;
+        if (st.full[l].indexer_keys.size() != ni || sc.sh_idx[l].size() != ni) return false;
+      }
+    } else {
+      const std::size_t nh = sc.conv_n;
+      const std::size_t ns = sc.ssm_n;
+      if (sc.sh_conv[l].size() != nh || sc.sh_ssm[l].size() != ns) return false;
+      const bool conv_ok = st.gdn[l].conv_hist.size() == nh ||
+                           (host_pos == 0 && st.gdn[l].conv_hist.empty());
+      const bool ssm_ok =
+          st.gdn[l].ssm.size() == ns || (host_pos == 0 && st.gdn[l].ssm.empty());
+      if (!conv_ok || !ssm_ok) return false;
+    }
+  }
+  return true;
+}
+
+inline void tp_state_shadow_from_host(TpStateCache& sc, const GpuModelState& st) {
+  sc.sh_keys.assign(sc.n_layers, {});
+  sc.sh_values.assign(sc.n_layers, {});
+  sc.sh_idx.assign(sc.n_layers, {});
+  sc.sh_conv.assign(sc.n_layers, {});
+  sc.sh_ssm.assign(sc.n_layers, {});
+  for (std::uint32_t l = 0; l < sc.n_layers; ++l) {
+    if (sc.layer_full[l]) {
+      if (st.full.size() == sc.n_layers) {
+        sc.sh_keys[l] = st.full[l].keys;
+        sc.sh_values[l] = st.full[l].values;
+        if (sc.indexer) sc.sh_idx[l] = st.full[l].indexer_keys;
+      }
+    } else {
+      const std::size_t nh = sc.conv_n;
+      const std::size_t ns = sc.ssm_n;
+      if (st.gdn.size() == sc.n_layers && st.gdn[l].conv_hist.size() == nh) {
+        sc.sh_conv[l] = st.gdn[l].conv_hist;
+      } else {
+        sc.sh_conv[l].assign(nh, 0.0f);
+      }
+      if (st.gdn.size() == sc.n_layers && st.gdn[l].ssm.size() == ns) {
+        sc.sh_ssm[l] = st.gdn[l].ssm;
+      } else {
+        sc.sh_ssm[l].assign(ns, 0.0f);
+      }
+    }
+  }
+}
+
+// 惰性物化：device 权威状态 -> host GpuModelState（全量 D2H + shadow 同步 + position 更新）。
+inline void tp_state_materialize_host(TpStateCache& sc, GpuModelState& st) {
+  int prev_dev = -1;
+  (void)cudaGetDevice(&prev_dev);
+  const bool switched = sc.device >= 0 && prev_dev >= 0 && sc.device != prev_dev;
+  if (switched) (void)cudaSetDevice(sc.device);
+  const std::uint32_t pos = sc.cached_position;
+  st.full.resize(sc.n_layers);
+  st.gdn.resize(sc.n_layers);
+  for (std::uint32_t l = 0; l < sc.n_layers; ++l) {
+    const TpStateLayerDev& slot = sc.layers[l];
+    if (sc.layer_full[l]) {
+      const std::size_t n = static_cast<std::size_t>(pos) * sc.kv_local_dim;
+      GpuModelState::FullSlot& fs = st.full[l];
+      fs.keys.resize(n);
+      fs.values.resize(n);
+      if (n > 0) {
+        ck(cudaMemcpy(fs.keys.data(), slot.keys, n * sizeof(float),
+                      cudaMemcpyDeviceToHost),
+           "tp state materialize keys D2H");
+        ck(cudaMemcpy(fs.values.data(), slot.values, n * sizeof(float),
+                      cudaMemcpyDeviceToHost),
+           "tp state materialize values D2H");
+      }
+      if (sc.indexer) {
+        const std::size_t ni = static_cast<std::size_t>(pos) * sc.idx_dim;
+        fs.indexer_keys.resize(ni);
+        if (ni > 0) {
+          ck(cudaMemcpy(fs.indexer_keys.data(), slot.indexer, ni * sizeof(float),
+                        cudaMemcpyDeviceToHost),
+             "tp state materialize indexer D2H");
+        }
+        sc.sh_idx[l] = fs.indexer_keys;
+      } else {
+        fs.indexer_keys.clear();
+        sc.sh_idx[l].clear();
+      }
+      sc.sh_keys[l] = fs.keys;
+      sc.sh_values[l] = fs.values;
+    } else {
+      GpuModelState::GdnSlot& gs = st.gdn[l];
+      gs.conv_hist.resize(sc.conv_n);
+      gs.ssm.resize(sc.ssm_n);
+      if (sc.conv_n > 0) {
+        ck(cudaMemcpy(gs.conv_hist.data(), slot.conv, sc.conv_n * sizeof(float),
+                      cudaMemcpyDeviceToHost),
+           "tp state materialize conv D2H");
+      }
+      if (sc.ssm_n > 0) {
+        ck(cudaMemcpy(gs.ssm.data(), slot.ssm, sc.ssm_n * sizeof(float),
+                      cudaMemcpyDeviceToHost),
+           "tp state materialize ssm D2H");
+      }
+      sc.sh_conv[l] = gs.conv_hist;
+      sc.sh_ssm[l] = gs.ssm;
+    }
+  }
+  st.position = pos;
+  sc.resident_owned = false;
+  sc.resident_owner = nullptr;
+  if (switched) (void)cudaSetDevice(prev_dev);
+}
+
+inline void tp_state_cache_invalidate() {
+  TpStateCache& sc = tp_state_cache();
+  sc.valid = false;
+  sc.cached_position = 0;
+  sc.resident_owned = false;
+  sc.resident_owner = nullptr;
+  sc.resident_host_pos = 0;
+}
+
+// ---------------------------------------------------------------------------
 // 层内权重/状态/缓冲结构
 // ---------------------------------------------------------------------------
 struct GdnW {
@@ -772,13 +1121,28 @@ class TpFastForward {
   void run_layer(std::uint32_t l);
   void load_mixer(std::uint32_t l, bool full, const std::string& prefix);
   void load_moe(std::uint32_t l);
+  struct FullLayout {
+    std::uint32_t heads_local = 0;
+    std::uint32_t q_head_base = 0;
+    std::uint32_t kv_heads_local = 0;
+    std::uint32_t kv_head_base = 0;
+    std::uint32_t gqa = 1;
+    std::uint64_t kv_local_dim = 0;
+    bool valid = false;
+  };
+  FullLayout compute_full_layout(std::uint32_t l);
+  void state_cache_prepare(std::uint32_t max_pos, int dev, const FullLayout& layout);
+  void state_cache_commit();
   void prepare_state(std::uint32_t l, bool full);
   void writeback_state(std::uint32_t l, bool full);
   void launch_expand_kv(FullW& w, std::uint32_t p_begin, std::uint32_t p_count);
   void gdn_step(const float* xn, float* out);
+  void gdn_batch_step(const float* Xb, float* out_b);
   void full_attn_step(std::uint32_t pos, const float* xn, float* out);
+  void full_attn_batch_step(const float* Xb, float* out_b);
   void moe_step(const float* xn, float* out);
   void moe_batch_step(const float* Xb, float* out_b);
+  void ensure_batch_buffers();
   void allreduce_batch(float* buf, std::size_t n_floats);
   void slice_gemv_multi(const RawExps& r, const void* dslice, const float* x, std::int64_t m,
                         float* y) const;
@@ -843,6 +1207,25 @@ class TpFastForward {
   std::size_t moe_batch_tokens_ = 0;
   std::size_t lpool_peak_ = 0;
   std::size_t ppool_bytes_ = 0;
+  // M12-1：TP 状态缓存标志/统计。
+  bool use_state_cache_ = false;
+  bool state_cache_hit_ = false;
+  bool state_cache_resident_ = false;
+  std::size_t state_upload_bytes_ = 0;
+  std::size_t state_writeback_bytes_ = 0;
+  std::size_t state_cache_saved_bytes_ = 0;
+  FullLayout full_layout_;
+  // M12-1：预填批处理缓冲（ppool，整次前向复用）。
+  bool batch_ready_ = false;
+  float** stacks_dev_ = nullptr;
+  float* b_mixed_ = nullptr;
+  float* b_mixer_out_ = nullptr;
+  float* b_inject_a_ = nullptr;
+  float* b_xb_ = nullptr;
+  float* b_inject_f_ = nullptr;
+  float* b_out_ = nullptr;
+  float* b_xn_ = nullptr;
+  float* b_lo_ = nullptr;
   std::uint64_t rounds_start_ = 0;
   std::uint64_t bytes_start_ = 0;
   // M7-3：TP 权重缓存 pin / epoch / 调用前计数快照。
@@ -1328,8 +1711,8 @@ void TpFastForward::init_embedding() {
   }
 
   void* row_raw = ppool_.alloc(rb, "tp_emb_row_raw");
-  float* partial = palloc(hidden, "tp_emb_partial");
-  for (std::size_t t = 0; t < tokens_.size(); ++t) {
+  const std::size_t ntok = tokens_.size();
+  auto fill_row = [&](std::size_t t, float* dst) {
     const int token = tokens_[t];
     if (token < 0 || static_cast<std::uint64_t>(token) >= g_.vocab) {
       throw Error(Error::Code::InvalidArgument, "gpu_model tp: token id out of vocab");
@@ -1338,28 +1721,42 @@ void TpFastForward::init_embedding() {
     if (utok >= emb_rb && utok < emb_re) {
       const void* src_row = static_cast<const std::uint8_t*>(h.data) + utok * rb;
       if (h.dtype == DType::F32) {
-        h2d(partial, src_row, hidden * sizeof(float), "tp emb row H2D");
+        h2d(dst, src_row, hidden * sizeof(float), "tp emb row H2D");
       } else if (h.dtype == DType::F16 || h.dtype == DType::BF16) {
         h2d(row_raw, src_row, rb, "tp emb row H2D");
         if (h.dtype == DType::BF16) {
-          glue::cast_bf16_to_f32(static_cast<const std::uint16_t*>(row_raw), partial, hidden,
+          glue::cast_bf16_to_f32(static_cast<const std::uint16_t*>(row_raw), dst, hidden,
                                  nullptr);
         } else {
-          glue::cast_f16_to_f32(static_cast<const std::uint16_t*>(row_raw), partial, hidden,
-                                nullptr);
+          glue::cast_f16_to_f32(static_cast<const std::uint16_t*>(row_raw), dst, hidden, nullptr);
         }
       } else {
         h2d(row_raw, src_row, rb, "tp emb row H2D");
-        kernels::dequant_row(row_raw, h.dtype, static_cast<std::int64_t>(hidden), partial,
-                             nullptr);
+        kernels::dequant_row(row_raw, h.dtype, static_cast<std::int64_t>(hidden), dst, nullptr);
       }
     } else {
-      glue::zero_fill(partial, hidden);
+      glue::zero_fill(dst, hidden);
     }
-    if (emb_split) {
-      parallel::tp_allreduce_sum(rt_, partial, hidden);
+  };
+  // M12-1：批量路径下 VocabSplit/RowSplit embedding 的每 token allreduce 合并为整块一次
+  // allreduce_batch（逐元素固定 rank 升序求和，与逐 token 逐位一致）；短序列/关闭时走旧路径。
+  const bool batch_emb = moe_batch_enabled_ && emb_split && ntok > 1;
+  if (batch_emb) {
+    float* emb_b = palloc(ntok * hidden, "tp_emb_partial_batch");
+    for (std::size_t t = 0; t < ntok; ++t) fill_row(t, emb_b + t * hidden);
+    allreduce_batch(emb_b, ntok * hidden);
+    for (std::size_t t = 0; t < ntok; ++t) {
+      glue::broadcast_row(emb_b + t * hidden, stacks_[t], g_.hc_streams, hidden, nullptr);
     }
-    glue::broadcast_row(partial, stacks_[t], g_.hc_streams, hidden, nullptr);
+  } else {
+    float* partial = palloc(hidden, "tp_emb_partial");
+    for (std::size_t t = 0; t < ntok; ++t) {
+      fill_row(t, partial);
+      if (emb_split) {
+        parallel::tp_allreduce_sum(rt_, partial, hidden);
+      }
+      glue::broadcast_row(partial, stacks_[t], g_.hc_streams, hidden, nullptr);
+    }
   }
 }
 
@@ -1511,14 +1908,14 @@ void TpFastForward::load_mixer(std::uint32_t l, bool full, const std::string& pr
     w.attn_out = lalloc(q_dim_local, "tp_full_attn_out");
     w.y = lalloc(q_dim_local, "tp_full_y");
     const std::size_t kv_elems = static_cast<std::size_t>(w.kv_heads_local) * hd;
-    const std::size_t rep_elems = static_cast<std::size_t>(w.heads_local) * hd;
-    w.kv_keys = lalloc(static_cast<std::size_t>(max_pos_) * kv_elems, "tp_kv_keys");
-    w.kv_values = lalloc(static_cast<std::size_t>(max_pos_) * kv_elems, "tp_kv_values");
-    w.rep_keys = lalloc(static_cast<std::size_t>(max_pos_) * rep_elems, "tp_rep_keys");
-    w.rep_values = lalloc(static_cast<std::size_t>(max_pos_) * rep_elems, "tp_rep_values");
     if (w.kv_local_dim != kv_elems) {
       throw Error(Error::Code::Internal, "gpu_model tp: kv_local_dim mismatch");
     }
+    // M12-1：KV/rep 设备状态由 prepare_state 从 TpStateCache（或回退临时缓冲）挂接。
+    w.kv_keys = nullptr;
+    w.kv_values = nullptr;
+    w.rep_keys = nullptr;
+    w.rep_values = nullptr;
     if (g_.indexer) {
       w.idx_q_buf = lalloc(static_cast<std::size_t>(g_.idx_heads) * g_.idx_dim, "tp_full_idx_q");
       const std::uint32_t compress = g_.idx_compress > 0 ? g_.idx_compress : 1;
@@ -1530,9 +1927,6 @@ void TpFastForward::load_mixer(std::uint32_t l, bool full, const std::string& pr
           lpool_.alloc(sizeof(std::int64_t), "tp_full_qsa_count"));
       w.pos_mask =
           static_cast<unsigned char*>(lpool_.alloc(max_pos_, "tp_full_pos_mask"));
-      w.h_picked.assign(w.qsa_nblocks_max, 0);
-      w.h_count.assign(1, 0);
-      w.h_mask.assign(max_pos_, 0);
     }
   } else {
     GdnW& w = gdn_;
@@ -1675,67 +2069,544 @@ void TpFastForward::launch_expand_kv(FullW& w, std::uint32_t p_begin, std::uint3
   ck(cudaGetLastError(), "tp expand values launch");
 }
 
+TpFastForward::FullLayout TpFastForward::compute_full_layout(std::uint32_t l) {
+  FullLayout pl;
+  if (!g_.layer_full[l]) return pl;
+  const std::uint64_t q_dim = g_.q_dim;
+  const std::uint64_t kv_dim = g_.kv_dim;
+  const std::uint32_t hd = g_.head_dim;
+  if (g_.n_heads == 0 || g_.n_kv_heads == 0 || hd == 0) {
+    throw Error(Error::Code::Contract, "gpu_model tp: bad attention geometry");
+  }
+  const std::uint32_t gqa = g_.n_heads / g_.n_kv_heads;
+  if (gqa == 0) throw Error(Error::Code::Contract, "gpu_model tp: gqa == 0");
+  pl.gqa = gqa;
+  // attn_q: RowSplit（本地 head）或 Replicated 回落
+  const std::string qname = adapter_->tensor_name(p_, l, arch::TensorRole::AttnQ);
+  HostFull hq;
+  if (!host_full(qname, hq)) {
+    throw Error(Error::Code::Contract, "gpu_model tp: missing weight attn_q.weight", qname);
+  }
+  if (hq.cols != g_.hidden || hq.rows != 2 * q_dim) {
+    throw Error(Error::Code::Contract, "gpu_model tp: weight shape mismatch attn_q.weight", qname);
+  }
+  const parallel::TpWeightView qv = tp_.view(qname, hq.cols, hq.rows);
+  if (!qv.owned) {
+    throw Error(Error::Code::Contract, "gpu_model tp: weight not owned by this rank attn_q.weight",
+                qname);
+  }
+  if (qv.mode != parallel::TpShardMode::RowSplit &&
+      qv.mode != parallel::TpShardMode::Replicated) {
+    throw Error(Error::Code::Contract, "gpu_model tp: attn_q unexpected shard mode",
+                parallel::to_string(qv.mode));
+  }
+  const std::uint64_t q_rb = qv.mode == parallel::TpShardMode::RowSplit ? qv.rows_begin : 0;
+  const std::uint64_t q_re =
+      qv.mode == parallel::TpShardMode::RowSplit ? qv.rows_end : 2 * q_dim;
+  if (q_rb % (2ull * hd) != 0 || (q_re - q_rb) % (2ull * hd) != 0) {
+    throw Error(Error::Code::Contract, "gpu_model tp: attn_q rows not head aligned");
+  }
+  pl.heads_local = static_cast<std::uint32_t>((q_re - q_rb) / (2 * hd));
+  pl.q_head_base = static_cast<std::uint32_t>(q_rb / (2 * hd));
+  if (pl.heads_local == 0) {
+    throw Error(Error::Code::Contract, "gpu_model tp: zero local heads");
+  }
+  // attn_k / attn_v
+  const std::string kname = adapter_->tensor_name(p_, l, arch::TensorRole::AttnK);
+  const std::string vname = adapter_->tensor_name(p_, l, arch::TensorRole::AttnV);
+  HostFull hk, hv;
+  if (!host_full(kname, hk)) {
+    throw Error(Error::Code::Contract, "gpu_model tp: missing weight attn_k.weight", kname);
+  }
+  if (hk.cols != g_.hidden || hk.rows != kv_dim) {
+    throw Error(Error::Code::Contract, "gpu_model tp: weight shape mismatch attn_k.weight", kname);
+  }
+  if (!host_full(vname, hv)) {
+    throw Error(Error::Code::Contract, "gpu_model tp: missing weight attn_v.weight", vname);
+  }
+  if (hv.cols != g_.hidden || hv.rows != kv_dim) {
+    throw Error(Error::Code::Contract, "gpu_model tp: weight shape mismatch attn_v.weight", vname);
+  }
+  const parallel::TpWeightView kv_v = tp_.view(kname, hk.cols, hk.rows);
+  const parallel::TpWeightView vv = tp_.view(vname, hv.cols, hv.rows);
+  if (!kv_v.owned || !vv.owned) {
+    throw Error(Error::Code::Contract,
+                "gpu_model tp: weight not owned by this rank attn_k/v.weight", kname);
+  }
+  if (kv_v.mode != parallel::TpShardMode::RowSplit &&
+      kv_v.mode != parallel::TpShardMode::Replicated) {
+    throw Error(Error::Code::Contract, "gpu_model tp: attn_k unexpected shard mode",
+                parallel::to_string(kv_v.mode));
+  }
+  if (vv.mode != parallel::TpShardMode::RowSplit &&
+      vv.mode != parallel::TpShardMode::Replicated) {
+    throw Error(Error::Code::Contract, "gpu_model tp: attn_v unexpected shard mode",
+                parallel::to_string(vv.mode));
+  }
+  const bool k_split = kv_v.mode == parallel::TpShardMode::RowSplit;
+  const std::uint64_t kv_rb = k_split ? kv_v.rows_begin : 0;
+  const std::uint64_t kv_re = k_split ? kv_v.rows_end : kv_dim;
+  if (kv_rb % hd != 0 || (kv_re - kv_rb) % hd != 0) {
+    throw Error(Error::Code::Contract, "gpu_model tp: attn_k rows not head aligned");
+  }
+  pl.kv_heads_local = static_cast<std::uint32_t>((kv_re - kv_rb) / hd);
+  pl.kv_head_base = static_cast<std::uint32_t>(kv_rb / hd);
+  pl.kv_local_dim = kv_re - kv_rb;
+  if (pl.kv_heads_local == 0) {
+    throw Error(Error::Code::Contract, "gpu_model tp: zero local kv heads");
+  }
+  const bool v_split = vv.mode == parallel::TpShardMode::RowSplit;
+  const std::uint64_t v_rb = v_split ? vv.rows_begin : 0;
+  const std::uint64_t v_re = v_split ? vv.rows_end : kv_dim;
+  if (v_re - v_rb != pl.kv_local_dim || v_rb != kv_rb) {
+    throw Error(Error::Code::Contract, "gpu_model tp: attn_v row range != attn_k");
+  }
+  for (std::uint32_t hl = 0; hl < pl.heads_local; ++hl) {
+    const std::uint32_t h_glob = pl.q_head_base + hl;
+    if (h_glob >= g_.n_heads) {
+      throw Error(Error::Code::Contract, "gpu_model tp: q head out of range");
+    }
+    const std::uint32_t kh_glob = h_glob / gqa;
+    if (kh_glob >= g_.n_kv_heads) {
+      throw Error(Error::Code::Contract, "gpu_model tp: kv head out of range");
+    }
+    if (kh_glob < pl.kv_head_base || kh_glob >= pl.kv_head_base + pl.kv_heads_local) {
+      throw Error(Error::Code::Contract, "gpu_model tp: kv head mapping out of local range");
+    }
+  }
+  pl.valid = true;
+  return pl;
+}
+
+void TpFastForward::state_cache_prepare(std::uint32_t max_pos, int dev,
+                                        const FullLayout& layout) {
+  TpStateCache& sc = tp_state_cache();
+  tp_state_cache_sync_device(sc, dev);
+  use_state_cache_ = false;
+  state_cache_hit_ = false;
+  {
+    const char* sr = std::getenv("PT10_GPU_STATE_RESIDENT");
+    state_cache_resident_ = (sr != nullptr && sr[0] != '\0' && std::strcmp(sr, "0") != 0);
+  }
+  const std::uint32_t conv_n = static_cast<std::uint32_t>(
+      static_cast<std::size_t>(g_.conv_k > 0 ? g_.conv_k - 1 : 0) * g_.conv_ch);
+  const std::uint32_t ssm_n = static_cast<std::uint32_t>(
+      static_cast<std::size_t>(g_.gdn_v_heads) * g_.gdn_hd_v * g_.gdn_hd_k);
+  const std::uint32_t kv_local_dim = layout.valid ? static_cast<std::uint32_t>(layout.kv_local_dim) : 0u;
+  const std::uint32_t heads_local = layout.valid ? layout.heads_local : 0u;
+  const std::uint32_t rep_dim = layout.valid ? heads_local * g_.head_dim : 0u;
+  const std::uint32_t idx_dim = g_.idx_dim;
+  auto bytes_at = [&](std::uint32_t cap) -> std::size_t {
+    std::size_t b = 0;
+    for (std::uint32_t l = 0; l < g_.n_layers; ++l) {
+      if (g_.layer_full[l]) {
+        b += static_cast<std::size_t>(cap) * kv_local_dim * 2 * sizeof(float);
+        b += static_cast<std::size_t>(cap) * rep_dim * 2 * sizeof(float);
+        if (g_.indexer) b += static_cast<std::size_t>(cap) * idx_dim * sizeof(float);
+      } else {
+        b += (static_cast<std::size_t>(conv_n) + ssm_n) * sizeof(float);
+      }
+    }
+    return b;
+  };
+  if (dev < 0 || bytes_at(max_pos) > kTpStateCacheBudgetBytes) {
+    sc.valid = false;
+    sc.resident_owned = false;
+    sc.resident_owner = nullptr;
+    sc.resident_host_pos = 0;
+    return;
+  }
+  use_state_cache_ = true;
+  const std::uint64_t gh = tp_state_geom_hash(g_);
+  bool geom_match = sc.n_layers == g_.n_layers && sc.geom_hash == gh &&
+                    sc.kv_local_dim == kv_local_dim && sc.rep_dim == rep_dim &&
+                    sc.idx_dim == idx_dim && sc.conv_n == conv_n && sc.ssm_n == ssm_n &&
+                    sc.indexer == g_.indexer && sc.layers.size() == g_.n_layers &&
+                    sc.layer_full.size() == g_.n_layers &&
+                    sc.sh_conv.size() == g_.n_layers && sc.sh_ssm.size() == g_.n_layers &&
+                    sc.sh_keys.size() == g_.n_layers && sc.sh_values.size() == g_.n_layers &&
+                    sc.sh_idx.size() == g_.n_layers &&
+                    sc.plan_known == layout.valid &&
+                    (!layout.valid ||
+                     (sc.plan_heads_local == layout.heads_local &&
+                      sc.plan_kv_heads_local == layout.kv_heads_local &&
+                      sc.plan_q_head_base == layout.q_head_base &&
+                      sc.plan_kv_head_base == layout.kv_head_base && sc.plan_gqa == layout.gqa));
+  if (geom_match) {
+    for (std::uint32_t l = 0; l < g_.n_layers; ++l) {
+      if (sc.layer_full[l] != g_.layer_full[l]) geom_match = false;
+    }
+  }
+  if (!geom_match) {
+    tp_state_cache_free_buffers(sc, dev);
+    sc.device = dev;
+    sc.n_layers = g_.n_layers;
+    sc.geom_hash = gh;
+    sc.kv_local_dim = kv_local_dim;
+    sc.rep_dim = rep_dim;
+    sc.idx_dim = idx_dim;
+    sc.conv_n = conv_n;
+    sc.ssm_n = ssm_n;
+    sc.indexer = g_.indexer;
+    sc.layer_full = g_.layer_full;
+    sc.plan_known = layout.valid;
+    sc.plan_heads_local = layout.heads_local;
+    sc.plan_kv_heads_local = layout.kv_heads_local;
+    sc.plan_q_head_base = layout.q_head_base;
+    sc.plan_kv_head_base = layout.kv_head_base;
+    sc.plan_gqa = layout.gqa;
+    sc.layers.assign(g_.n_layers, TpStateLayerDev{});
+    sc.sh_conv.assign(g_.n_layers, {});
+    sc.sh_ssm.assign(g_.n_layers, {});
+    sc.sh_keys.assign(g_.n_layers, {});
+    sc.sh_values.assign(g_.n_layers, {});
+    sc.sh_idx.assign(g_.n_layers, {});
+    sc.valid = false;
+    sc.cached_position = 0;
+    sc.cap_pos = 0;
+    sc.device_bytes = 0;
+  }
+
+  // resident 所有权处理（惰性物化回 host / 切回 sync / 换 state 对象 / position 跳变）。
+  bool resident_fast_hit = false;
+  if (sc.resident_owned) {
+    const bool same_owner = (sc.resident_owner == &st_);
+    const bool shape_ok = same_owner && tp_state_host_shape_ok(sc, st_, sc.resident_host_pos);
+    if (state_cache_resident_ && same_owner && shape_ok && sc.valid &&
+        sc.cached_position == pos_base_ && st_.position == pos_base_) {
+      resident_fast_hit = true;
+    } else if (same_owner && shape_ok && sc.valid && st_.position == sc.cached_position &&
+               tp_state_baseline_matches(sc, st_, sc.resident_host_pos)) {
+      tp_state_materialize_host(sc, st_);
+    } else if (!same_owner && sc.valid && sc.resident_owner != nullptr) {
+      GpuModelState* old = const_cast<GpuModelState*>(sc.resident_owner);
+      if (old->position == sc.cached_position &&
+          tp_state_baseline_matches(sc, *old, sc.resident_host_pos)) {
+        tp_state_materialize_host(sc, *old);
+      } else {
+        sc.resident_owned = false;
+        sc.resident_owner = nullptr;
+        sc.valid = false;
+      }
+    } else {
+      sc.resident_owned = false;
+      sc.resident_owner = nullptr;
+      sc.valid = false;
+    }
+  }
+
+  bool hit = sc.valid && sc.cached_position == pos_base_ && st_.full.size() == g_.n_layers &&
+             st_.gdn.size() == g_.n_layers;
+  if (hit && !resident_fast_hit) hit = tp_state_validate_state(sc, st_, pos_base_);
+  state_cache_hit_ = hit;
+  if (hit) {
+    ++sc.hits;
+    std::size_t saved = 0;
+    for (std::uint32_t l = 0; l < g_.n_layers; ++l) {
+      if (g_.layer_full[l]) {
+        saved += static_cast<std::size_t>(pos_base_) * kv_local_dim * 2 * sizeof(float);
+        saved += static_cast<std::size_t>(pos_base_) * rep_dim * 2 * sizeof(float);
+        if (g_.indexer) saved += static_cast<std::size_t>(pos_base_) * idx_dim * sizeof(float);
+        saved += static_cast<std::size_t>(max_pos) * kv_local_dim * 2 * sizeof(float);
+        if (g_.indexer) saved += static_cast<std::size_t>(max_pos) * idx_dim * sizeof(float);
+      } else {
+        saved += (static_cast<std::size_t>(conv_n) + ssm_n) * sizeof(float) * 2;
+      }
+    }
+    state_cache_saved_bytes_ += saved;
+  } else {
+    ++sc.misses;
+    sc.valid = false;
+    sc.resident_owned = false;
+    sc.resident_owner = nullptr;
+  }
+  if (hit) sc.cached_position = pos_base_;
+
+  if (max_pos > sc.cap_pos) {
+    std::uint32_t new_cap = sc.cap_pos > 0 ? sc.cap_pos + sc.cap_pos / 2 + 16 : max_pos;
+    if (new_cap < max_pos) new_cap = max_pos;
+    if (bytes_at(new_cap) > kTpStateCacheBudgetBytes) new_cap = std::max(max_pos, sc.cap_pos);
+    const std::uint32_t old_cap = sc.cap_pos;
+    (void)old_cap;
+    const bool preserve = hit && sc.cached_position > 0;
+    std::vector<float*> old_ptrs;
+    if (preserve) old_ptrs.reserve(static_cast<std::size_t>(g_.n_layers) * 5);
+    for (std::uint32_t l = 0; l < g_.n_layers; ++l) {
+      TpStateLayerDev& sl = sc.layers[l];
+      if (g_.layer_full[l]) {
+        const std::size_t kv_bytes = static_cast<std::size_t>(new_cap) * kv_local_dim * sizeof(float);
+        const std::size_t rep_bytes = static_cast<std::size_t>(new_cap) * rep_dim * sizeof(float);
+        const std::size_t idx_bytes =
+            g_.indexer ? static_cast<std::size_t>(new_cap) * idx_dim * sizeof(float) : 0;
+        float* nk = nullptr;
+        float* nv = nullptr;
+        float* nrk = nullptr;
+        float* nrv = nullptr;
+        float* ni = nullptr;
+        ck(cudaMalloc(reinterpret_cast<void**>(&nk), kv_bytes), "tp state cache keys");
+        ck(cudaMalloc(reinterpret_cast<void**>(&nv), kv_bytes), "tp state cache values");
+        ck(cudaMalloc(reinterpret_cast<void**>(&nrk), rep_bytes), "tp state cache rep keys");
+        ck(cudaMalloc(reinterpret_cast<void**>(&nrv), rep_bytes), "tp state cache rep values");
+        if (g_.indexer) ck(cudaMalloc(reinterpret_cast<void**>(&ni), idx_bytes), "tp state cache indexer");
+        if (preserve) {
+          const std::size_t old_kv =
+              static_cast<std::size_t>(sc.cached_position) * kv_local_dim * sizeof(float);
+          const std::size_t old_rep =
+              static_cast<std::size_t>(sc.cached_position) * rep_dim * sizeof(float);
+          const std::size_t old_i = g_.indexer ? static_cast<std::size_t>(sc.cached_position) *
+                                                     idx_dim * sizeof(float)
+                                               : 0;
+          if (sl.keys != nullptr) {
+            ck(cudaMemcpyAsync(nk, sl.keys, old_kv, cudaMemcpyDeviceToDevice, 0),
+               "tp state cache grow keys");
+          }
+          if (sl.values != nullptr) {
+            ck(cudaMemcpyAsync(nv, sl.values, old_kv, cudaMemcpyDeviceToDevice, 0),
+               "tp state cache grow values");
+          }
+          if (sl.rep_keys != nullptr) {
+            ck(cudaMemcpyAsync(nrk, sl.rep_keys, old_rep, cudaMemcpyDeviceToDevice, 0),
+               "tp state cache grow rep keys");
+          }
+          if (sl.rep_values != nullptr) {
+            ck(cudaMemcpyAsync(nrv, sl.rep_values, old_rep, cudaMemcpyDeviceToDevice, 0),
+               "tp state cache grow rep values");
+          }
+          if (g_.indexer && sl.indexer != nullptr) {
+            ck(cudaMemcpyAsync(ni, sl.indexer, old_i, cudaMemcpyDeviceToDevice, 0),
+               "tp state cache grow indexer");
+          }
+        }
+        if (sl.keys != nullptr) old_ptrs.push_back(sl.keys);
+        if (sl.values != nullptr) old_ptrs.push_back(sl.values);
+        if (sl.rep_keys != nullptr) old_ptrs.push_back(sl.rep_keys);
+        if (sl.rep_values != nullptr) old_ptrs.push_back(sl.rep_values);
+        if (sl.indexer != nullptr) old_ptrs.push_back(sl.indexer);
+        sl.keys = nk;
+        sl.values = nv;
+        sl.rep_keys = nrk;
+        sl.rep_values = nrv;
+        sl.indexer = ni;
+      } else if (sl.conv == nullptr) {
+        ck(cudaMalloc(reinterpret_cast<void**>(&sl.conv),
+                      static_cast<std::size_t>(conv_n) * sizeof(float)),
+           "tp state cache conv_hist");
+        ck(cudaMalloc(reinterpret_cast<void**>(&sl.ssm),
+                      static_cast<std::size_t>(ssm_n) * sizeof(float)),
+           "tp state cache ssm");
+      }
+    }
+    if (preserve && !old_ptrs.empty()) {
+      ck(cudaStreamSynchronize(0), "tp state cache grow sync");
+    }
+    for (float* p : old_ptrs) cudaFree(p);
+    sc.cap_pos = new_cap;
+    sc.device_bytes = bytes_at(new_cap);
+  }
+}
+
+void TpFastForward::state_cache_commit() {
+  if (!use_state_cache_) {
+    if (ple_on_) ple_.commit_to_state(st_);
+    st_.position = max_pos_;
+    return;
+  }
+  TpStateCache& sc = tp_state_cache();
+  if (state_cache_resident_) {
+    const bool was_owned = sc.resident_owned && sc.resident_owner == &st_;
+    if (!was_owned) {
+      if (!state_cache_hit_) tp_state_shadow_from_host(sc, st_);
+      sc.resident_owned = true;
+      sc.resident_owner = &st_;
+      sc.resident_host_pos = pos_base_;
+    }
+    sc.valid = true;
+    sc.cached_position = max_pos_;
+    state_writeback_bytes_ = 0;
+    if (ple_on_) ple_.commit_to_state(st_);
+    st_.position = max_pos_;
+    return;
+  }
+  const std::size_t kv_stride = sc.kv_local_dim;
+  const std::size_t idx_stride = sc.idx_dim;
+  const std::size_t old_kv_n = static_cast<std::size_t>(pos_base_) * kv_stride;
+  const std::size_t new_kv_n = static_cast<std::size_t>(max_pos_) * kv_stride;
+  const std::size_t old_i_n = static_cast<std::size_t>(pos_base_) * idx_stride;
+  const std::size_t new_i_n = static_cast<std::size_t>(max_pos_) * idx_stride;
+  std::size_t wb = 0;
+  for (std::uint32_t l = 0; l < g_.n_layers; ++l) {
+    TpStateLayerDev& slot = sc.layers[l];
+    if (g_.layer_full[l]) {
+      GpuModelState::FullSlot& fs = st_.full[l];
+      if (fs.keys.size() != new_kv_n) fs.keys.resize(new_kv_n);
+      if (fs.values.size() != new_kv_n) fs.values.resize(new_kv_n);
+      ck(cudaMemcpyAsync(fs.keys.data() + old_kv_n, slot.keys + old_kv_n,
+                         (new_kv_n - old_kv_n) * sizeof(float), cudaMemcpyDeviceToHost, 0),
+         "tp kv keys D2H");
+      ck(cudaMemcpyAsync(fs.values.data() + old_kv_n, slot.values + old_kv_n,
+                         (new_kv_n - old_kv_n) * sizeof(float), cudaMemcpyDeviceToHost, 0),
+         "tp kv values D2H");
+      wb += 2 * (new_kv_n - old_kv_n) * sizeof(float);
+      if (g_.indexer) {
+        if (fs.indexer_keys.size() != new_i_n) fs.indexer_keys.resize(new_i_n);
+        ck(cudaMemcpyAsync(fs.indexer_keys.data() + old_i_n, slot.indexer + old_i_n,
+                           (new_i_n - old_i_n) * sizeof(float), cudaMemcpyDeviceToHost, 0),
+           "tp indexer keys D2H");
+        wb += (new_i_n - old_i_n) * sizeof(float);
+      } else {
+        fs.indexer_keys.clear();
+      }
+    } else {
+      GpuModelState::GdnSlot& gs = st_.gdn[l];
+      const std::size_t nh = sc.conv_n;
+      const std::size_t ns = sc.ssm_n;
+      if (gs.conv_hist.size() != nh) gs.conv_hist.resize(nh);
+      if (gs.ssm.size() != ns) gs.ssm.resize(ns);
+      ck(cudaMemcpyAsync(gs.conv_hist.data(), slot.conv, nh * sizeof(float),
+                         cudaMemcpyDeviceToHost, 0),
+         "tp gdn conv_hist D2H");
+      ck(cudaMemcpyAsync(gs.ssm.data(), slot.ssm, ns * sizeof(float), cudaMemcpyDeviceToHost, 0),
+         "tp gdn ssm D2H");
+      wb += (nh + ns) * sizeof(float);
+    }
+  }
+  ck(cudaStreamSynchronize(0), "tp state commit D2H sync");
+  state_writeback_bytes_ = wb;
+  auto update_shadow = [&](std::vector<float>& sh, const std::vector<float>& host,
+                           std::size_t old_n) {
+    if (state_cache_hit_ && sh.size() == old_n) {
+      sh.resize(host.size());
+      if (host.size() > old_n) {
+        std::memcpy(sh.data() + old_n, host.data() + old_n,
+                    (host.size() - old_n) * sizeof(float));
+      }
+    } else {
+      sh = host;
+    }
+  };
+  for (std::uint32_t l = 0; l < g_.n_layers; ++l) {
+    if (g_.layer_full[l]) {
+      const GpuModelState::FullSlot& fs = st_.full[l];
+      update_shadow(sc.sh_keys[l], fs.keys, old_kv_n);
+      update_shadow(sc.sh_values[l], fs.values, old_kv_n);
+      if (g_.indexer) {
+        update_shadow(sc.sh_idx[l], fs.indexer_keys, old_i_n);
+      } else {
+        sc.sh_idx[l].clear();
+      }
+    } else {
+      const GpuModelState::GdnSlot& gs = st_.gdn[l];
+      update_shadow(sc.sh_conv[l], gs.conv_hist, 0);
+      update_shadow(sc.sh_ssm[l], gs.ssm, 0);
+    }
+  }
+  sc.valid = true;
+  sc.cached_position = max_pos_;
+  if (ple_on_) ple_.commit_to_state(st_);
+  st_.position = max_pos_;
+}
+
 void TpFastForward::prepare_state(std::uint32_t l, bool full) {
+  TpStateCache* scp = use_state_cache_ ? &tp_state_cache() : nullptr;
   if (full) {
     FullW& w = full_;
     const std::size_t n = static_cast<std::size_t>(pos_base_) * w.kv_local_dim;
-    GpuModelState::FullSlot& fs = st_.full[l];
-    if (fs.keys.size() != n || fs.values.size() != n) {
-      throw Error(Error::Code::Contract, "gpu_model tp: full-attn KV cache size mismatch",
-                  "layer=" + std::to_string(l) + " keys=" + std::to_string(fs.keys.size()) +
-                      " values=" + std::to_string(fs.values.size()) +
-                      " expected=" + std::to_string(n));
-    }
-    if (n > 0) {
-      h2d(w.kv_keys, fs.keys.data(), n * sizeof(float), "tp kv keys H2D");
-      h2d(w.kv_values, fs.values.data(), n * sizeof(float), "tp kv values H2D");
-      launch_expand_kv(w, 0, pos_base_);
-    }
-    if (g_.indexer) {
-      const std::size_t ni = static_cast<std::size_t>(pos_base_) * g_.idx_dim;
-      if (fs.indexer_keys.size() != ni) {
-        throw Error(Error::Code::Contract,
-                    "gpu_model tp: full-attn indexer KV cache size mismatch",
-                    "layer=" + std::to_string(l) +
-                        " got=" + std::to_string(fs.indexer_keys.size()) +
-                        " expected=" + std::to_string(ni));
+    if (scp != nullptr) {
+      if (scp->kv_local_dim != w.kv_local_dim ||
+          scp->rep_dim != static_cast<std::uint32_t>(w.heads_local * g_.head_dim)) {
+        throw Error(Error::Code::Internal, "gpu_model tp: state cache layout mismatch");
       }
+      const TpStateLayerDev& slot = scp->layers[l];
+      w.kv_keys = slot.keys;
+      w.kv_values = slot.values;
+      w.rep_keys = slot.rep_keys;
+      w.rep_values = slot.rep_values;
+      sd_.indexer_keys = g_.indexer ? slot.indexer : nullptr;
+    } else {
+      const std::size_t kv_elems = static_cast<std::size_t>(w.kv_heads_local) * g_.head_dim;
+      const std::size_t rep_elems = static_cast<std::size_t>(w.heads_local) * g_.head_dim;
+      w.kv_keys = lalloc(static_cast<std::size_t>(max_pos_) * kv_elems, "tp_kv_keys");
+      w.kv_values = lalloc(static_cast<std::size_t>(max_pos_) * kv_elems, "tp_kv_values");
+      w.rep_keys = lalloc(static_cast<std::size_t>(max_pos_) * rep_elems, "tp_rep_keys");
+      w.rep_values = lalloc(static_cast<std::size_t>(max_pos_) * rep_elems, "tp_rep_values");
       sd_.indexer_keys =
-          lalloc(static_cast<std::size_t>(max_pos_) * g_.idx_dim, "tp_indexer_keys");
-      if (ni > 0) {
-        h2d(sd_.indexer_keys, fs.indexer_keys.data(), ni * sizeof(float),
-            "tp indexer keys H2D");
+          g_.indexer
+              ? lalloc(static_cast<std::size_t>(max_pos_) * g_.idx_dim, "tp_indexer_keys")
+              : nullptr;
+    }
+    if (!state_cache_hit_) {
+      GpuModelState::FullSlot& fs = st_.full[l];
+      if (fs.keys.size() != n || fs.values.size() != n) {
+        throw Error(Error::Code::Contract, "gpu_model tp: full-attn KV cache size mismatch",
+                    "layer=" + std::to_string(l) + " keys=" + std::to_string(fs.keys.size()) +
+                        " values=" + std::to_string(fs.values.size()) +
+                        " expected=" + std::to_string(n));
+      }
+      if (n > 0) {
+        h2d(w.kv_keys, fs.keys.data(), n * sizeof(float), "tp kv keys H2D");
+        h2d(w.kv_values, fs.values.data(), n * sizeof(float), "tp kv values H2D");
+        state_upload_bytes_ += 2 * n * sizeof(float);
+      }
+      launch_expand_kv(w, 0, pos_base_);
+      if (g_.indexer) {
+        const std::size_t ni = static_cast<std::size_t>(pos_base_) * g_.idx_dim;
+        if (fs.indexer_keys.size() != ni) {
+          throw Error(Error::Code::Contract,
+                      "gpu_model tp: full-attn indexer KV cache size mismatch",
+                      "layer=" + std::to_string(l) +
+                          " got=" + std::to_string(fs.indexer_keys.size()) +
+                          " expected=" + std::to_string(ni));
+        }
+        if (ni > 0) {
+          h2d(sd_.indexer_keys, fs.indexer_keys.data(), ni * sizeof(float),
+              "tp indexer keys H2D");
+          state_upload_bytes_ += ni * sizeof(float);
+        }
       }
     }
   } else {
     const std::size_t nh = static_cast<std::size_t>(g_.conv_k - 1) * g_.conv_ch;
     const std::size_t ns =
         static_cast<std::size_t>(g_.gdn_v_heads) * g_.gdn_hd_v * g_.gdn_hd_k;
-    sd_.conv_hist = lalloc(nh, "tp_gdn_conv_hist");
-    sd_.ssm = lalloc(ns, "tp_gdn_ssm");
-    GpuModelState::GdnSlot& gs = st_.gdn[l];
-    if (gs.conv_hist.size() == nh) {
-      h2d(sd_.conv_hist, gs.conv_hist.data(), nh * sizeof(float), "tp gdn conv_hist H2D");
-    } else if (pos_base_ == 0) {
-      glue::zero_fill(sd_.conv_hist, static_cast<std::int64_t>(nh));
+    if (scp != nullptr) {
+      const TpStateLayerDev& slot = scp->layers[l];
+      sd_.conv_hist = slot.conv;
+      sd_.ssm = slot.ssm;
     } else {
-      throw Error(Error::Code::Contract, "gpu_model tp: GDN conv_hist size mismatch",
-                  "layer=" + std::to_string(l) + " got=" + std::to_string(gs.conv_hist.size()) +
-                      " expected=" + std::to_string(nh));
+      sd_.conv_hist = lalloc(nh, "tp_gdn_conv_hist");
+      sd_.ssm = lalloc(ns, "tp_gdn_ssm");
     }
-    if (gs.ssm.size() == ns) {
-      h2d(sd_.ssm, gs.ssm.data(), ns * sizeof(float), "tp gdn ssm H2D");
-    } else if (pos_base_ == 0) {
-      glue::zero_fill(sd_.ssm, static_cast<std::int64_t>(ns));
-    } else {
-      throw Error(Error::Code::Contract, "gpu_model tp: GDN ssm size mismatch",
-                  "layer=" + std::to_string(l) + " got=" + std::to_string(gs.ssm.size()) +
-                      " expected=" + std::to_string(ns));
+    if (!state_cache_hit_) {
+      GpuModelState::GdnSlot& gs = st_.gdn[l];
+      if (gs.conv_hist.size() == nh) {
+        h2d(sd_.conv_hist, gs.conv_hist.data(), nh * sizeof(float), "tp gdn conv_hist H2D");
+        state_upload_bytes_ += nh * sizeof(float);
+      } else if (pos_base_ == 0) {
+        glue::zero_fill(sd_.conv_hist, static_cast<std::int64_t>(nh));
+      } else {
+        throw Error(Error::Code::Contract, "gpu_model tp: GDN conv_hist size mismatch",
+                    "layer=" + std::to_string(l) +
+                        " got=" + std::to_string(gs.conv_hist.size()) +
+                        " expected=" + std::to_string(nh));
+      }
+      if (gs.ssm.size() == ns) {
+        h2d(sd_.ssm, gs.ssm.data(), ns * sizeof(float), "tp gdn ssm H2D");
+        state_upload_bytes_ += ns * sizeof(float);
+      } else if (pos_base_ == 0) {
+        glue::zero_fill(sd_.ssm, static_cast<std::int64_t>(ns));
+      } else {
+        throw Error(Error::Code::Contract, "gpu_model tp: GDN ssm size mismatch",
+                    "layer=" + std::to_string(l) +
+                        " got=" + std::to_string(gs.ssm.size()) +
+                        " expected=" + std::to_string(ns));
+      }
     }
   }
 }
 
 void TpFastForward::writeback_state(std::uint32_t l, bool full) {
+  // M12-1：启用状态缓存时写回统一推迟到成功后的 state_cache_commit；仅预算回退路径逐层写回。
+  if (use_state_cache_) return;
   if (full) {
     FullW& w = full_;
     GpuModelState::FullSlot& fs = st_.full[l];
@@ -1754,7 +2625,6 @@ void TpFastForward::writeback_state(std::uint32_t l, bool full) {
                          cudaMemcpyDeviceToHost, 0),
          "tp indexer keys D2H");
     } else {
-      // 与单卡 fast state_cache_commit 对齐：非 indexer profile 清空 indexer_keys。
       fs.indexer_keys.clear();
     }
   } else {
@@ -1800,6 +2670,45 @@ void TpFastForward::gdn_step(const float* xn, float* out) {
   kernels::gpu_gdn_out_norm(w.head_out, w.qkvz_out + 2 * kd + vd, w.ssm_norm, v_heads, hd_v,
                             g_.eps, w.gated, nullptr);
   gemv_dev(w.ssm_out, w.gated, out);
+}
+
+// M12-1：TP 预填批处理 GDN（与单卡 M9-1/M11-4 gdn_batch_step 同口径；GDN 权重 replicated）。
+void TpFastForward::gdn_batch_step(const float* Xb, float* out_b) {
+  GdnW& w = gdn_;
+  const long long ntok = static_cast<long long>(ntok_);
+  const std::uint32_t kd = g_.kd;
+  const std::uint32_t vd = g_.vd;
+  const std::uint32_t conv_ch = g_.conv_ch;
+  const std::uint32_t K = g_.conv_k;
+  const std::uint32_t v_heads = g_.gdn_v_heads;
+  const std::uint32_t k_heads = g_.gdn_k_heads;
+  const std::uint32_t hd_k = g_.gdn_hd_k;
+  const std::uint32_t hd_v = g_.gdn_hd_v;
+  const long long qkvz_rows = 2ll * kd + 2ll * vd;
+  const long long hv_stride = static_cast<long long>(v_heads) * hd_v;
+  float* qkvz = lalloc(ntok_ * static_cast<std::size_t>(qkvz_rows), "tp_gdnb_qkvz");
+  float* ba = lalloc(ntok_ * 2ull * v_heads, "tp_gdnb_ba");
+  float* alpha = lalloc(ntok_ * static_cast<std::size_t>(v_heads), "tp_gdnb_alpha");
+  float* beta = lalloc(ntok_ * static_cast<std::size_t>(v_heads), "tp_gdnb_beta");
+  float* conv_out = lalloc(ntok_ * static_cast<std::size_t>(conv_ch), "tp_gdnb_conv_out");
+  float* head_out = lalloc(ntok_ * static_cast<std::size_t>(hv_stride), "tp_gdnb_head_out");
+  float* gated = lalloc(ntok_ * static_cast<std::size_t>(vd), "tp_gdnb_gated");
+  gemv_multi_dev(w.qkvz, Xb, ntok, qkvz);
+  gemv_multi_dev(w.beta_alpha, Xb, ntok, ba);
+  prefill::gdn_conv_silu_batch(qkvz, qkvz_rows, sd_.conv_hist, w.conv_w, w.conv_b, conv_ch, K,
+                               ntok, conv_out, conv_ch, nullptr);
+  prefill::gdn_gate_batch(ba, w.a_log, w.dt_bias, v_heads, ntok, alpha, beta, nullptr);
+  const float qk_scale = 1.0f / std::sqrt(static_cast<float>(hd_k));
+  prefill::l2norm_scaled_batch(conv_out, conv_ch, 0, k_heads, hd_k, 1.0e-6f, qk_scale, ntok,
+                               nullptr);
+  prefill::l2norm_scaled_batch(conv_out, conv_ch, kd, k_heads, hd_k, 1.0e-6f, 1.0f, ntok,
+                               nullptr);
+  prefill::gdn_state_step_batch(conv_out, conv_out + kd, conv_out, 2ll * kd, conv_ch, conv_ch,
+                                conv_ch, k_heads, alpha, beta, sd_.ssm, v_heads, hd_v, hd_k,
+                                ntok, head_out, hv_stride, nullptr);
+  prefill::gdn_out_norm_batch(head_out, hv_stride, qkvz, 2ll * kd + vd, qkvz_rows, w.ssm_norm,
+                              v_heads, hd_v, g_.eps, ntok, gated, vd, nullptr);
+  gemv_multi_dev(w.ssm_out, gated, ntok, out_b);
 }
 
 void TpFastForward::full_attn_step(std::uint32_t pos, const float* xn, float* out) {
@@ -1853,21 +2762,8 @@ void TpFastForward::full_attn_step(std::uint32_t pos, const float* xn, float* ou
     kernels::gpu_qsa_select_blocks(w.idx_q_buf, sd_.indexer_keys, n_pos, pos, g_.idx_heads,
                                    g_.idx_dim, compress, g_.idx_budget_blocks, w.qsa_scores,
                                    w.qsa_picked, w.qsa_count, nullptr);
-    ck(cudaMemcpyAsync(w.h_picked.data(), w.qsa_picked, n_blocks * sizeof(int),
-                       cudaMemcpyDeviceToHost, 0),
-       "tp qsa picked D2H");
-    ck(cudaMemcpyAsync(w.h_count.data(), w.qsa_count, sizeof(std::int64_t),
-                       cudaMemcpyDeviceToHost, 0),
-       "tp qsa count D2H");
-    ck(cudaStreamSynchronize(0), "tp qsa mask sync");
-    for (std::uint32_t i = 0; i < n_pos; ++i) w.h_mask[i] = 0;
-    for (std::uint32_t b = 0; b < n_blocks; ++b) {
-      if (!w.h_picked[b]) continue;
-      const std::uint32_t begin = b * compress;
-      const std::uint32_t end = std::min((b + 1) * compress, n_pos);
-      for (std::uint32_t q = begin; q < end; ++q) w.h_mask[q] = 1;
-    }
-    h2d(w.pos_mask, w.h_mask.data(), n_pos, "tp pos_mask H2D");
+    // M12-1：设备端展开 picked -> pos_mask（去 picked/count D2H + stream 同步 + host 循环）。
+    kernels::gpu_qsa_expand_mask(w.qsa_picked, n_blocks, compress, n_pos, w.pos_mask, nullptr);
     dmask = w.pos_mask;
   }
 
@@ -1882,6 +2778,134 @@ void TpFastForward::full_attn_step(std::uint32_t pos, const float* xn, float* ou
     parallel::tp_allreduce_sum(rt_, out, g_.hidden);
   } else {
     gemv_dev(w.attn_o, w.y, out);
+  }
+}
+
+// M12-1：TP 预填批处理 FullAttn（M9-1/M10-4 语义 + 本 rank 本地 KV/head 布局；
+// 末尾 ColSplit attn_output 整层一次 allreduce_batch 替代逐 token；QSA 稀疏 mask 设备端展开）。
+void TpFastForward::full_attn_batch_step(const float* Xb, float* out_b) {
+  FullW& w = full_;
+  const long long ntok = static_cast<long long>(ntok_);
+  const std::uint32_t hd = g_.head_dim;
+  const std::uint32_t heads = w.heads_local;
+  const std::uint32_t kv_heads = w.kv_heads_local;
+  const long long qdim = static_cast<long long>(heads) * hd;
+  const long long kv_stride = static_cast<long long>(w.kv_local_dim);
+  const long long idx_heads = g_.idx_heads;
+  const long long idx_dim = g_.idx_dim;
+  const long long idx_stride = idx_heads * idx_dim;
+  const long long pos_base_ll = static_cast<long long>(pos_base_);
+  float* qgate = lalloc(ntok_ * static_cast<std::size_t>(2 * qdim), "tp_fullb_qgate");
+  float* q_buf = lalloc(ntok_ * static_cast<std::size_t>(qdim), "tp_fullb_q_buf");
+  float* gate_buf = lalloc(ntok_ * static_cast<std::size_t>(qdim), "tp_fullb_gate_buf");
+  float* y_b = lalloc(ntok_ * static_cast<std::size_t>(qdim), "tp_fullb_y");
+  float* idx_q = nullptr;
+  if (g_.indexer) idx_q = lalloc(ntok_ * static_cast<std::size_t>(idx_stride), "tp_fullb_idx_q");
+
+  gemv_multi_dev(w.attn_q, Xb, ntok, qgate);
+  float* keys_base = w.kv_keys + static_cast<std::size_t>(pos_base_) * w.kv_local_dim;
+  float* values_base = w.kv_values + static_cast<std::size_t>(pos_base_) * w.kv_local_dim;
+  gemv_multi_dev(w.attn_k, Xb, ntok, keys_base);
+  gemv_multi_dev(w.attn_v, Xb, ntok, values_base);
+  if (g_.indexer) {
+    gemv_multi_dev(w.idx_q, Xb, ntok, idx_q);
+    gemv_multi_dev(w.idx_k, Xb, ntok,
+                   sd_.indexer_keys + static_cast<std::size_t>(pos_base_) * g_.idx_dim);
+  }
+  prefill::rmsnorm_batch(keys_base, kv_stride, w.k_norm, kv_heads, hd, g_.eps, ntok, keys_base,
+                         kv_stride, nullptr);
+  prefill::rope_batch(keys_base, kv_stride, kv_heads, hd, g_.rotary_dim, g_.rope_theta,
+                      pos_base_ll, ntok, nullptr);
+  if (g_.indexer) {
+    float* ik_base = sd_.indexer_keys + static_cast<std::size_t>(pos_base_) * g_.idx_dim;
+    prefill::rmsnorm_batch(idx_q, idx_stride, w.idx_q_norm, idx_heads, idx_dim, g_.eps, ntok,
+                           idx_q, idx_stride, nullptr);
+    prefill::rope_batch(idx_q, idx_stride, idx_heads, idx_dim, idx_dim, g_.rope_theta,
+                        pos_base_ll, ntok, nullptr);
+    prefill::rmsnorm_batch(ik_base, idx_dim, w.idx_k_norm, 1, idx_dim, g_.eps, ntok, ik_base,
+                           idx_dim, nullptr);
+    prefill::rope_batch(ik_base, idx_dim, 1, idx_dim, idx_dim, g_.rope_theta, pos_base_ll, ntok,
+                        nullptr);
+  }
+  prefill::deinterleave_qgate_batch(qgate, 2 * qdim, q_buf, gate_buf, qdim, heads, hd, ntok,
+                                    nullptr);
+  prefill::rmsnorm_batch(q_buf, qdim, w.q_norm, heads, hd, g_.eps, ntok, q_buf, qdim, nullptr);
+  prefill::rope_batch(q_buf, qdim, heads, hd, g_.rotary_dim, g_.rope_theta, pos_base_ll, ntok,
+                      nullptr);
+
+  // 本层新位置一次展开到 GQA rep 视图（历史位置在 prepare_state miss 时展开或命中时已持久）。
+  launch_expand_kv(w, pos_base_, ntok_);
+
+  const bool qsa_sparse_on = g_.indexer && g_.qsa_topk > 0;
+  long long dense_end = ntok;
+  if (qsa_sparse_on) {
+    dense_end = std::min(ntok,
+                         std::max(0LL, static_cast<long long>(g_.qsa_topk) - pos_base_ll));
+  }
+  const long long gen_end = std::min(dense_end, std::max(0LL, 8LL - pos_base_ll));
+  const long long rep_stride = static_cast<long long>(heads) * hd;
+  const bool attn_batch_geom =
+      (hd % 4 == 0) && ((reinterpret_cast<std::uintptr_t>(q_buf) & 15u) == 0) &&
+      ((reinterpret_cast<std::uintptr_t>(w.rep_keys) & 15u) == 0) &&
+      ((reinterpret_cast<std::uintptr_t>(w.rep_values) & 15u) == 0);
+  const long long batch_lo = gen_end;
+  const long long batch_hi = attn_batch_geom ? dense_end : gen_end;
+  if (batch_lo < batch_hi) {
+    kernels::gpu_full_attn_batch_dense(
+        q_buf + static_cast<std::size_t>(batch_lo) * qdim, qdim, w.rep_keys, w.rep_values,
+        rep_stride, static_cast<long long>(heads), static_cast<long long>(heads),
+        static_cast<long long>(hd), gate_buf + static_cast<std::size_t>(batch_lo) * qdim, qdim,
+        y_b + static_cast<std::size_t>(batch_lo) * qdim, qdim, batch_hi - batch_lo,
+        static_cast<std::uint32_t>(pos_base_ll + batch_lo), nullptr);
+  }
+  for (long long t = 0; t < ntok; ++t) {
+    if (t >= batch_lo && t < batch_hi) continue;
+    const std::uint32_t pos = pos_base_ + static_cast<std::uint32_t>(t);
+    const std::uint32_t n_pos = pos + 1;
+    const unsigned char* dmask = nullptr;
+    if (g_.indexer && g_.qsa_topk > 0 && n_pos > g_.qsa_topk) {
+      const std::uint32_t compress = g_.idx_compress > 0 ? g_.idx_compress : 1;
+      const std::uint32_t n_blocks = pos / compress + 1;
+      if (n_blocks > w.qsa_nblocks_max) {
+        throw Error(Error::Code::Internal, "gpu_model tp: qsa n_blocks overflow");
+      }
+      const float* idx_q_t = idx_q + static_cast<std::size_t>(t) * idx_stride;
+      kernels::gpu_qsa_select_blocks(idx_q_t, sd_.indexer_keys, n_pos, pos, g_.idx_heads,
+                                     g_.idx_dim, compress, g_.idx_budget_blocks, w.qsa_scores,
+                                     w.qsa_picked, w.qsa_count, nullptr);
+      kernels::gpu_qsa_expand_mask(w.qsa_picked, n_blocks, compress, n_pos, w.pos_mask, nullptr);
+      dmask = w.pos_mask;
+    }
+    const float* q_row = q_buf + static_cast<std::size_t>(t) * qdim;
+    const float* gate_row = gate_buf + static_cast<std::size_t>(t) * qdim;
+    float* y_row = y_b + static_cast<std::size_t>(t) * qdim;
+    kernels::gpu_full_attn(q_row, w.rep_keys, w.rep_values, n_pos, heads, heads, hd,
+                           w.attn_out, gate_row, y_row, dmask, nullptr);
+  }
+
+  const std::size_t hidden = g_.hidden;
+  if (w.attn_o_split) {
+    const long long offset = static_cast<long long>(w.attn_o_cols_begin - w.comb_base);
+    const bool full_cols = (offset == 0 && w.attn_o.cols == static_cast<std::uint64_t>(qdim));
+    if (full_cols) {
+      gemv_multi_dev(w.attn_o, y_b, ntok, out_b);
+    } else {
+      for (long long t = 0; t < ntok; ++t) {
+        gemv_dev(w.attn_o, y_b + static_cast<std::size_t>(t) * qdim + offset,
+                 out_b + static_cast<std::size_t>(t) * hidden);
+      }
+    }
+    // M12-1：整层 [ntok,hidden] 一次（或按交换池分块）allreduce，替代逐 token。
+    allreduce_batch(out_b, ntok_ * hidden);
+  } else {
+    if (w.attn_o.cols != static_cast<std::uint64_t>(qdim)) {
+      for (long long t = 0; t < ntok; ++t) {
+        gemv_dev(w.attn_o, y_b + static_cast<std::size_t>(t) * qdim,
+                 out_b + static_cast<std::size_t>(t) * hidden);
+      }
+    } else {
+      gemv_multi_dev(w.attn_o, y_b, ntok, out_b);
+    }
   }
 }
 
@@ -1950,6 +2974,27 @@ void TpFastForward::moe_step(const float* xn, float* out) {
 // 测试/Engine 当前 32 MiB 交换池，因此按 options().exchange_pool_bytes 保守分块，所有
 // rank 用相同参数（ntok/hidden/tp/pool 一致）得到相同的分块序列，不死锁。单小块
 // （如真实 3-token 强制批量 24 KiB）仍为 1 次调用。
+void TpFastForward::ensure_batch_buffers() {
+  if (batch_ready_) return;
+  batch_ready_ = true;
+  const std::uint32_t hidden = g_.hidden;
+  const std::uint32_t streams = g_.hc_streams;
+  const std::uint32_t width = g_.hc_width;
+  const std::uint32_t lowrank = g_.hc_lowrank;
+  stacks_dev_ = static_cast<float**>(ppool_.alloc(ntok_ * sizeof(float*), "tp_b_stacks_dev"));
+  ck(cudaMemcpyAsync(stacks_dev_, stacks_.data(), ntok_ * sizeof(float*),
+                     cudaMemcpyHostToDevice, 0),
+     "tp batch stack pointers H2D");
+  b_mixed_ = palloc(ntok_ * hidden, "tp_b_mixed");
+  b_mixer_out_ = palloc(ntok_ * hidden, "tp_b_mixer_out");
+  b_inject_a_ = palloc(ntok_ * streams, "tp_b_inject_a");
+  b_xb_ = palloc(ntok_ * hidden, "tp_b_xb");
+  b_inject_f_ = palloc(ntok_ * streams, "tp_b_inject_f");
+  b_out_ = palloc(ntok_ * hidden, "tp_b_out");
+  b_xn_ = palloc(ntok_ * width, "tp_b_xn");
+  b_lo_ = palloc(ntok_ * lowrank, "tp_b_lo");
+}
+
 void TpFastForward::allreduce_batch(float* buf, std::size_t n_floats) {
   if (n_floats == 0) return;
   const std::size_t tp = tp_.tp() > 0 ? tp_.tp() : 1u;
@@ -2111,7 +3156,7 @@ void TpFastForward::moe_batch_step(const float* Xb, float* out_b) {
     const void* dg = expert_slice(m.gate_exps, ue, m.cache_gate, "tp_exp_gate");
     const void* du = expert_slice(m.up_exps, ue, m.cache_up, "tp_exp_up");
     const void* dd = expert_slice(m.down_exps, ue, m.cache_down, "tp_exp_down");
-    kernels::gpu_gather_rows_f32(Xb, mtok, hidden, dtok, me_i, Xg, nullptr);
+    prefill::gather_rows_f32_unchecked(Xb, mtok, hidden, dtok, me_i, Xg, nullptr);
     slice_gemv_multi(m.gate_exps, dg, Xg, me_i, bG);
     slice_gemv_multi(m.up_exps, du, Xg, me_i, bU);
     glue::silu_mul(bG, bU, bP, me_i * static_cast<std::int64_t>(m.exp_w), nullptr);
@@ -2237,39 +3282,33 @@ void TpFastForward::run_layer(std::uint32_t l) {
       kernels::gpu_hc_write(stack, ffn_out_, inject_, g_.hc_streams, hidden, nullptr);
     }
   } else {
-    // M8-3：预填批处理。phase1：逐 token attention/GDN + HC 读写，ffn 输入与 inject 存行；
-    // phase2：整层一次批量 MoE（含 allreduce）；phase3：逐 token hc_write。
-    float* Xb = lalloc(ntok_ * hidden, "tp_moe_batch_xb");
-    float* inj_b = lalloc(ntok_ * g_.hc_streams, "tp_moe_batch_inject");
-    float* out_b = lalloc(ntok_ * hidden, "tp_moe_batch_outb");
-    for (std::size_t t = 0; t < ntok_; ++t) {
-      const std::uint32_t pos = pos_base_ + static_cast<std::uint32_t>(t);
-      float* stack = stacks_[t];
-      if (ple_on_ && ple_.has_layer(l)) {
-        ple_.inject_token_prepared(l, t, stack);
+    // M12-1：预填批处理（HC/GDN/FullAttn 批核 + HC attn/ffn 批量读写 + 批量 MoE）。
+    ensure_batch_buffers();
+    if (ple_on_ && ple_.has_layer(l)) {
+      for (std::size_t t = 0; t < ntok_; ++t) {
+        ple_.inject_token_prepared(l, t, stacks_[t]);
       }
-      kernels::gpu_hc_read_with_scratch(stack, nm_a, up_a, di_a, inj_a, g_.hc_streams, hidden,
-                                        lowrank, 1.0f, g_.eps, mixed_, xn_, lo_, gate_, inject_,
-                                        nullptr);
-      if (cur_full_) {
-        full_attn_step(pos, mixed_, mixer_out_);
-      } else {
-        gdn_step(mixed_, mixer_out_);
-      }
-      kernels::gpu_hc_write(stack, mixer_out_, inject_, g_.hc_streams, hidden, nullptr);
-      kernels::gpu_hc_read_with_scratch(stack, nm_f, up_f, di_f, inj_f, g_.hc_streams, hidden,
-                                        lowrank, 1.0f, g_.eps, Xb + t * hidden, xn_, lo_, gate_,
-                                        inj_b + t * g_.hc_streams, nullptr);
     }
-    moe_batch_step(Xb, out_b);
+    prefill::hc_read_batch(stacks_dev_, nm_a, up_a, di_a, inj_a, g_.hc_streams, hidden, lowrank,
+                           1.0f, g_.eps, static_cast<long long>(ntok_), b_mixed_, b_xn_, b_lo_,
+                           b_inject_a_, nullptr);
+    if (cur_full_) {
+      full_attn_batch_step(b_mixed_, b_mixer_out_);
+    } else {
+      gdn_batch_step(b_mixed_, b_mixer_out_);
+    }
+    prefill::hc_write_batch(stacks_dev_, b_mixer_out_, b_inject_a_, g_.hc_streams, hidden,
+                            static_cast<long long>(ntok_), nullptr);
+    prefill::hc_read_batch(stacks_dev_, nm_f, up_f, di_f, inj_f, g_.hc_streams, hidden, lowrank,
+                           1.0f, g_.eps, static_cast<long long>(ntok_), b_xb_, b_xn_, b_lo_,
+                           b_inject_f_, nullptr);
+    moe_batch_step(b_xb_, b_out_);
     lpool_peak_ = std::max(lpool_peak_, lpool_.total_bytes());
     ++moe_batch_layers_;
     ++moe_batch_calls_;
     moe_batch_tokens_ += ntok_;
-    for (std::size_t t = 0; t < ntok_; ++t) {
-      kernels::gpu_hc_write(stacks_[t], out_b + t * hidden, inj_b + t * g_.hc_streams,
-                            g_.hc_streams, hidden, nullptr);
-    }
+    prefill::hc_write_batch(stacks_dev_, b_out_, b_inject_f_, g_.hc_streams, hidden,
+                            static_cast<long long>(ntok_), nullptr);
   }
   writeback_state(l, cur_full_);
 
@@ -2364,6 +3403,27 @@ void TpFastForward::run() {
   }
   cache_t0_info_ = gpu_tp_weight_cache_info();
 
+  // M12-1：先由首个 full 层推导本 rank full-attn 本地布局（与 load_mixer 同规则），用于
+  // StateCache 几何检查；多个 full 层布局不一致时禁缓存回退临时缓冲。
+  full_layout_ = FullLayout{};
+  bool plan_conflict = false;
+  bool layout_seen = false;
+  for (std::uint32_t l = 0; l < g_.n_layers; ++l) {
+    if (!g_.layer_full[l]) continue;
+    FullLayout pl = compute_full_layout(l);
+    if (!layout_seen) {
+      full_layout_ = pl;
+      layout_seen = true;
+    } else if (pl.heads_local != full_layout_.heads_local ||
+               pl.kv_heads_local != full_layout_.kv_heads_local ||
+               pl.q_head_base != full_layout_.q_head_base ||
+               pl.kv_head_base != full_layout_.kv_head_base ||
+               pl.kv_local_dim != full_layout_.kv_local_dim || pl.gqa != full_layout_.gqa) {
+      plan_conflict = true;
+    }
+  }
+  if (plan_conflict) full_layout_ = FullLayout{};
+
   const std::uint32_t hidden = g_.hidden;
   const std::uint32_t hcw = g_.hc_width;
   mixed_ = palloc(hidden, "mixed");
@@ -2379,18 +3439,27 @@ void TpFastForward::run() {
     stacks_[t] = palloc(hcw, "stack");
   }
   ppool_bytes_ = ppool_.total_bytes();
-  if (gpu_ple_env_enabled()) {
-    ple_.begin(g_, p_, w_, st_, pos_base_);
-    ple_on_ = ple_.active();
-  }
-  init_embedding();
-  run_t0_ = Clock::now();
-  for (std::uint32_t l = 0; l < g_.n_layers; ++l) run_layer(l);
-  st_.position += static_cast<std::uint32_t>(ntok_);
-  const Clock::time_point t_final = Clock::now();
-  finish();
-  if (ple_on_) ple_.commit_to_state(st_);
-  if (stats_) {
+  try {
+    if (gpu_ple_env_enabled()) {
+      ple_.begin(g_, p_, w_, st_, pos_base_);
+      ple_on_ = ple_.active();
+    }
+    state_cache_prepare(max_pos_, tp_current_cuda_device(), full_layout_);
+    if (plan_conflict) {
+      use_state_cache_ = false;
+      TpStateCache& sc0 = tp_state_cache();
+      sc0.valid = false;
+      sc0.resident_owned = false;
+      sc0.resident_owner = nullptr;
+      sc0.resident_host_pos = 0;
+    }
+    init_embedding();
+    run_t0_ = Clock::now();
+    for (std::uint32_t l = 0; l < g_.n_layers; ++l) run_layer(l);
+    const Clock::time_point t_final = Clock::now();
+    finish();
+    state_cache_commit();
+    if (stats_) {
     const std::uint64_t rounds = rt_.exchange_rounds() - rounds_start_;
     const std::uint64_t xbytes = rt_.exchange_bytes() - bytes_start_;
     std::fprintf(stderr,
@@ -2443,7 +3512,23 @@ void TpFastForward::run() {
                    (unsigned long long)pst.async_calls, (unsigned long long)pst.sync_calls,
                    (unsigned long long)pst.wait_count);
     }
+    {
+      const TpStateCache& sc = tp_state_cache();
+      std::fprintf(stderr,
+                   "[gpu-tp-state] rank=%u hit=%d upload=%.1f MB writeback=%.1f MB saved=%.1f MB "
+                   "cache=%.1f MB resident=%d\n",
+                   tp_.tp_rank(), state_cache_hit_ ? 1 : 0,
+                   static_cast<double>(state_upload_bytes_) / 1048576.0,
+                   static_cast<double>(state_writeback_bytes_) / 1048576.0,
+                   static_cast<double>(state_cache_saved_bytes_) / 1048576.0,
+                   static_cast<double>(sc.device_bytes) / 1048576.0,
+                   state_cache_resident_ ? 1 : 0);
+    }
     std::fflush(stderr);
+  }
+  } catch (...) {
+    tp_state_cache_invalidate();
+    throw;
   }
 }
 
