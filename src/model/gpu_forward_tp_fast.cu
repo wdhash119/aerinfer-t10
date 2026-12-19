@@ -3921,7 +3921,9 @@ void TpFastForward::run_layer(std::uint32_t l) {
   if (ple_on_ && ple_.has_layer(l)) {
     ple_.prepare_layer_tokens(l, tokens_.data(), ntok_);
   }
-  if (!moe_batch_enabled_) {
+  // M13-P0：设备端路由 decode（ntok==1）强制走逐 token 路径（HC/GDN/FullAttn 单 token 核
+  // 与批路径逐位等价，M12-1 已验证），从而 moe_step 可消费设备端路由/指针表；否则保持原分派。
+  if (!moe_batch_enabled_ || dev_route_) {
     for (std::size_t t = 0; t < ntok_; ++t) {
       const std::uint32_t pos = pos_base_ + static_cast<std::uint32_t>(t);
       float* stack = stacks_[t];
@@ -4139,7 +4141,7 @@ void TpFastForward::run() {
   dr_err_ = nullptr;
   {
     const char* dr = std::getenv("PT10_GPU_DEVICE_ROUTE");
-    if (dr != nullptr && std::strcmp(dr, "1") == 0 && ntok_ == 1 && !moe_batch_enabled_) {
+    if (dr != nullptr && std::strcmp(dr, "1") == 0 && ntok_ == 1) {
       if (dev_route_prepare()) {
         dev_route_ = true;
         const std::size_t kprod = static_cast<std::size_t>(p_.moe.experts_per_token) *

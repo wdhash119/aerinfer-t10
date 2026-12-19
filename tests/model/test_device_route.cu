@@ -358,8 +358,13 @@ void run_steps_onoff(const pt10::arch::Profile& p, const pt10::model::WeightTabl
   const GpuModelGeom g = gpu_model_geom(p);
   EnvGuard env;
   env.set("PT10_GPU_DEVICE_ROUTE", "0");
-  if (mode2_budget) env.set("PT10_GPU_EXPERT_CACHE_MB", "0.1");
-  else env.unset("PT10_GPU_EXPERT_CACHE_MB");
+  if (mode2_budget) {
+    env.set("PT10_GPU_EXPERT_CACHE_MB", "0.1");
+    env.set("PT10_GPU_DEVICE_ROUTE_SINGLE_UVA", "1");
+  } else {
+    env.unset("PT10_GPU_EXPERT_CACHE_MB");
+    env.unset("PT10_GPU_DEVICE_ROUTE_SINGLE_UVA");
+  }
   gpu_devroute_reset();
   GpuModelState s_off, s_on;
   init_state(p, g, s_off);
@@ -452,6 +457,28 @@ void test_model_synthetic() {
     GpuDevRouteInfo info{};
     run_steps_onoff(p, w, {2, 15, 2, 8}, false, &info);
     CHECK(info.active && info.mode == 1, "group2 config route");
+  }
+  // (e) 方案 (ii)：预算不足且未开 SINGLE_UVA 时自动回退旧路径（逐位仍一致，active=0）。
+  {
+    Profile p = make_base();
+    auto adapter = create_adapter(p.kind);
+    SyntheticWeights w(47, p, *adapter);
+    EnvGuard env;
+    env.set("PT10_GPU_DEVICE_ROUTE", "0");
+    env.set("PT10_GPU_EXPERT_CACHE_MB", "0.1");
+    env.unset("PT10_GPU_DEVICE_ROUTE_SINGLE_UVA");
+    gpu_devroute_reset();
+    const GpuModelGeom g = gpu_model_geom(p);
+    GpuModelState s0, s1;
+    init_state(p, g, s0);
+    init_state(p, g, s1);
+    std::vector<float> h0, l0, h1, l1;
+    gpu_forward_hc(g, p, w, {7}, s0, &h0, &l0);
+    env.set("PT10_GPU_DEVICE_ROUTE", "1");
+    gpu_forward_hc(g, p, w, {7}, s1, &h1, &l1);
+    CHECK(!gpu_devroute_info().active, "budget shortfall without SINGLE_UVA must fallback legacy");
+    CHECK(bitwise_equal(h0, h1) && bitwise_equal(l0, l1), "fallback legacy bitwise mismatch");
+    gpu_devroute_reset();
   }
   // (d) mode=2（host-mapped + arena FIFO 驱逐）：预算 0.1MiB < 合成专家总字节。
   {

@@ -138,12 +138,15 @@ class WeightSource {
  public:
   virtual ~WeightSource() = default;
   virtual HostWeight get(std::string_view name) const = 0;
+  /// M13-P0：源数据是否为只读文件 mmap（可按页 cudaHostRegisterReadOnly；非 mmap 需自有 pinned 副本）。
+  virtual bool raw_mmap() const noexcept { return false; }
 };
 
 /// 真实 GGUF：mmap 原始字节（块量化保持 GGUF 原块，不解码成 F32）。
 class GgufWeightSource final : public WeightSource {
  public:
   explicit GgufWeightSource(const GgufWeightTable& wt) : wt_(wt) {}
+  bool raw_mmap() const noexcept override { return true; }
   HostWeight get(std::string_view name) const override {
     GgufWeightTable::RawWeightView v;
     if (!wt_.raw_view(name, v)) return HostWeight{};
@@ -1598,6 +1601,7 @@ struct DevRouteSingleRuntime {
   std::size_t arena_bytes = 0;
   std::size_t full_arena_bytes = 0;
   std::vector<std::pair<std::uintptr_t, std::size_t>> registered;
+  std::vector<void*> pinned_bufs;
   std::size_t registered_bytes = 0;
   std::size_t total_expert_bytes = 0;
   std::uint32_t n_classes = 0;
@@ -1615,6 +1619,8 @@ inline void devroute_single_release(DevRouteSingleRuntime& r) {
     (void)cudaHostUnregister(reinterpret_cast<void*>(pr.first));
   }
   r.registered.clear();
+  for (void* p : r.pinned_bufs) (void)cudaFreeHost(p);
+  r.pinned_bufs.clear();
   auto free_dev = [](auto*& p) {
     if (p != nullptr) {
       (void)cudaFree(reinterpret_cast<void*>(p));
@@ -3839,6 +3845,13 @@ bool FastForward::dev_route_prepare() {
   }
 
   // ---- host-mapped + device arena（真实 bundle：全专家字节 > 预算）----
+  // 若 (i) 实验：需显式 PT10_GPU_DEVICE_ROUTE_SINGLE_UVA=1（cudaHostRegister 20GB 一次
+  // ~12-24s + 20GB pinned 主机内存，32 步 decode 下得不偿失）；否则按方案 (ii) 自动回退
+  // 旧逐层同步路径（输出逐字节不变，route_syncs 不变），不阻塞主路径。
+  {
+    const char* uva = std::getenv("PT10_GPU_DEVICE_ROUTE_SINGLE_UVA");
+    if (uva == nullptr || std::strcmp(uva, "1") != 0) return fail();
+  }
   r.mode = 2;
   // 尺寸 class（按 slice_bytes 归类；≤8 类，否则回退旧路径）。
   std::map<std::uint32_t, std::uint32_t> cls_of;
@@ -3882,10 +3895,10 @@ bool FastForward::dev_route_prepare() {
   std::uint64_t arena_off = 0;
   const std::uint64_t arena_addr = reinterpret_cast<std::uint64_t>(arena);
   for (std::size_t c = 0; c < n_classes; ++c) {
-    const std::uint64_t share =
-        static_cast<std::uint64_t>(arena_bytes) * (cls_count[c] * cls_slot_bytes[c]) /
-        (total_demand != 0 ? total_demand : 1);
-    const std::uint64_t nslots64 = share / cls_slot_bytes[c];
+    // nslots = arena_bytes * count / total_demand（slot_bytes 约去；long double 避免乘法溢出）。
+    const std::uint64_t nslots64 = static_cast<std::uint64_t>(
+        static_cast<long double>(arena_bytes) * static_cast<long double>(cls_count[c]) /
+        static_cast<long double>(total_demand != 0 ? total_demand : 1));
     if (nslots64 < min_slots) return fail();
     const std::uint32_t nslots = static_cast<std::uint32_t>(
         std::min<std::uint64_t>(nslots64, 0x7FFFFFFFull));
@@ -3905,65 +3918,93 @@ bool FastForward::dev_route_prepare() {
   r.n_classes = static_cast<std::uint32_t>(n_classes);
   r.n_slots_total = owner_off;
 
-  // 注册 host mmap 区间（页面合并后 cudaHostRegisterReadOnly|Mapped）。
-  std::vector<std::pair<std::uintptr_t, std::size_t>> raw_ranges;
-  for (std::uint32_t l = 0; l < n_layers; ++l) {
-    if (!g_.layer_moe[l]) continue;
-    for (int role = 0; role < 3; ++role) {
-      const HostWeight& h = hws[static_cast<std::size_t>(l) * 3 + role];
-      const std::uintptr_t a = reinterpret_cast<std::uintptr_t>(h.data) & ~static_cast<std::uintptr_t>(4095);
-      const std::uintptr_t e = (reinterpret_cast<std::uintptr_t>(h.data) + h.n_bytes + 4095u) &
-                               ~static_cast<std::uintptr_t>(4095);
-      raw_ranges.emplace_back(a, static_cast<std::size_t>(e - a));
-    }
-  }
-  std::sort(raw_ranges.begin(), raw_ranges.end());
-  std::vector<std::pair<std::uintptr_t, std::size_t>> merged;
-  for (const auto& pr : raw_ranges) {
-    if (!merged.empty() && pr.first <= merged.back().first + merged.back().second) {
-      const std::uintptr_t end = pr.first + pr.second;
-      const std::uintptr_t cur_end = merged.back().first + merged.back().second;
-      if (end > cur_end) merged.back().second = static_cast<std::size_t>(end - merged.back().first);
-    } else {
-      merged.push_back(pr);
-    }
-  }
-  r.registered.reserve(merged.size());
-  for (const auto& pr : merged) {
-    cudaError_t err = cudaHostRegister(reinterpret_cast<void*>(pr.first), pr.second,
-                                       cudaHostRegisterReadOnly | cudaHostRegisterMapped);
-    if (err != cudaSuccess) {
-      (void)cudaGetLastError();
-      err = cudaHostRegister(reinterpret_cast<void*>(pr.first), pr.second, cudaHostRegisterMapped);
-    }
-    if (err != cudaSuccess) return fail();
-    r.registered.emplace_back(pr.first, pr.second);
-    r.registered_bytes += pr.second;
-  }
-  std::vector<std::uint64_t> range_dev(merged.size(), 0);
-  for (std::size_t i = 0; i < merged.size(); ++i) {
-    void* dp = nullptr;
-    if (cudaHostGetDevicePointer(&dp, reinterpret_cast<void*>(merged[i].first), 0) != cudaSuccess) {
-      return fail();
-    }
-    range_dev[i] = reinterpret_cast<std::uint64_t>(dp);
-  }
-  auto dev_ptr_of = [&](const void* host_ptr) -> std::uint64_t {
-    const std::uintptr_t a = reinterpret_cast<std::uintptr_t>(host_ptr);
-    for (std::size_t i = 0; i < merged.size(); ++i) {
-      if (a >= merged[i].first && a < merged[i].first + merged[i].second) {
-        return range_dev[i] + static_cast<std::uint64_t>(a - merged[i].first);
+  // 取得每 (l,role) 张量的 device-accessible 基址：
+  //   - mmap 源：页面合并后 cudaHostRegisterReadOnly|Mapped（只读映射，含邻近页也只被设备读）；
+  //   - 非 mmap 源（合成 F32 host 向量）：拷入自有 cudaHostAllocMapped pinned 缓冲（避免按页注册
+  //     覆盖堆上其它对象）。
+  std::vector<std::uint64_t> tensor_dev(static_cast<std::size_t>(n_layers) * 3, 0);
+  if (src_.raw_mmap()) {
+    std::vector<std::pair<std::uintptr_t, std::size_t>> raw_ranges;
+    for (std::uint32_t l = 0; l < n_layers; ++l) {
+      if (!g_.layer_moe[l]) continue;
+      for (int role = 0; role < 3; ++role) {
+        const HostWeight& h = hws[static_cast<std::size_t>(l) * 3 + role];
+        const std::uintptr_t a =
+            reinterpret_cast<std::uintptr_t>(h.data) & ~static_cast<std::uintptr_t>(4095);
+        const std::uintptr_t e = (reinterpret_cast<std::uintptr_t>(h.data) + h.n_bytes + 4095u) &
+                                 ~static_cast<std::uintptr_t>(4095);
+        raw_ranges.emplace_back(a, static_cast<std::size_t>(e - a));
       }
     }
-    return 0;
-  };
+    std::sort(raw_ranges.begin(), raw_ranges.end());
+    std::vector<std::pair<std::uintptr_t, std::size_t>> merged;
+    for (const auto& pr : raw_ranges) {
+      if (!merged.empty() && pr.first <= merged.back().first + merged.back().second) {
+        const std::uintptr_t end = pr.first + pr.second;
+        const std::uintptr_t cur_end = merged.back().first + merged.back().second;
+        if (end > cur_end) merged.back().second = static_cast<std::size_t>(end - merged.back().first);
+      } else {
+        merged.push_back(pr);
+      }
+    }
+    r.registered.reserve(merged.size());
+    for (const auto& pr : merged) {
+      cudaError_t err = cudaHostRegister(reinterpret_cast<void*>(pr.first), pr.second,
+                                         cudaHostRegisterReadOnly | cudaHostRegisterMapped);
+      if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        err = cudaHostRegister(reinterpret_cast<void*>(pr.first), pr.second, cudaHostRegisterMapped);
+      }
+      if (err != cudaSuccess) return fail();
+      r.registered.emplace_back(pr.first, pr.second);
+      r.registered_bytes += pr.second;
+    }
+    std::vector<std::uint64_t> range_dev(merged.size(), 0);
+    for (std::size_t i = 0; i < merged.size(); ++i) {
+      void* dp = nullptr;
+      if (cudaHostGetDevicePointer(&dp, reinterpret_cast<void*>(merged[i].first), 0) !=
+          cudaSuccess) {
+        return fail();
+      }
+      range_dev[i] = reinterpret_cast<std::uint64_t>(dp);
+    }
+    for (std::uint32_t l = 0; l < n_layers; ++l) {
+      if (!g_.layer_moe[l]) continue;
+      for (int role = 0; role < 3; ++role) {
+        const std::size_t k = static_cast<std::size_t>(l) * 3 + role;
+        const std::uintptr_t a = reinterpret_cast<std::uintptr_t>(hws[k].data);
+        for (std::size_t i = 0; i < merged.size(); ++i) {
+          if (a >= merged[i].first && a < merged[i].first + merged[i].second) {
+            tensor_dev[k] = range_dev[i] + static_cast<std::uint64_t>(a - merged[i].first);
+            break;
+          }
+        }
+        if (tensor_dev[k] == 0) return fail();
+      }
+    }
+  } else {
+    for (std::uint32_t l = 0; l < n_layers; ++l) {
+      if (!g_.layer_moe[l]) continue;
+      for (int role = 0; role < 3; ++role) {
+        const std::size_t k = static_cast<std::size_t>(l) * 3 + role;
+        const HostWeight& h = hws[k];
+        void* buf = nullptr;
+        if (cudaHostAlloc(&buf, h.n_bytes, cudaHostAllocMapped) != cudaSuccess) return fail();
+        r.pinned_bufs.push_back(buf);
+        if (std::memcpy(buf, h.data, h.n_bytes) == nullptr) return fail();
+        void* dp = nullptr;
+        if (cudaHostGetDevicePointer(&dp, buf, 0) != cudaSuccess) return fail();
+        tensor_dev[k] = reinterpret_cast<std::uint64_t>(dp);
+        r.registered_bytes += h.n_bytes;
+      }
+    }
+  }
   std::vector<std::uint64_t> host_ptrs(n_ptr, 0);
   for (std::uint32_t l = 0; l < n_layers; ++l) {
     if (!g_.layer_moe[l]) continue;
     for (int role = 0; role < 3; ++role) {
       const std::size_t k = static_cast<std::size_t>(l) * 3 + role;
-      const HostWeight& h = hws[k];
-      const std::uint64_t base = dev_ptr_of(h.data);
+      const std::uint64_t base = tensor_dev[k];
       if (base == 0) return fail();
       const std::size_t sb = role_slice_bytes[k];
       for (std::uint64_t e = 0; e < n_experts; ++e) {
