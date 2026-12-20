@@ -1646,12 +1646,20 @@ struct TpDecodeGraphCache {
   std::uint64_t hits = 0;
   std::uint64_t captures = 0;
 
+  // M15.5：lm_topk 稀疏写回跟踪（避免每步 248320-float / 1MB memset）
+  const float* last_logits_ptr = nullptr;
+  std::size_t last_logits_size = 0;
+  std::vector<std::uint32_t> last_logits_ids;
+
   void clear_execs() {
     for (cudaGraphExec_t e : seg_execs) {
       if (e != nullptr) cudaGraphExecDestroy(e);
     }
     seg_execs.clear();
     ple_layers.clear();
+    last_logits_ids.clear();
+    last_logits_ptr = nullptr;
+    last_logits_size = 0;
     valid = false;
   }
 
@@ -5581,14 +5589,24 @@ bool TpFastForward::try_run_decode_graph() {
       std::partial_sort(cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(take),
                         cands.end(), better);
     }
-    if (logits_->size() != g_.vocab) {
+    if (logits_->size() == g_.vocab && logits_->data() == gc.last_logits_ptr &&
+        gc.last_logits_size == g_.vocab && !gc.last_logits_ids.empty()) {
+      for (std::uint32_t old_id : gc.last_logits_ids) {
+        (*logits_)[old_id] = -1.0e30f;
+      }
+    } else if (logits_->size() != g_.vocab) {
       logits_->assign(g_.vocab, -1.0e30f);
     } else {
       std::fill(logits_->begin(), logits_->end(), -1.0e30f);
     }
+    gc.last_logits_ids.clear();
+    gc.last_logits_ids.reserve(take);
     for (std::size_t i = 0; i < take; ++i) {
       (*logits_)[cands[i].id] = cands[i].val;
+      gc.last_logits_ids.push_back(cands[i].id);
     }
+    gc.last_logits_ptr = logits_->data();
+    gc.last_logits_size = g_.vocab;
   }
 
   state_cache_commit();
@@ -5616,6 +5634,137 @@ void TpFastForward::run() {
   max_pos_ = pos_base_ + static_cast<std::uint32_t>(ntok_);
   progress_ = std::getenv("PT10_GPU_PROGRESS") != nullptr;
   stats_ = std::getenv("PT10_GPU_STATS") != nullptr;
+
+  // M15.5：零分配 CUDA Graph 稳态快路径（跳过 cudaMemGetInfo / 40 层检查 / ppool cudaMalloc+cudaFree / dev_route_prepare）。
+  if (ntok_ == 1 && !progress_ && parse_tp_graph_enabled() && !gpu_ple_env_enabled()) {
+    const char* sr = std::getenv("PT10_GPU_STATE_RESIDENT");
+    const char* dr = std::getenv("PT10_GPU_DEVICE_ROUTE");
+    if (sr != nullptr && sr[0] == '1' && sr[1] == '\0' && dr != nullptr && dr[0] == '1' &&
+        dr[1] == '\0') {
+      TpDecodeGraphCache& gc = tp_decode_graph_cache();
+      TpStateCache& sc = tp_state_cache();
+      if (gc.valid && gc.ple_layers.empty() && gc.seg_execs.size() == 1 &&
+          gc.seg_execs[0] != nullptr && sc.valid && sc.resident_owned &&
+          sc.resident_owner == &st_ && sc.cached_position == pos_base_ && sc.cap_pos >= max_pos_) {
+        const int dev = tp_current_cuda_device();
+        const std::uint32_t n_pos = pos_base_ + 1;
+        const bool attn_fast = (n_pos > 8);
+        const bool qsa_active = (g_.indexer && g_.qsa_topk > 0 && n_pos > g_.qsa_topk);
+        const int lm_topk = parse_tp_lmhead_topk();
+        const char* hq = std::getenv("PT10_HC_Q8_DIRECT");
+        const bool want_hc_q8 = !(hq != nullptr && hq[0] == '0' && hq[1] == '\0');
+        const char* gs = std::getenv("PT10_GPU_TP_GDN_SHARD");
+        const bool want_gdn_env = (gs != nullptr && gs[0] == '1' && gs[1] == '\0');
+        if (dev == gc.key.device && gc.key.geom_hash == sc.geom_hash &&
+            gc.key.weight_table == reinterpret_cast<std::uintptr_t>(&w_) &&
+            gc.key.rt_ptr == reinterpret_cast<std::uintptr_t>(&rt_) &&
+            gc.key.state_alloc_gen == sc.alloc_gen && gc.key.cap_pos == sc.cap_pos &&
+            gc.key.attn_fast == attn_fast && gc.key.qsa_active == qsa_active &&
+            !gc.key.ple_on && gc.key.hc_q8_direct == want_hc_q8 &&
+            gc.key.gdn_shard == want_gdn_env &&
+            gc.key.want_last_hidden == (last_hidden_ != nullptr) &&
+            gc.key.want_logits == (logits_ != nullptr) && gc.key.lm_topk == lm_topk &&
+            gc.key.weight_evictions == gpu_tp_weight_cache_info().evictions &&
+            gc.key.expert_evictions == gpu_tp_expert_cache_info().evictions) {
+          stream_ = gc.stream;
+          CommStreamGuard cguard(stream_);
+          run_t0_ = Clock::now();
+          *gc.h_pos = static_cast<std::int32_t>(pos_base_);
+          ck(cudaMemcpyAsync(gc.d_pos, gc.h_pos, sizeof(std::int32_t), cudaMemcpyHostToDevice,
+                             stream_),
+             "tp graph fast d_pos H2D");
+          init_embedding_decode(gc.d_emb_row_raw, gc.d_emb_partial, gc.d_stack0);
+          ck(cudaGraphLaunch(gc.seg_execs[0], stream_), "tp graph fast launch");
+          if (logits_ != nullptr && !gc.lm_topk_active) {
+            if (logits_->size() != g_.vocab) {
+              logits_->assign(g_.vocab, 0.0f);
+            }
+            ck(cudaMemcpyAsync(logits_->data(), gc.d_whole_logits,
+                               static_cast<std::size_t>(g_.vocab) * sizeof(float),
+                               cudaMemcpyDeviceToHost, stream_),
+               "tp graph fast logits D2H");
+          }
+          ck(cudaStreamSynchronize(stream_), "tp graph fast sync");
+          const Clock::time_point t_done = Clock::now();
+          if (*gc.h_err != 0) {
+            throw Error(Error::Code::InvalidArgument,
+                        "gpu_model tp: devroute expert id out of range (graph fast)");
+          }
+          if (last_hidden_ != nullptr) {
+            last_hidden_->assign(gc.h_last_hidden, gc.h_last_hidden + g_.hidden);
+          }
+          if (logits_ != nullptr && gc.lm_topk_active) {
+            struct Cand {
+              float val;
+              std::uint32_t id;
+            };
+            const std::size_t tp_sz = static_cast<std::size_t>(tp_.tp());
+            const int k_eff = gc.k_eff;
+            const std::size_t n_pair_floats = gc.n_pair_floats;
+            std::vector<Cand> cands;
+            cands.reserve(tp_sz * static_cast<std::size_t>(k_eff));
+            for (std::size_t r = 0; r < tp_sz; ++r) {
+              const float* base = gc.h_pairs + r * n_pair_floats;
+              for (int k = 0; k < k_eff; ++k) {
+                const float v = base[2 * k + 0];
+                std::uint32_t gid = 0xFFFFFFFFu;
+                std::memcpy(&gid, &base[2 * k + 1], sizeof(std::uint32_t));
+                if (gid != 0xFFFFFFFFu && gid < g_.vocab && !std::isnan(v)) {
+                  cands.push_back(Cand{v, gid});
+                }
+              }
+            }
+            auto better = [](const Cand& a, const Cand& b) {
+              if (a.val != b.val) return a.val > b.val;
+              return a.id < b.id;
+            };
+            const std::size_t take =
+                std::min<std::size_t>(static_cast<std::size_t>(lm_topk), cands.size());
+            if (take > 0) {
+              std::partial_sort(cands.begin(),
+                                cands.begin() + static_cast<std::ptrdiff_t>(take), cands.end(),
+                                better);
+            }
+            if (logits_->size() == g_.vocab && logits_->data() == gc.last_logits_ptr &&
+                gc.last_logits_size == g_.vocab && !gc.last_logits_ids.empty()) {
+              for (std::uint32_t old_id : gc.last_logits_ids) {
+                (*logits_)[old_id] = -1.0e30f;
+              }
+            } else if (logits_->size() != g_.vocab) {
+              logits_->assign(g_.vocab, -1.0e30f);
+            } else {
+              std::fill(logits_->begin(), logits_->end(), -1.0e30f);
+            }
+            gc.last_logits_ids.clear();
+            gc.last_logits_ids.reserve(take);
+            for (std::size_t i = 0; i < take; ++i) {
+              (*logits_)[cands[i].id] = cands[i].val;
+              gc.last_logits_ids.push_back(cands[i].id);
+            }
+            gc.last_logits_ptr = logits_->data();
+            gc.last_logits_size = g_.vocab;
+          }
+          sc.cached_position = max_pos_;
+          st_.position = max_pos_;
+          ++gc.hits;
+          if (stats_) {
+            const double total_ms =
+                std::chrono::duration<double, std::milli>(t_done - run_t0_).count();
+            std::fprintf(stderr,
+                         "[gpu-model-tp-fast] rank=%u tp=%u layers=%u tokens=%zu graph=1 hit=1 "
+                         "fast=1 captures=%llu hits=%llu segs=1 layers_wall=%.2f ms "
+                         "final_wall=0.00 ms\n",
+                         tp_.tp_rank(), tp_.tp(), g_.n_layers, ntok_,
+                         (unsigned long long)gc.captures, (unsigned long long)gc.hits, total_ms);
+            std::fflush(stderr);
+          }
+          return;
+        }
+      }
+    }
+  }
+  // 非图快路径（如 prefill 或回退 eager）可能写入全量 logits，清空稀疏追踪。
+  tp_decode_graph_cache().last_logits_ids.clear();
   moe_batch_mode_ = parse_moe_batch_mode();
   moe_batch_enabled_ = moe_batch_mode_ == MoeBatchMode::On ||
                        (moe_batch_mode_ == MoeBatchMode::Auto && ntok_ >= kMoeBatchThreshold);

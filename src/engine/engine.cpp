@@ -463,9 +463,9 @@ int gpu_worker_main(std::uint32_t rank, int ctrl_fd, const RealEngineOptions& op
       }
       // 所有 rank 都以非空输出指针进入，保证集合通信代码路径一致（避免条件分支死锁）。
       // 复用 worker_hidden/worker_logits 避免每 decode 步重复分配/释放 1 MiB。
+      // M15.5：后台 monitor 线程每 10ms 采样 + finalize 查 peak_device_bytes，不再在每步同步调 cudaMemGetInfo。
       model::gpu_forward_hc_tp(geom, profile, *table, tokens, state, &worker_hidden,
                                &worker_logits, pv, *rt);
-      (void)monitor.peak_bytes();
       return state.position;
     };
     ops.peak_device_bytes = [&monitor]() -> std::uint64_t { return monitor.peak_bytes(); };

@@ -34,9 +34,6 @@ std::uint32_t sample_token(const std::vector<float>& logits, const SamplingParam
   if (logits.empty()) {
     throw Error(Error::Code::InvalidArgument, "sampler: empty logits");
   }
-  std::vector<float> work = logits;
-  apply_penalties(work, params, buf);
-
   auto argmax_of = [](const std::vector<float>& v) -> std::uint32_t {
     std::size_t best = 0;
     for (std::size_t i = 1; i < v.size(); ++i) {
@@ -44,6 +41,15 @@ std::uint32_t sample_token(const std::vector<float>& logits, const SamplingParam
     }
     return static_cast<std::uint32_t>(best);
   };
+
+  // M15.5 零拷贝快路径：贪心且无惩罚项时直接扫描 logits，免除每 token 1MB 拷贝+惩罚遍历。
+  const bool no_penalties =
+      (params.repetition_penalty <= 0.0f || params.repetition_penalty == 1.0f) &&
+      params.frequency_penalty == 0.0f && params.presence_penalty == 0.0f;
+  if (params.greedy() && no_penalties) return argmax_of(logits);
+
+  std::vector<float> work = logits;
+  apply_penalties(work, params, buf);
 
   // temp<=0 贪心（SamplingParams::greedy()）
   if (params.greedy()) return argmax_of(work);
