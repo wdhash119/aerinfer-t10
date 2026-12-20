@@ -135,7 +135,8 @@ __global__ __launch_bounds__(kAttnThreads) void full_attn_batch_fast_kernel(
     const float* __restrict__ q_batch, long long q_stride, const float* __restrict__ keys,
     const float* __restrict__ values, long long kv_stride, long long n_heads,
     long long n_kv_heads, long long head_dim, const float* __restrict__ gates,
-    long long gate_stride, float* __restrict__ ys, long long y_stride, long long pos_base) {
+    long long gate_stride, float* __restrict__ ys, long long y_stride, long long pos_base,
+    const std::int32_t* __restrict__ d_pos_base) {
   constexpr int kVecDim = 4 * VEC;  // 每 lane 负责的维数
   __shared__ float sh_m[kAttnWarps];
   __shared__ float sh_l[kAttnWarps];
@@ -144,7 +145,8 @@ __global__ __launch_bounds__(kAttnThreads) void full_attn_batch_fast_kernel(
   const long long blk = (long long)blockIdx.x;
   const long long t = blk / n_heads;
   const long long h = blk - t * n_heads;
-  const long long n_pos = pos_base + t + 1;
+  const long long pb = (d_pos_base != nullptr) ? static_cast<long long>(*d_pos_base) : pos_base;
+  const long long n_pos = pb + t + 1;
   const float* q = q_batch + t * q_stride;
   const float* gate = gates + t * gate_stride;
   float* y = ys + t * y_stride;
@@ -319,27 +321,70 @@ void gpu_full_attn_batch_dense(const float* q_batch, std::int64_t q_stride, cons
       full_attn_batch_fast_kernel<1, true><<<grid, block, 0, s>>>(
           q_batch, (long long)q_stride, keys, values, (long long)kv_stride, (long long)n_heads,
           (long long)n_kv_heads, (long long)head_dim, gates, (long long)gate_stride, ys,
-          (long long)y_stride, pos_base_ll);
+          (long long)y_stride, pos_base_ll, nullptr);
     } else {
       full_attn_batch_fast_kernel<1, false><<<grid, block, 0, s>>>(
           q_batch, (long long)q_stride, keys, values, (long long)kv_stride, (long long)n_heads,
           (long long)n_kv_heads, (long long)head_dim, gates, (long long)gate_stride, ys,
-          (long long)y_stride, pos_base_ll);
+          (long long)y_stride, pos_base_ll, nullptr);
     }
   } else {
     if (head_dim == 256) {
       full_attn_batch_fast_kernel<2, true><<<grid, block, 0, s>>>(
           q_batch, (long long)q_stride, keys, values, (long long)kv_stride, (long long)n_heads,
           (long long)n_kv_heads, (long long)head_dim, gates, (long long)gate_stride, ys,
-          (long long)y_stride, pos_base_ll);
+          (long long)y_stride, pos_base_ll, nullptr);
     } else {
       full_attn_batch_fast_kernel<2, false><<<grid, block, 0, s>>>(
           q_batch, (long long)q_stride, keys, values, (long long)kv_stride, (long long)n_heads,
           (long long)n_kv_heads, (long long)head_dim, gates, (long long)gate_stride, ys,
-          (long long)y_stride, pos_base_ll);
+          (long long)y_stride, pos_base_ll, nullptr);
     }
   }
   ck(cudaGetLastError(), "gpu_full_attn_batch_dense launch");
+}
+
+void gpu_full_attn_batch_dense_dpos(const float* q_batch, std::int64_t q_stride, const float* keys,
+                                    const float* values, std::int64_t kv_stride,
+                                    std::int64_t n_heads, std::int64_t n_kv_heads,
+                                    std::int64_t head_dim, const float* gates,
+                                    std::int64_t gate_stride, float* ys, std::int64_t y_stride,
+                                    std::int64_t ntok, const std::int32_t* d_pos_base,
+                                    void* stream) {
+  if (n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 || n_heads % n_kv_heads != 0 ||
+      head_dim > 256 || ntok < 0 || d_pos_base == nullptr) {
+    throw Error(Error::Code::InvalidArgument, "gpu_full_attn_batch_dense_dpos: invalid args");
+  }
+  if (ntok == 0) return;
+  const dim3 grid((unsigned)(ntok * n_heads));
+  const dim3 block(kAttnThreads);
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  if (head_dim <= 128) {
+    if (head_dim == 128) {
+      full_attn_batch_fast_kernel<1, true><<<grid, block, 0, s>>>(
+          q_batch, (long long)q_stride, keys, values, (long long)kv_stride, (long long)n_heads,
+          (long long)n_kv_heads, (long long)head_dim, gates, (long long)gate_stride, ys,
+          (long long)y_stride, 0, d_pos_base);
+    } else {
+      full_attn_batch_fast_kernel<1, false><<<grid, block, 0, s>>>(
+          q_batch, (long long)q_stride, keys, values, (long long)kv_stride, (long long)n_heads,
+          (long long)n_kv_heads, (long long)head_dim, gates, (long long)gate_stride, ys,
+          (long long)y_stride, 0, d_pos_base);
+    }
+  } else {
+    if (head_dim == 256) {
+      full_attn_batch_fast_kernel<2, true><<<grid, block, 0, s>>>(
+          q_batch, (long long)q_stride, keys, values, (long long)kv_stride, (long long)n_heads,
+          (long long)n_kv_heads, (long long)head_dim, gates, (long long)gate_stride, ys,
+          (long long)y_stride, 0, d_pos_base);
+    } else {
+      full_attn_batch_fast_kernel<2, false><<<grid, block, 0, s>>>(
+          q_batch, (long long)q_stride, keys, values, (long long)kv_stride, (long long)n_heads,
+          (long long)n_kv_heads, (long long)head_dim, gates, (long long)gate_stride, ys,
+          (long long)y_stride, 0, d_pos_base);
+    }
+  }
+  ck(cudaGetLastError(), "gpu_full_attn_batch_dense_dpos launch");
 }
 
 }  // namespace pt10::kernels

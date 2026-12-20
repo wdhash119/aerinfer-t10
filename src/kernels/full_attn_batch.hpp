@@ -70,4 +70,13 @@ void gpu_full_attn_batch_dense(const float* q_batch, std::int64_t q_stride,
                                std::int64_t ntok, std::uint32_t pos_base,
                                void* stream = nullptr);
 
+/// 设备端 *d_pos_base 驱动的批量稠密 FullAttention（供 MTP Verify CUDA Graph 捕获/回放）。
+void gpu_full_attn_batch_dense_dpos(const float* q_batch, std::int64_t q_stride,
+                                    const float* keys, const float* values, std::int64_t kv_stride,
+                                    std::int64_t n_heads, std::int64_t n_kv_heads,
+                                    std::int64_t head_dim, const float* gates,
+                                    std::int64_t gate_stride, float* ys, std::int64_t y_stride,
+                                    std::int64_t ntok, const std::int32_t* d_pos_base,
+                                    void* stream = nullptr);
+
 }  // namespace pt10::kernels
