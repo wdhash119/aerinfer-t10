@@ -3739,12 +3739,22 @@ void TpFastForward::load_mixer(std::uint32_t l, bool full, const std::string& pr
 // M13-P0：构建/校验 TP 设备路由表（只对 ntok==1 非批处理 decode 调用；失败自动回退旧路径）。
 bool TpFastForward::dev_route_prepare() {
   const arch::MoeDesc& md = p_.moe;
-  const std::uint32_t n_layers = g_.n_layers;
   const std::uint64_t n_experts = md.n_experts;
   const std::uint64_t top_k = md.experts_per_token;
   const std::uint64_t hidden = g_.hidden;
   const std::uint64_t exp_w = md.intermediate;
   if (md.n_experts == 0 || top_k == 0 || exp_w == 0) return false;
+  bool has_mtp_moe = false;
+  if (const char* mtp_env = std::getenv("PT10_GPU_TP_MTP");
+      mtp_env != nullptr && std::strcmp(mtp_env, "1") == 0) {
+    HostFull hm;
+    const std::string mg =
+        adapter_->tensor_name(p_, g_.n_layers, arch::TensorRole::MoeExpGateUp);
+    if (host_full(mg, hm) && hm.rows == n_experts * exp_w && hm.cols == hidden) {
+      has_mtp_moe = true;
+    }
+  }
+  const std::uint32_t n_layers = g_.n_layers + (has_mtp_moe ? 1u : 0u);
   if (top_k > 32 || static_cast<std::uint64_t>(n_layers) * n_experts * 3 > 0xFFFFFFFEull) return false;
   const int dev = tp_current_cuda_device();
   {
@@ -3783,7 +3793,7 @@ bool TpFastForward::dev_route_prepare() {
   mix(exp_w);
   const char* roles[3] = {"tp_exp_gate", "tp_exp_up", "tp_exp_down"};
   for (std::uint32_t l = 0; l < n_layers; ++l) {
-    if (!g_.layer_moe[l]) continue;
+    if (l < g_.n_layers && !g_.layer_moe[l]) continue;
     const std::string gate_name = adapter_->tensor_name(p_, l, arch::TensorRole::MoeExpGateUp);
     const std::string up_name = moe_up_exps_name(gate_name);
     const std::string down_name = adapter_->tensor_name(p_, l, arch::TensorRole::MoeExpDown);
@@ -3836,7 +3846,8 @@ bool TpFastForward::dev_route_prepare() {
   dr.fast_rank = tp_.tp_rank();
   dr.fast_tp = tp_.tp();
   for (std::uint32_t l = 0; l < n_layers; ++l) {
-    if (g_.layer_moe[l] && allr[static_cast<std::size_t>(l) * 3].data != nullptr) {
+    if ((l == g_.n_layers || g_.layer_moe[l]) &&
+        allr[static_cast<std::size_t>(l) * 3].data != nullptr) {
       dr.fast_layer0 = l;
       dr.fast_data0 = reinterpret_cast<std::uintptr_t>(allr[static_cast<std::size_t>(l) * 3].data);
       break;
@@ -3859,7 +3870,7 @@ bool TpFastForward::dev_route_prepare() {
   std::size_t total_aligned = 0;
   std::size_t n_owned_slices = 0;
   for (std::uint32_t l = 0; l < n_layers; ++l) {
-    if (!g_.layer_moe[l]) continue;
+    if (l < g_.n_layers && !g_.layer_moe[l]) continue;
     for (int role = 0; role < 3; ++role) {
       const RawExps& r = allr[static_cast<std::size_t>(l) * 3 + role];
       for (std::uint64_t e = 0; e < n_experts; ++e) {
@@ -3880,7 +3891,7 @@ bool TpFastForward::dev_route_prepare() {
   std::uint64_t preload_error = 0;
   try {
     for (std::uint32_t l = 0; l < n_layers && preload_error == 0; ++l) {
-      if (!g_.layer_moe[l]) continue;
+      if (l < g_.n_layers && !g_.layer_moe[l]) continue;
       for (int role = 0; role < 3 && preload_error == 0; ++role) {
         const RawExps& r = allr[static_cast<std::size_t>(l) * 3 + role];
         std::unordered_map<std::uint64_t, const void*> tmp;
@@ -7755,38 +7766,26 @@ void TpFastForward::embed_single_token(int tok_id, float* d_emb_out) {
     throw Error(Error::Code::Contract, "gpu_model tp mtp: missing weight", "token_embd");
   }
   const std::size_t rb = row_bytes_or_throw(h.dtype, hidden, "token_embd", tok_name);
-  const parallel::TpWeightView v = tp_.view(tok_name, hidden, g_.vocab);
-  const bool emb_split = v.mode == parallel::TpShardMode::VocabSplit ||
-                         v.mode == parallel::TpShardMode::RowSplit;
-  const std::uint64_t emb_rb = emb_split ? v.rows_begin : 0;
-  const std::uint64_t emb_re = emb_split ? v.rows_end : g_.vocab;
   if (tok_id < 0 || static_cast<std::uint64_t>(tok_id) >= g_.vocab) {
     throw Error(Error::Code::InvalidArgument, "gpu_model tp mtp: token id out of vocab");
   }
   const std::uint64_t utok = static_cast<std::uint64_t>(tok_id);
-  if (utok >= emb_rb && utok < emb_re) {
-    const void* src_row = static_cast<const std::uint8_t*>(h.data) + utok * rb;
-    if (h.dtype == DType::F32) {
-      h2d(d_emb_out, src_row, hidden * sizeof(float), "mtp emb H2D");
-    } else {
-      void* row_raw = ppool_.alloc(rb, "mtp_emb_row_raw");
-      h2d(row_raw, src_row, rb, "mtp emb H2D");
-      if (h.dtype == DType::BF16) {
-        glue::cast_bf16_to_f32(static_cast<const std::uint16_t*>(row_raw), d_emb_out, hidden,
-                               nullptr);
-      } else if (h.dtype == DType::F16) {
-        glue::cast_f16_to_f32(static_cast<const std::uint16_t*>(row_raw), d_emb_out, hidden,
-                              nullptr);
-      } else {
-        kernels::dequant_row(row_raw, h.dtype, static_cast<std::int64_t>(hidden), d_emb_out,
-                             nullptr);
-      }
-    }
+  const void* src_row = static_cast<const std::uint8_t*>(h.data) + utok * rb;
+  if (h.dtype == DType::F32) {
+    h2d(d_emb_out, src_row, hidden * sizeof(float), "mtp emb H2D");
   } else {
-    glue::zero_fill(d_emb_out, hidden, nullptr);
-  }
-  if (emb_split) {
-    parallel::tp_allreduce_sum(rt_, d_emb_out, hidden);
+    void* row_raw = ppool_.alloc(rb, "mtp_emb_row_raw");
+    h2d(row_raw, src_row, rb, "mtp emb H2D");
+    if (h.dtype == DType::BF16) {
+      glue::cast_bf16_to_f32(static_cast<const std::uint16_t*>(row_raw), d_emb_out, hidden,
+                             nullptr);
+    } else if (h.dtype == DType::F16) {
+      glue::cast_f16_to_f32(static_cast<const std::uint16_t*>(row_raw), d_emb_out, hidden,
+                            nullptr);
+    } else {
+      kernels::dequant_row(row_raw, h.dtype, static_cast<std::int64_t>(hidden), d_emb_out,
+                           nullptr);
+    }
   }
 }
 
@@ -7807,6 +7806,22 @@ void TpFastForward::run_mtp_one(const float* d_in_stack, int tok_id, std::uint32
     cur_layer_ = mtp_l;
     cur_full_ = true;
     dev_route_ = false;
+    {
+      const TpDevRouteRuntime& dr = tp_devroute_runtime();
+      if (dr.built && dr.active && mtp_l < dr.n_layers) {
+        if (dr_prod_ == nullptr) {
+          const std::size_t kprod = static_cast<std::size_t>(p_.moe.experts_per_token) *
+                                    static_cast<std::size_t>(p_.moe.intermediate);
+          dr_prod_ = palloc(kprod, "mtp_blk40_devroute_prod");
+        }
+        if (dr_err_ == nullptr) {
+          dr_err_ = static_cast<std::int32_t*>(
+              ppool_.alloc(sizeof(std::int32_t), "mtp_blk40_devroute_err"));
+          ck(cudaMemsetAsync(dr_err_, 0, sizeof(std::int32_t), 0), "mtp blk40 devroute err clear");
+        }
+        dev_route_ = true;
+      }
+    }
     const std::uint32_t plan_l = last_full_layer_idx();
     mtp_cache_.mtp_layer = mtp_l;
     mtp_cache_.plan_layer = plan_l;

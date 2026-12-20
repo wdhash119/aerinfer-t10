@@ -1418,6 +1418,75 @@ __global__ void hc_inject_kernel(const float* __restrict__ inject_rows, long lon
   if (threadIdx.x == 0) inject_out[c] = 2.0f / (1.0f + expf(-v));
 }
 
+__global__ void hc_lo_inject_f32_kernel(const float* __restrict__ down,
+                                        const float* __restrict__ inject_rows, long long streams,
+                                        long long hidden, long long lowrank,
+                                        const float* __restrict__ xn_buf,
+                                        float* __restrict__ lo_buf,
+                                        float* __restrict__ inject_out) {
+  const long long row = (long long)blockIdx.x;
+  const bool is_lo = (row < lowrank);
+  const long long total_rows = lowrank + (inject_out != nullptr ? streams : 0);
+  if (row >= total_rows) return;
+  const long long width = streams * hidden;
+  const float* src = is_lo ? (down + row * width) : (inject_rows + (row - lowrank) * width);
+  const long long tid = (long long)threadIdx.x;
+  float acc = 0.0f;
+  for (long long i = tid; i < width; i += kThreads) {
+    acc += __ldg(&src[i]) * __ldg(&xn_buf[i]);
+  }
+  __shared__ float red[kThreads];
+  red[tid] = acc;
+  __syncthreads();
+  for (int s = kThreads / 2; s > 0; s >>= 1) {
+    if (tid < s) red[tid] += red[tid + s];
+    __syncthreads();
+  }
+  if (tid == 0) {
+    const float val = red[0] / (float)streams;
+    if (is_lo) {
+      lo_buf[row] = val / (1.0f + expf(-val));
+    } else {
+      inject_out[row - lowrank] = 2.0f / (1.0f + expf(-val));
+    }
+  }
+}
+
+__global__ void hc_gate_mixed_f32_warp256_kernel(const float* __restrict__ up, long long streams,
+                                                 long long hidden, const float* __restrict__ lo_buf,
+                                                 const float* __restrict__ xn_buf,
+                                                 float* __restrict__ mixed) {
+  const long long warp_id = (long long)(threadIdx.x >> 5);
+  const long long lane = (long long)(threadIdx.x & 31);
+  const long long d = (long long)blockIdx.x * 8 + warp_id;
+  if (d >= hidden) return;
+  float lo_reg[8];
+#pragma unroll
+  for (int b = 0; b < 8; ++b) {
+    lo_reg[b] = __ldg(&lo_buf[b * 32 + lane]);
+  }
+  float acc = 0.0f;
+  for (long long c = 0; c < streams; ++c) {
+    const float* row = up + (c * hidden + d) * 256;
+    float a[8];
+#pragma unroll
+    for (int b = 0; b < 8; ++b) {
+      a[b] = __fmul_rn(__ldg(&row[b * 32 + lane]), lo_reg[b]);
+    }
+    float v = ((a[0] + a[4]) + (a[2] + a[6])) + ((a[1] + a[5]) + (a[3] + a[7]));
+    v += __shfl_down_sync(0xffffffffu, v, 16);
+    v += __shfl_down_sync(0xffffffffu, v, 8);
+    v += __shfl_down_sync(0xffffffffu, v, 4);
+    v += __shfl_down_sync(0xffffffffu, v, 2);
+    v += __shfl_down_sync(0xffffffffu, v, 1);
+    if (lane == 0) {
+      const float g = 1.0f / (1.0f + expf(-v));
+      acc += g * __ldg(&xn_buf[c * hidden + d]);
+    }
+  }
+  if (lane == 0) mixed[d] = acc / (float)streams;
+}
+
 // inject_rows 为 null 时跳过 inject 阶段（与 CPU 参考的 inject_rows != nullptr 条件一致）。
 static void hc_read_launch(const float* xs, const float* norm, const float* down,
                            const float* up, const float* inject_rows, long long streams,
@@ -1426,6 +1495,19 @@ static void hc_read_launch(const float* xs, const float* norm, const float* down
                            float* inject_out, cudaStream_t s) {
   hc_xn_kernel<<<(int)streams, kThreads, 0, s>>>(xs, norm, streams, hidden, offset, eps, xn_buf);
   ck(cudaGetLastError(), "hc_xn launch");
+  const bool has_inject = (inject_rows != nullptr && inject_out != nullptr);
+  if (lowrank == 256) {
+    const int lo_grid = (int)(lowrank + (has_inject ? streams : 0));
+    hc_lo_inject_f32_kernel<<<lo_grid, kThreads, 0, s>>>(
+        down, has_inject ? inject_rows : nullptr, streams, hidden, lowrank, xn_buf, lo_buf,
+        has_inject ? inject_out : nullptr);
+    ck(cudaGetLastError(), "hc_lo_inject_f32 launch");
+    const int g_grid = (int)((hidden + 7) / 8);
+    hc_gate_mixed_f32_warp256_kernel<<<g_grid, kThreads, 0, s>>>(up, streams, hidden, lo_buf,
+                                                                 xn_buf, mixed);
+    ck(cudaGetLastError(), "hc_gate_mixed_f32_warp256 launch");
+    return;
+  }
   hc_lo_kernel<<<(int)lowrank, kThreads, 0, s>>>(down, streams, hidden, lowrank, xn_buf, lo_buf);
   ck(cudaGetLastError(), "hc_lo launch");
   hc_gate_kernel<<<(int)(streams * hidden), kThreads, 0, s>>>(up, streams, hidden, lowrank, lo_buf,
@@ -1433,7 +1515,7 @@ static void hc_read_launch(const float* xs, const float* norm, const float* down
   ck(cudaGetLastError(), "hc_gate launch");
   hc_mixed_kernel<<<(int)hidden, kThreads, 0, s>>>(streams, hidden, gate_buf, xn_buf, mixed);
   ck(cudaGetLastError(), "hc_mixed launch");
-  if (inject_rows != nullptr && inject_out != nullptr) {
+  if (has_inject) {
     hc_inject_kernel<<<(int)streams, kThreads, 0, s>>>(inject_rows, streams, hidden, xn_buf,
                                                        inject_out);
     ck(cudaGetLastError(), "hc_inject launch");
@@ -1598,9 +1680,10 @@ __global__ void hc_lo_inject_q8_batch_kernel(const void* __restrict__ down_q8,
                                              float* __restrict__ lo_b,
                                              float* __restrict__ inject_b) {
   const long long row = (long long)blockIdx.x;
+  const bool is_lo = (row < lowrank);
+  const long long total_rows = lowrank + (inject_b != nullptr ? streams : 0);
+  if (row >= total_rows) return;
   const long long width = streams * hidden;
-  const bool is_lo = row < lowrank;
-  if (!is_lo && inject_b == nullptr) return;
   const long long nblk = width >> 5;
   const std::size_t row_bytes = (std::size_t)nblk * sizeof(BlockQ8_0);
   const uint8_t* base = is_lo ? static_cast<const uint8_t*>(down_q8) + (std::size_t)row * row_bytes
@@ -1656,16 +1739,28 @@ __global__ void hc_gate_mixed_q8_warp256_batch_kernel(const void* __restrict__ u
                                                       const float* __restrict__ lo_b,
                                                       const float* __restrict__ xn_b,
                                                       float* __restrict__ mixed_b) {
-  __shared__ float s_lo[NTOK][256];
-#pragma unroll
-  for (int t = 0; t < NTOK; ++t) {
-    s_lo[t][threadIdx.x] = lo_b[t * 256 + threadIdx.x];
-  }
-  __syncthreads();
-
   const long long warp_id = (long long)(threadIdx.x >> 5);
   const long long lane = (long long)(threadIdx.x & 31);
   const long long d = (long long)blockIdx.x * 8 + warp_id;
+
+  __shared__ float s_lo[(NTOK > 4) ? NTOK : 1][256];
+  float lo_reg[(NTOK <= 4) ? NTOK : 1][8];
+  if constexpr (NTOK > 4) {
+#pragma unroll
+    for (int t = 0; t < NTOK; ++t) {
+      s_lo[t][threadIdx.x] = __ldg(&lo_b[t * 256 + threadIdx.x]);
+    }
+    __syncthreads();
+  } else {
+    if (d >= hidden) return;
+#pragma unroll
+    for (int t = 0; t < NTOK; ++t) {
+#pragma unroll
+      for (int b = 0; b < 8; ++b) {
+        lo_reg[t][b] = __ldg(&lo_b[t * 256 + b * 32 + lane]);
+      }
+    }
+  }
   if (d >= hidden) return;
 
   const long long width = streams * hidden;
@@ -1677,18 +1772,20 @@ __global__ void hc_gate_mixed_q8_warp256_batch_kernel(const void* __restrict__ u
   for (long long c = 0; c < streams; ++c) {
     const BlockQ8_0* blks = reinterpret_cast<const BlockQ8_0*>(
         static_cast<const uint8_t*>(up_q8) + (std::size_t)(c * hidden + d) * row_bytes);
+    const float d_lane = (lane < 8) ? pt10_half_to_float(__ldg(&blks[lane].d)) : 0.0f;
     float w[8];
 #pragma unroll
     for (int b = 0; b < 8; ++b) {
-      const float dd = pt10_half_to_float(blks[b].d);
-      w[b] = __fmul_rn(dd, (float)blks[b].qs[lane]);
+      const float dd = __shfl_sync(0xffffffffu, d_lane, b);
+      w[b] = __fmul_rn(dd, (float)__ldg(&blks[b].qs[lane]));
     }
 #pragma unroll
     for (int t = 0; t < NTOK; ++t) {
       float a[8];
 #pragma unroll
       for (int b = 0; b < 8; ++b) {
-        a[b] = __fmaf_rn(w[b], s_lo[t][b * 32 + lane], 0.0f);
+        const float lv = (NTOK <= 4) ? lo_reg[t][b] : s_lo[t][b * 32 + lane];
+        a[b] = __fmaf_rn(w[b], lv, 0.0f);
       }
       float v = ((a[0] + a[4]) + (a[2] + a[6])) + ((a[1] + a[5]) + (a[3] + a[7]));
       v += __shfl_down_sync(0xffffffffu, v, 16);
@@ -1698,7 +1795,7 @@ __global__ void hc_gate_mixed_q8_warp256_batch_kernel(const void* __restrict__ u
       v += __shfl_down_sync(0xffffffffu, v, 1);
       if (lane == 0) {
         const float g = 1.0f / (1.0f + expf(-v));
-        acc[t] += g * xn_b[t * width + c * hidden + d];
+        acc[t] += g * __ldg(&xn_b[t * width + c * hidden + d]);
       }
     }
   }
