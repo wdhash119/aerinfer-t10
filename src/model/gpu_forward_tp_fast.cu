@@ -2117,6 +2117,120 @@ inline TpMtpRuntime& tp_mtp_runtime() {
   return *r;
 }
 
+// M18-4：Draft blk.40 CUDA Graph 缓存（同时缓存 kv_exec 与 full_exec，消除每轮 eh_proj +
+// blk.40 + lm_head 主机发射间隙）。默认跟随 PT10_GPU_TP_GRAPH；可用 PT10_GPU_TP_MTP_GRAPH=0|1 覆写。
+inline bool parse_mtp_draft_graph_enabled() {
+  if (const char* e = std::getenv("PT10_GPU_TP_MTP_GRAPH")) {
+    if (e[0] == '0' && e[1] == '\0') return false;
+    if (e[0] == '1' && e[1] == '\0') return true;
+  }
+  return parse_tp_graph_enabled();
+}
+
+struct TpMtpGraphKey {
+  int device = -1;
+  std::uint64_t geom_hash = 0;
+  std::uintptr_t weight_table = 0;
+  std::uintptr_t rt_ptr = 0;
+  std::uintptr_t kv_keys = 0;
+  std::uint32_t cap_pos = 0;
+  std::uint64_t weight_evictions = 0;
+  std::uint64_t expert_evictions = 0;
+  bool attn_fast = false;
+  bool qsa_active = false;
+  bool hc_q8_direct = false;
+
+  bool operator==(const TpMtpGraphKey& o) const noexcept {
+    return device == o.device && geom_hash == o.geom_hash && weight_table == o.weight_table &&
+           rt_ptr == o.rt_ptr && kv_keys == o.kv_keys && cap_pos == o.cap_pos &&
+           weight_evictions == o.weight_evictions && expert_evictions == o.expert_evictions &&
+           attn_fast == o.attn_fast && qsa_active == o.qsa_active &&
+           hc_q8_direct == o.hc_q8_direct;
+  }
+};
+
+struct TpMtpGraphCache {
+  int device = -1;
+  cudaStream_t stream = nullptr;
+  cudaEvent_t ev_sync = nullptr;
+  DevPool ppool;
+  DevPool lpool;
+  std::int32_t* d_pos = nullptr;
+  std::int32_t* h_pos = nullptr;
+  std::int32_t* h_err = nullptr;
+  float* h_pairs = nullptr;
+  float* d_in_stack = nullptr;
+  void* d_emb_row_raw = nullptr;
+  std::size_t emb_rb = 0;
+  DType emb_dtype = DType::Unknown;
+  const std::uint8_t* emb_host_base = nullptr;
+  bool lm_row_split = false;
+
+  bool valid = false;
+  TpMtpGraphKey key{};
+  cudaGraphExec_t full_exec = nullptr;
+  cudaGraphExec_t kv_exec = nullptr;
+
+  std::uint64_t hits = 0;
+  std::uint64_t captures = 0;
+
+  void clear_execs() {
+    if (full_exec != nullptr) {
+      cudaGraphExecDestroy(full_exec);
+      full_exec = nullptr;
+    }
+    if (kv_exec != nullptr) {
+      cudaGraphExecDestroy(kv_exec);
+      kv_exec = nullptr;
+    }
+    valid = false;
+  }
+
+  void ensure_device(int dev) {
+    if (device == dev && stream != nullptr) return;
+    const int prev = device;
+    if (prev >= 0 && prev != dev) {
+      cudaSetDevice(prev);
+      clear_execs();
+      if (stream != nullptr) {
+        cudaStreamDestroy(stream);
+        stream = nullptr;
+      }
+      if (ev_sync != nullptr) {
+        cudaEventDestroy(ev_sync);
+        ev_sync = nullptr;
+      }
+      cudaSetDevice(dev);
+    } else {
+      clear_execs();
+    }
+    device = dev;
+    if (stream == nullptr) {
+      ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "mtp graph stream create");
+    }
+    if (ev_sync == nullptr) {
+      ck(cudaEventCreateWithFlags(&ev_sync, cudaEventDisableTiming), "mtp graph ev_sync create");
+    }
+    if (h_pos == nullptr) {
+      ck(cudaMallocHost(reinterpret_cast<void**>(&h_pos), sizeof(std::int32_t)),
+         "mtp graph h_pos alloc");
+    }
+    if (h_err == nullptr) {
+      ck(cudaMallocHost(reinterpret_cast<void**>(&h_err), sizeof(std::int32_t)),
+         "mtp graph h_err alloc");
+    }
+    if (h_pairs == nullptr) {
+      ck(cudaMallocHost(reinterpret_cast<void**>(&h_pairs), 64u * sizeof(float)),
+         "mtp graph h_pairs alloc");
+    }
+  }
+};
+
+inline TpMtpGraphCache& tp_mtp_graph_cache() {
+  static TpMtpGraphCache* c = new TpMtpGraphCache();
+  return *c;
+}
+
 struct RawExps {
   const std::uint8_t* data = nullptr;
   DType dtype = DType::Unknown;
@@ -2263,6 +2377,8 @@ class TpFastForward {
   std::vector<int> finish_multi_argmax(std::size_t count);
   int lm_head_single_argmax(const float* d_final_vec);
   void embed_single_token(int tok_id, float* d_emb_out);
+  bool try_run_mtp_one_graph(const float* d_in_stack, int tok_id, std::uint32_t mtp_pos,
+                             bool kv_only, float* d_out_stack, int* out_tok);
   void run_mtp_one(const float* d_in_stack, int tok_id, std::uint32_t mtp_pos, bool kv_only,
                    float* d_out_stack, int* out_tok, bool preload_weights = true);
   void rollback_target_state(std::uint32_t new_pos, std::uint32_t snap_idx);
@@ -7854,9 +7970,491 @@ void TpFastForward::embed_single_token(int tok_id, float* d_emb_out) {
   }
 }
 
+__global__ void k_mtp_set_i32(std::int32_t* dst, std::int32_t val) {
+  *dst = val;
+}
+
+bool TpFastForward::try_run_mtp_one_graph(const float* d_in_stack, int tok_id,
+                                          std::uint32_t mtp_pos, bool kv_only, float* d_out_stack,
+                                          int* out_tok) {
+  if (!parse_mtp_draft_graph_enabled() || progress_) return false;
+  const int dev = tp_current_cuda_device();
+  if (dev < 0) return false;
+  const std::uint32_t mtp_l = g_.n_layers;
+  const TpDevRouteRuntime& dr = tp_devroute_runtime();
+  if (!dr.built || !dr.active || mtp_l >= dr.n_layers) return false;
+
+  const std::uint32_t hidden = g_.hidden;
+  const std::uint32_t streams = g_.hc_streams;
+  const std::uint32_t lowrank = g_.hc_lowrank;
+  const std::uint32_t width = g_.hc_width;
+  if (tok_id < 0 || static_cast<std::uint64_t>(tok_id) >= g_.vocab) return false;
+
+  TpMtpGraphCache& dgc = tp_mtp_graph_cache();
+  dgc.ensure_device(dev);
+
+  TpMtpRuntime& mtp = tp_mtp_runtime();
+  if (mtp.kv_keys == nullptr || mtp.cap_pos < mtp_pos + 1u) {
+    if (dgc.stream != nullptr) {
+      ck(cudaStreamSynchronize(dgc.stream), "mtp graph pre-ensure_kv sync");
+    }
+    const std::uint32_t plan_l = last_full_layer_idx();
+    const FullLayout fl = compute_full_layout(plan_l);
+    const std::uint32_t rep_dim = fl.heads_local * g_.head_dim;
+    const std::uint32_t need_kv =
+        std::max(mtp_pos + 1u, pos_base_ + static_cast<std::uint32_t>(ntok_) + 256u);
+    mtp.ensure_kv(need_kv, static_cast<std::uint32_t>(fl.kv_local_dim), rep_dim, g_.indexer,
+                  g_.idx_dim, mtp_pos);
+  }
+  if (mtp.kv_keys == nullptr) return false;
+
+  const std::uint32_t n_pos = mtp_pos + 1u;
+  const std::uint32_t cap_n_pos =
+      kv_only ? std::max(n_pos, pos_base_ + static_cast<std::uint32_t>(ntok_)) : n_pos;
+  const bool attn_fast = (cap_n_pos > 8u);
+  const bool qsa_active = (g_.indexer && g_.qsa_topk > 0 && cap_n_pos > g_.qsa_topk);
+  const GpuTpWeightCacheInfo wci = gpu_tp_weight_cache_info();
+  const GpuTpExpertCacheInfo eci = gpu_tp_expert_cache_info();
+
+  TpMtpGraphKey want_key;
+  want_key.device = dev;
+  want_key.geom_hash = mtp.geom_hash;
+  want_key.weight_table = reinterpret_cast<std::uintptr_t>(&w_);
+  want_key.rt_ptr = reinterpret_cast<std::uintptr_t>(&rt_);
+  want_key.kv_keys = reinterpret_cast<std::uintptr_t>(mtp.kv_keys);
+  want_key.cap_pos = mtp.cap_pos;
+  want_key.weight_evictions = wci.evictions;
+  want_key.expert_evictions = eci.evictions;
+  want_key.attn_fast = attn_fast;
+  want_key.qsa_active = qsa_active;
+  want_key.hc_q8_direct = hc_q8_direct_;
+
+  const bool base_match =
+      dgc.valid && dgc.key.device == want_key.device && dgc.key.geom_hash == want_key.geom_hash &&
+      dgc.key.weight_table == want_key.weight_table && dgc.key.rt_ptr == want_key.rt_ptr &&
+      dgc.key.kv_keys == want_key.kv_keys && dgc.key.cap_pos == want_key.cap_pos &&
+      dgc.key.weight_evictions == want_key.weight_evictions &&
+      dgc.key.expert_evictions == want_key.expert_evictions &&
+      dgc.key.hc_q8_direct == want_key.hc_q8_direct;
+  const bool graph_hit =
+      kv_only ? (base_match && dgc.kv_exec != nullptr)
+              : (base_match && dgc.key.attn_fast == want_key.attn_fast &&
+                 dgc.key.qsa_active == want_key.qsa_active && dgc.full_exec != nullptr);
+
+  if (!graph_hit) {
+    const std::string tok_name = adapter_->tensor_name(p_, 0, arch::TensorRole::TokenEmbedding);
+    HostFull tok_hf;
+    if (!host_full(tok_name, tok_hf)) return false;
+    const std::size_t emb_rb = row_bytes_or_throw(tok_hf.dtype, hidden, "token_embd", tok_name);
+
+    struct Saved {
+      DevPool* ppool_ptr;
+      DevPool* lpool_ptr;
+      cudaStream_t stream;
+      bool graph_dpos_mode;
+      const std::int32_t* d_pos;
+      std::uint32_t graph_cap_pos;
+      bool graph_attn_fast;
+      bool graph_qsa_active;
+      std::uint32_t cur_layer;
+      bool cur_full;
+      bool dev_route;
+      float* mixed;
+      float* mixer_out;
+      float* ffn_out;
+      float* inject;
+      float* xn;
+      float* lo;
+      float* gate;
+      float* dr_prod;
+      std::int32_t* dr_err;
+      FullW full;
+      MoeW moe;
+      StateDev sd;
+    };
+    const Saved sv{ppool_ptr_,     lpool_ptr_,       stream_,         graph_dpos_mode_, d_pos_,
+                   graph_cap_pos_, graph_attn_fast_, graph_qsa_active_, cur_layer_,     cur_full_,
+                   dev_route_,     mixed_,           mixer_out_,      ffn_out_,         inject_,
+                   xn_,            lo_,              gate_,           dr_prod_,         dr_err_,
+                   full_,          moe_,             sd_};
+    auto restore = [&]() {
+      ppool_ptr_ = sv.ppool_ptr;
+      lpool_ptr_ = sv.lpool_ptr;
+      stream_ = sv.stream;
+      graph_dpos_mode_ = sv.graph_dpos_mode;
+      d_pos_ = sv.d_pos;
+      graph_cap_pos_ = sv.graph_cap_pos;
+      graph_attn_fast_ = sv.graph_attn_fast;
+      graph_qsa_active_ = sv.graph_qsa_active;
+      cur_layer_ = sv.cur_layer;
+      cur_full_ = sv.cur_full;
+      dev_route_ = sv.dev_route;
+      mixed_ = sv.mixed;
+      mixer_out_ = sv.mixer_out;
+      ffn_out_ = sv.ffn_out;
+      inject_ = sv.inject;
+      xn_ = sv.xn;
+      lo_ = sv.lo;
+      gate_ = sv.gate;
+      dr_prod_ = sv.dr_prod;
+      dr_err_ = sv.dr_err;
+      full_ = sv.full;
+      moe_ = sv.moe;
+      sd_ = sv.sd;
+    };
+
+    dgc.clear_execs();
+    dgc.ppool.reset();
+    dgc.lpool.reset();
+
+    ppool_ptr_ = &dgc.ppool;
+    lpool_ptr_ = &dgc.lpool;
+    stream_ = dgc.stream;
+    graph_dpos_mode_ = true;
+    graph_cap_pos_ = mtp.cap_pos;
+    graph_attn_fast_ = attn_fast;
+    graph_qsa_active_ = qsa_active;
+    cur_layer_ = mtp_l;
+    cur_full_ = true;
+    dev_route_ = true;
+
+    bool capturing = false;
+    try {
+      CommStreamGuard cguard(stream_);
+
+      mixed_ = palloc(hidden, "mtp_g_mixed");
+      mixer_out_ = palloc(hidden, "mtp_g_mixer_out");
+      ffn_out_ = palloc(hidden, "mtp_g_ffn_out");
+      inject_ = palloc(streams, "mtp_g_inject");
+      xn_ = palloc(width, "mtp_g_xn");
+      lo_ = palloc(lowrank, "mtp_g_lo");
+      gate_ = palloc(width, "mtp_g_gate");
+      const std::size_t kprod = static_cast<std::size_t>(p_.moe.experts_per_token) *
+                                static_cast<std::size_t>(p_.moe.intermediate);
+      dr_prod_ = palloc(kprod, "mtp_g_dr_prod");
+      dr_err_ = static_cast<std::int32_t*>(dgc.ppool.alloc(sizeof(std::int32_t), "mtp_g_dr_err"));
+      dgc.d_pos = static_cast<std::int32_t*>(dgc.ppool.alloc(sizeof(std::int32_t), "mtp_g_d_pos"));
+      d_pos_ = dgc.d_pos;
+      dgc.d_in_stack = palloc(width, "mtp_g_in_stack");
+      dgc.d_emb_row_raw =
+          (tok_hf.dtype == DType::F32) ? nullptr : dgc.ppool.alloc(emb_rb, "mtp_g_emb_raw");
+      dgc.emb_rb = emb_rb;
+      dgc.emb_dtype = tok_hf.dtype;
+      dgc.emb_host_base = static_cast<const std::uint8_t*>(tok_hf.data);
+
+      const std::string prefix = "blk." + std::to_string(mtp_l) + ".";
+      const std::uint32_t plan_l = last_full_layer_idx();
+      const float hc_off = parse_mtp_hc_offset();
+
+      const float* enorm =
+          load_f32_vec(prefix + "nextn.enorm.weight", hidden, *ppool_ptr_, "mtp_g_enorm", true);
+      const float* hnorm =
+          load_f32_vec(prefix + "nextn.hnorm.weight", width, *ppool_ptr_, "mtp_g_hnorm", true);
+      const std::string eh_name = prefix + "nextn.eh_proj.weight";
+      const DevWeight fc_emb =
+          load_col_slice(eh_name, hidden, 2ull * hidden, 0, hidden, *ppool_ptr_, "mtp_g_eh_emb");
+      const DevWeight fc_hid = load_col_slice(eh_name, hidden, 2ull * hidden, hidden, 2ull * hidden,
+                                              *ppool_ptr_, "mtp_g_eh_hid");
+      const float* nm_a =
+          load_f32_vec(prefix + "hc_attn_norm.weight", width, *ppool_ptr_, "mtp_g_nm_a", true);
+      const float* nm_f =
+          load_f32_vec(prefix + "hc_ffn_norm.weight", width, *ppool_ptr_, "mtp_g_nm_f", true);
+      const float* nm_head = load_f32_vec(prefix + "nextn.hc_head_norm.weight", width, *ppool_ptr_,
+                                          "mtp_g_nm_head", true);
+
+      const std::string up_names[3] = {prefix + "hc_attn_up.weight", prefix + "hc_ffn_up.weight",
+                                       prefix + "nextn.hc_head_up.weight"};
+      const std::string di_names[3] = {prefix + "hc_attn_down_inject.weight",
+                                       prefix + "hc_ffn_down_inject.weight",
+                                       prefix + "nextn.hc_head_down.weight"};
+      const std::uint64_t di_rows[3] = {lowrank + streams, lowrank + streams, lowrank};
+      const bool q8_geom = hc_q8_direct_ && (lowrank % 32u == 0u) && (width % 32u == 0u);
+      const void* hc_up_q8[3] = {};
+      const void* hc_di_q8[3] = {};
+      const void* hc_inj_q8[2] = {};
+      const float* hc_up_f32[3] = {};
+      const float* hc_di_f32[3] = {};
+      const float* hc_inj_f32[2] = {};
+      for (int s = 0; s < 3; ++s) {
+        HostFull hu;
+        const bool want_q8 = q8_geom && host_full(up_names[s], hu) && hu.dtype == DType::Q8_0;
+        DevWeight upw = load_full(up_names[s], width, lowrank, *ppool_ptr_, "mtp_g_hc_up", !want_q8);
+        DevWeight diw =
+            load_full(di_names[s], di_rows[s], width, *ppool_ptr_, "mtp_g_hc_di", !want_q8);
+        if (want_q8 && upw.raw != nullptr && upw.dtype == DType::Q8_0 && diw.raw != nullptr &&
+            diw.dtype == DType::Q8_0) {
+          hc_up_q8[s] = upw.raw;
+          hc_di_q8[s] = diw.raw;
+          if (s < 2) {
+            hc_inj_q8[s] = static_cast<const unsigned char*>(diw.raw) +
+                           static_cast<std::size_t>(lowrank) *
+                               row_bytes_or_throw(DType::Q8_0, width, "mtp_g_hc_q8_rb", di_names[s]);
+          }
+        } else {
+          hc_up_f32[s] = ensure_f32(upw, *ppool_ptr_, "mtp_g_hc_up");
+          hc_di_f32[s] = ensure_f32(diw, *ppool_ptr_, "mtp_g_hc_di");
+          if (s < 2) {
+            hc_inj_f32[s] = hc_di_f32[s] + static_cast<std::size_t>(lowrank) * width;
+          }
+        }
+      }
+
+      const std::string lm_name = adapter_->tensor_name(p_, 0, arch::TensorRole::LmHead);
+      const WInfo lm = get_weight(lm_name, g_.vocab, hidden, *ppool_ptr_, "mtp_g_lm_head");
+      const std::uint64_t nloc = lm.local_rows;
+      const std::size_t tp_sz = static_cast<std::size_t>(tp_.tp());
+      constexpr int kPairFloats = 4;
+      float* d_lm_local = palloc(static_cast<std::size_t>(nloc), "mtp_g_lm_local");
+      float* d_pair_local = palloc(kPairFloats, "mtp_g_pair_loc");
+      const bool lm_row_split = (lm.mode == parallel::TpShardMode::RowSplit && tp_sz > 1);
+      float* d_pair_whole =
+          lm_row_split ? palloc(static_cast<std::size_t>(kPairFloats) * tp_sz, "mtp_g_pair_all")
+                       : nullptr;
+      dgc.lm_row_split = lm_row_split;
+
+      load_mixer(mtp_l, true, prefix, plan_l);
+      load_moe(mtp_l, plan_l);
+      full_.kv_keys = mtp.kv_keys;
+      full_.kv_values = mtp.kv_values;
+      full_.rep_keys = mtp.rep_keys;
+      full_.rep_values = mtp.rep_values;
+      sd_.indexer_keys = mtp.indexer_keys;
+
+      const GpuTpWeightCacheInfo wci_after = gpu_tp_weight_cache_info();
+      want_key.weight_evictions = wci_after.evictions;
+
+      ck(cudaStreamSynchronize(0), "mtp graph pre-capture sync0");
+      ck(cudaStreamSynchronize(stream_), "mtp graph pre-capture sync");
+
+      auto emit_prefix = [&]() {
+        if (dgc.emb_dtype != DType::F32) {
+          if (dgc.emb_dtype == DType::BF16) {
+            glue::cast_bf16_to_f32(static_cast<const std::uint16_t*>(dgc.d_emb_row_raw), mtp.d_emb,
+                                   hidden, stream_);
+          } else if (dgc.emb_dtype == DType::F16) {
+            glue::cast_f16_to_f32(static_cast<const std::uint16_t*>(dgc.d_emb_row_raw), mtp.d_emb,
+                                  hidden, stream_);
+          } else {
+            kernels::dequant_row(dgc.d_emb_row_raw, dgc.emb_dtype,
+                                 static_cast<std::int64_t>(hidden), mtp.d_emb, stream_);
+          }
+        }
+        kernels::gpu_rmsnorm(mtp.d_emb, enorm, 1, hidden, g_.eps, mtp.d_emb_norm, stream_);
+        kernels::gpu_rmsnorm(dgc.d_in_stack, hnorm, 1, width, g_.eps, mtp.d_hid_norm, stream_);
+        gemv_dev(fc_emb, mtp.d_emb_norm, mtp.d_tok_proj, stream_);
+        gemv_multi_dev(fc_hid, mtp.d_hid_norm, static_cast<std::int64_t>(streams),
+                       mtp.d_stream_proj, stream_);
+        {
+          const int total = static_cast<int>(width);
+          const int threads = 256;
+          const unsigned int blocks = static_cast<unsigned int>((total + threads - 1) / threads);
+          k_mtp_expand_stack<<<blocks, threads, 0, stream_>>>(
+              mtp.d_stream_proj, mtp.d_tok_proj, mtp.d_work_stack, static_cast<int>(streams),
+              static_cast<int>(hidden));
+          ck(cudaGetLastError(), "mtp_g k_mtp_expand_stack");
+        }
+        if (hc_up_q8[0] != nullptr) {
+          kernels::gpu_hc_read_q8_with_scratch(mtp.d_work_stack, nm_a, hc_up_q8[0], hc_di_q8[0],
+                                               hc_inj_q8[0], streams, hidden, lowrank, hc_off,
+                                               g_.eps, mixed_, xn_, lo_, inject_, stream_);
+        } else {
+          kernels::gpu_hc_read_with_scratch(mtp.d_work_stack, nm_a, hc_up_f32[0], hc_di_f32[0],
+                                            hc_inj_f32[0], streams, hidden, lowrank, hc_off, g_.eps,
+                                            mixed_, xn_, lo_, gate_, inject_, stream_);
+        }
+      };
+
+      // 1) 捕获 kv_exec（kv_only=true）
+      ck(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed), "mtp kv graph begin");
+      capturing = true;
+      emit_prefix();
+      {
+        FullW& w = full_;
+        const std::uint32_t hd = g_.head_dim;
+        gemv_dev(w.attn_k, mixed_, w.k_cur, stream_);
+        kernels::gpu_rmsnorm(w.k_cur, w.k_norm, w.kv_heads_local, hd, g_.eps, w.k_cur, stream_);
+        kernels::gpu_rope_partial_neox_dpos(nullptr, w.k_cur, 0, w.kv_heads_local, hd,
+                                            g_.rotary_dim, g_.rope_theta, d_pos_, stream_);
+        gemv_dev(w.attn_v, mixed_, w.v_cur, stream_);
+        {
+          const std::uint64_t rep_dim = static_cast<std::uint64_t>(w.heads_local) * hd;
+          const std::uint64_t total = std::max(rep_dim, w.kv_local_dim);
+          const int threads = 256;
+          const unsigned int blocks = static_cast<unsigned int>((total + threads - 1) / threads);
+          scatter_expand_kv_dpos_kernel<<<blocks, threads, 0, stream_>>>(
+              w.k_cur, w.v_cur, w.kv_keys, w.kv_values, w.rep_keys, w.rep_values, d_pos_,
+              static_cast<int>(w.heads_local), static_cast<int>(hd),
+              static_cast<int>(w.kv_local_dim), static_cast<int>(w.gqa),
+              static_cast<int>(w.q_head_base), static_cast<int>(w.kv_head_base));
+          ck(cudaGetLastError(), "mtp kv graph scatter_expand_kv");
+        }
+        if (g_.indexer) {
+          const std::uint32_t idx_dim = g_.idx_dim;
+          gemv_dev(w.idx_k, mixed_, w.ik_cur, stream_);
+          kernels::gpu_rmsnorm(w.ik_cur, w.idx_k_norm, 1, idx_dim, g_.eps, w.ik_cur, stream_);
+          kernels::gpu_rope_partial_neox_dpos(nullptr, w.ik_cur, 0, 1, idx_dim, idx_dim,
+                                              g_.rope_theta, d_pos_, stream_);
+          const int threads = 256;
+          const unsigned int blocks = static_cast<unsigned int>((idx_dim + threads - 1) / threads);
+          scatter_vec_dpos_kernel<<<blocks, threads, 0, stream_>>>(
+              w.ik_cur, sd_.indexer_keys, d_pos_, static_cast<int>(idx_dim));
+          ck(cudaGetLastError(), "mtp kv graph scatter_vec");
+        }
+      }
+      {
+        cudaGraph_t g_kv = nullptr;
+        ck(cudaStreamEndCapture(stream_, &g_kv), "mtp kv graph end");
+        capturing = false;
+        cudaError_t ie = cudaGraphInstantiate(&dgc.kv_exec, g_kv, nullptr, nullptr, 0);
+        cudaGraphDestroy(g_kv);
+        ck(ie, "mtp kv graph instantiate");
+      }
+
+      // 2) 捕获 full_exec（kv_only=false：eh_proj + blk.40 FullAttn/MoE + hc_head + lm_head）
+      ck(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed), "mtp full graph begin");
+      capturing = true;
+      ck(cudaMemsetAsync(dr_err_, 0, sizeof(std::int32_t), stream_), "mtp full graph dr_err clear");
+      emit_prefix();
+      full_attn_step_dpos(mixed_, mixer_out_);
+      kernels::gpu_hc_write(mtp.d_work_stack, mixer_out_, inject_, streams, hidden, stream_);
+      if (hc_up_q8[1] != nullptr) {
+        kernels::gpu_hc_read_q8_with_scratch(mtp.d_work_stack, nm_f, hc_up_q8[1], hc_di_q8[1],
+                                             hc_inj_q8[1], streams, hidden, lowrank, hc_off, g_.eps,
+                                             mixed_, xn_, lo_, inject_, stream_);
+      } else {
+        kernels::gpu_hc_read_with_scratch(mtp.d_work_stack, nm_f, hc_up_f32[1], hc_di_f32[1],
+                                          hc_inj_f32[1], streams, hidden, lowrank, hc_off, g_.eps,
+                                          mixed_, xn_, lo_, gate_, inject_, stream_);
+      }
+      moe_step(mixed_, ffn_out_);
+      kernels::gpu_hc_write(mtp.d_work_stack, ffn_out_, inject_, streams, hidden, stream_);
+      ck(cudaMemcpyAsync(mtp.d_mtp_stack, mtp.d_work_stack,
+                         static_cast<std::size_t>(width) * sizeof(float), cudaMemcpyDeviceToDevice,
+                         stream_),
+         "mtp full graph copy out_stack");
+      if (hc_up_q8[2] != nullptr) {
+        kernels::gpu_hc_read_q8_with_scratch(mtp.d_work_stack, nm_head, hc_up_q8[2], hc_di_q8[2],
+                                             nullptr, streams, hidden, lowrank, hc_off, g_.eps,
+                                             mtp.d_mtp_final, xn_, lo_, nullptr, stream_);
+      } else {
+        kernels::gpu_hc_read_with_scratch(mtp.d_work_stack, nm_head, hc_up_f32[2], hc_di_f32[2],
+                                          nullptr, streams, hidden, lowrank, hc_off, g_.eps,
+                                          mtp.d_mtp_final, xn_, lo_, gate_, nullptr, stream_);
+      }
+      gemv_dev(lm.w, mtp.d_mtp_final, d_lm_local, stream_);
+      k_local_topk_f32<<<1, 256, 0, stream_>>>(d_lm_local, static_cast<std::uint32_t>(nloc),
+                                               static_cast<std::uint32_t>(lm.rows_begin), 1,
+                                               kPairFloats, d_pair_local);
+      ck(cudaGetLastError(), "mtp full graph local topk");
+      if (lm_row_split) {
+        const int rdev = rt_.options().topology.device_ids.empty()
+                             ? static_cast<int>(rt_.rank())
+                             : rt_.options().topology.device_ids[rt_.rank()];
+        DeviceBuffer lb(d_pair_local, static_cast<std::size_t>(kPairFloats) * sizeof(float), rdev);
+        DeviceBuffer wb(d_pair_whole,
+                        static_cast<std::size_t>(kPairFloats) * tp_sz * sizeof(float), rdev);
+        parallel::tp_allgather_rows(rt_, lb, wb);
+        ck(cudaMemcpyAsync(dgc.h_pairs, d_pair_whole,
+                           static_cast<std::size_t>(kPairFloats) * tp_sz * sizeof(float),
+                           cudaMemcpyDeviceToHost, stream_),
+           "mtp full graph pairs D2H");
+      } else {
+        ck(cudaMemcpyAsync(dgc.h_pairs, d_pair_local,
+                           static_cast<std::size_t>(kPairFloats) * sizeof(float),
+                           cudaMemcpyDeviceToHost, stream_),
+           "mtp full graph pairs D2H single");
+      }
+      ck(cudaMemcpyAsync(dgc.h_err, dr_err_, sizeof(std::int32_t), cudaMemcpyDeviceToHost, stream_),
+         "mtp full graph dr_err D2H");
+      {
+        cudaGraph_t g_full = nullptr;
+        ck(cudaStreamEndCapture(stream_, &g_full), "mtp full graph end");
+        capturing = false;
+        cudaError_t ie = cudaGraphInstantiate(&dgc.full_exec, g_full, nullptr, nullptr, 0);
+        cudaGraphDestroy(g_full);
+        ck(ie, "mtp full graph instantiate");
+      }
+
+      dgc.key = want_key;
+      dgc.valid = true;
+      ++dgc.captures;
+      restore();
+    } catch (...) {
+      if (capturing) {
+        cudaGraph_t g_drop = nullptr;
+        if (cudaStreamEndCapture(stream_, &g_drop) == cudaSuccess && g_drop != nullptr) {
+          cudaGraphDestroy(g_drop);
+        }
+      }
+      dgc.clear_execs();
+      restore();
+      return false;
+    }
+  }
+
+  // Replay path
+  ck(cudaEventRecord(dgc.ev_sync, 0), "mtp graph ev_sync record");
+  ck(cudaStreamWaitEvent(dgc.stream, dgc.ev_sync, 0), "mtp graph ev_sync wait");
+  ck(cudaMemcpyAsync(dgc.d_in_stack, d_in_stack, static_cast<std::size_t>(width) * sizeof(float),
+                     cudaMemcpyDeviceToDevice, dgc.stream),
+     "mtp graph in_stack D2D");
+  const void* src_row = dgc.emb_host_base + static_cast<std::uint64_t>(tok_id) * dgc.emb_rb;
+  void* emb_dst = (dgc.emb_dtype == DType::F32) ? static_cast<void*>(mtp.d_emb) : dgc.d_emb_row_raw;
+  ck(cudaMemcpyAsync(emb_dst, src_row, dgc.emb_rb, cudaMemcpyHostToDevice, dgc.stream),
+     "mtp graph emb H2D");
+  k_mtp_set_i32<<<1, 1, 0, dgc.stream>>>(dgc.d_pos, static_cast<std::int32_t>(mtp_pos));
+  ck(cudaGetLastError(), "mtp graph set d_pos");
+
+  ck(cudaGraphLaunch(kv_only ? dgc.kv_exec : dgc.full_exec, dgc.stream), "mtp graph launch");
+  ++dgc.hits;
+
+  if (kv_only) {
+    return true;
+  }
+
+  if (d_out_stack != nullptr && d_out_stack != mtp.d_mtp_stack) {
+    ck(cudaMemcpyAsync(d_out_stack, mtp.d_mtp_stack,
+                       static_cast<std::size_t>(width) * sizeof(float), cudaMemcpyDeviceToDevice,
+                       dgc.stream),
+       "mtp graph out_stack D2D");
+  }
+  ck(cudaStreamSynchronize(dgc.stream), "mtp graph replay sync");
+  if (*dgc.h_err != 0) {
+    throw Error(Error::Code::Device, "gpu_model tp mtp graph: devroute error",
+                std::to_string(*dgc.h_err));
+  }
+  if (out_tok != nullptr) {
+    constexpr int kPairFloats = 4;
+    if (dgc.lm_row_split) {
+      const std::size_t tp_sz = static_cast<std::size_t>(tp_.tp());
+      float best_v = -1.0e30f;
+      std::uint32_t best_id = 0xFFFFFFFFu;
+      for (std::size_t r = 0; r < tp_sz; ++r) {
+        const float v = dgc.h_pairs[r * kPairFloats + 0];
+        std::uint32_t gid = 0xFFFFFFFFu;
+        std::memcpy(&gid, &dgc.h_pairs[r * kPairFloats + 1], sizeof(std::uint32_t));
+        if (gid != 0xFFFFFFFFu && gid < g_.vocab && !std::isnan(v) &&
+            (best_id == 0xFFFFFFFFu || v > best_v || (v == best_v && gid < best_id))) {
+          best_v = v;
+          best_id = gid;
+        }
+      }
+      *out_tok = static_cast<int>(best_id == 0xFFFFFFFFu ? 0u : best_id);
+    } else {
+      std::uint32_t gid = 0;
+      std::memcpy(&gid, &dgc.h_pairs[1], sizeof(std::uint32_t));
+      *out_tok = static_cast<int>(gid);
+    }
+  }
+  return true;
+}
+
 void TpFastForward::run_mtp_one(const float* d_in_stack, int tok_id, std::uint32_t mtp_pos,
                                 bool kv_only, float* d_out_stack, int* out_tok,
                                 bool preload_weights) {
+  if (try_run_mtp_one_graph(d_in_stack, tok_id, mtp_pos, kv_only, d_out_stack, out_tok)) {
+    return;
+  }
   const std::uint32_t hidden = g_.hidden;
   const std::uint32_t streams = g_.hc_streams;
   const std::uint32_t lowrank = g_.hc_lowrank;
@@ -8171,6 +8769,9 @@ void TpFastForward::run_mtp_prefill(std::uint32_t k_draft, int* first_token,
       if (draft_tokens != nullptr) draft_tokens->push_back(d_tok);
       prev_tok = d_tok;
     }
+    if (k_draft == 0 && tp_mtp_graph_cache().stream != nullptr) {
+      ck(cudaStreamSynchronize(tp_mtp_graph_cache().stream), "mtp prefill graph sync");
+    }
     ck(cudaStreamSynchronize(0), "mtp prefill final sync");
   } catch (...) {
     tp_state_cache_invalidate();
@@ -8240,6 +8841,9 @@ void TpFastForward::run_mtp_step(std::uint32_t k_draft, std::vector<int>* out_to
       loaded_blk40 = true;
       if (next_drafts != nullptr) next_drafts->push_back(d_tok);
       prev_tok = d_tok;
+    }
+    if (k_draft == 0 && tp_mtp_graph_cache().stream != nullptr) {
+      ck(cudaStreamSynchronize(tp_mtp_graph_cache().stream), "mtp step graph sync");
     }
     ck(cudaStreamSynchronize(0), "mtp step final sync");
     const Clock::time_point t3 = Clock::now();
