@@ -466,6 +466,12 @@ PrefillCublasMode parse_prefill_cublas_mode() {
   return PrefillCublasMode::Off;
 }
 
+bool parse_moe_fp16_down() {
+  const char* e = std::getenv("PT10_MOE_FP16_DOWN");
+  if (e == nullptr || e[0] == '\0') return true;
+  return std::strcmp(e, "0") != 0;
+}
+
 // M8-3：多 token 批量 gemv（X[m,cols] 行主 → Y[m,rows] 行主，M8-1 批量内核；M18-1 m>=32 走 cuBLAS）。
 void gemv_multi_dev(const DevWeight& w, const float* x, std::int64_t m, float* y,
                     cudaStream_t stream = nullptr) {
@@ -519,6 +525,30 @@ void gemv_multi_dev(const DevWeight& w, const float* x, std::int64_t m, float* y
   } else {
     throw Error(Error::Code::Internal, "gpu_model tp: gemv_multi on empty device weight");
   }
+}
+
+// M28：输入已预转为 FP16（x_f16）时的多投影共享入口（跳过重复 f32_to_f16）。
+void gemv_multi_dev_xf16(const DevWeight& w, const void* x_f16, const float* x_f32, std::int64_t m,
+                         float* y, cudaStream_t stream = nullptr) {
+  if (x_f16 != nullptr && m >= 32 && w.rows > 0 && w.cols > 0 &&
+      !(g_tp_tc_on && w.raw != nullptr && w.dtype == DType::Q8_0 && m >= kTpTrackBTcMinM &&
+        w.cols % 32 == 0)) {
+    if (w.f32 != nullptr) {
+      prefill::cublas_gemm_nt_wf32_xf16(w.f32, static_cast<std::int64_t>(w.rows),
+                                        static_cast<std::int64_t>(w.cols), x_f16, m, y, stream);
+      return;
+    }
+    if (w.raw != nullptr && kernels::gemv_block_bytes(w.dtype) > 0) {
+      const std::size_t n_elems =
+          static_cast<std::size_t>(w.rows) * static_cast<std::size_t>(w.cols);
+      void* w_f16 = prefill::cublas_f16_scratch(n_elems);
+      kernels::dequant_row_f16(w.raw, w.dtype, static_cast<std::int64_t>(n_elems), w_f16, stream);
+      prefill::cublas_gemm_nt_wf16_xf16(w_f16, static_cast<std::int64_t>(w.rows),
+                                        static_cast<std::int64_t>(w.cols), x_f16, m, y, stream);
+      return;
+    }
+  }
+  gemv_multi_dev(w, x_f32, m, y, stream);
 }
 
 // M8-3（T-38）：PT10_GPU_MOE_BATCH 解析。未设/空/"auto"/无法识别 → auto；"0" → 旧路径；
@@ -2872,6 +2902,8 @@ class TpFastForward {
                                     float* out_b, std::size_t ntok);
   void slice_gemv_multi(const RawExps& r, const void* dslice, const float* x, std::int64_t m,
                         float* y) const;
+  void slice_gemv_multi_xf16(const RawExps& r, const void* dslice, const void* x_f16,
+                             std::int64_t m, float* y) const;
   void slice_gemv(const RawExps& r, const void* dslice, const float* x, float* y) const;
   const void* expert_slice(const RawExps& r, std::uint64_t e,
                            std::unordered_map<std::uint64_t, const void*>& cache,
@@ -3646,6 +3678,22 @@ void TpFastForward::slice_gemv_multi(const RawExps& r, const void* dslice, const
                                   static_cast<std::int64_t>(r.rows_per_expert),
                                   static_cast<std::int64_t>(r.cols), x, m, y, nullptr);
   }
+}
+
+void TpFastForward::slice_gemv_multi_xf16(const RawExps& r, const void* dslice, const void* x_f16,
+                                          std::int64_t m, float* y) const {
+  if (r.dtype == DType::F32) {
+    prefill::cublas_gemm_nt_wf32_xf16(static_cast<const float*>(dslice),
+                                      static_cast<std::int64_t>(r.rows_per_expert),
+                                      static_cast<std::int64_t>(r.cols), x_f16, m, y, nullptr);
+    return;
+  }
+  const std::size_t n_elems =
+      static_cast<std::size_t>(r.rows_per_expert) * static_cast<std::size_t>(r.cols);
+  void* w_f16 = prefill::cublas_f16_scratch(n_elems);
+  kernels::dequant_row_f16(dslice, r.dtype, static_cast<std::int64_t>(n_elems), w_f16, nullptr);
+  prefill::cublas_gemm_nt_wf16_xf16(w_f16, static_cast<std::int64_t>(r.rows_per_expert),
+                                    static_cast<std::int64_t>(r.cols), x_f16, m, y, nullptr);
 }
 
 const void* TpFastForward::expert_slice(const RawExps& r, std::uint64_t e,
@@ -5428,8 +5476,13 @@ void TpFastForward::gdn_batch_step(const float* Xb, float* out_b) {
   float* conv_out = lalloc(ntok_ * static_cast<std::size_t>(conv_ch), "tp_gdnb_conv_out");
   float* head_out = lalloc(ntok_ * static_cast<std::size_t>(hv_stride), "tp_gdnb_head_out");
   float* gated = lalloc(ntok_ * static_cast<std::size_t>(vd), "tp_gdnb_gated");
-  gemv_multi_dev(w.qkvz, Xb, ntok, qkvz, stream_);
-  gemv_multi_dev(w.beta_alpha, Xb, ntok, ba, stream_);
+  const void* Xb_f16 = (parse_prefill_cublas_mode() == PrefillCublasMode::Fp16 && ntok >= 32)
+                           ? prefill::cublas_prepare_x_f16(
+                                 Xb, static_cast<std::size_t>(ntok) * static_cast<std::size_t>(w.qkvz.cols),
+                                 stream_)
+                           : nullptr;
+  gemv_multi_dev_xf16(w.qkvz, Xb_f16, Xb, ntok, qkvz, stream_);
+  gemv_multi_dev_xf16(w.beta_alpha, Xb_f16, Xb, ntok, ba, stream_);
   prefill::gdn_gate_batch(ba, w.a_log, w.dt_bias, v_heads, ntok, alpha, beta, stream_);
   const float qk_scale = 1.0f / std::sqrt(static_cast<float>(hd_k));
   if (capture_gdn_snaps_ && ntok_ > 1 && gdn_snap_count_ > 0) {
@@ -5687,12 +5740,17 @@ void TpFastForward::full_attn_batch_step_dpos(const float* Xb, float* out_b) {
     ik_cur_b = lalloc(ntok_ * static_cast<std::size_t>(idx_dim), "tp_fullg_ik");
   }
 
-  gemv_multi_dev(w.attn_q, Xb, ntok, qgate, stream_);
-  gemv_multi_dev(w.attn_k, Xb, ntok, k_cur_b, stream_);
-  gemv_multi_dev(w.attn_v, Xb, ntok, v_cur_b, stream_);
+  const void* Xb_f16 = (parse_prefill_cublas_mode() == PrefillCublasMode::Fp16 && ntok >= 32)
+                           ? prefill::cublas_prepare_x_f16(
+                                 Xb, static_cast<std::size_t>(ntok) * static_cast<std::size_t>(w.attn_q.cols),
+                                 stream_)
+                           : nullptr;
+  gemv_multi_dev_xf16(w.attn_q, Xb_f16, Xb, ntok, qgate, stream_);
+  gemv_multi_dev_xf16(w.attn_k, Xb_f16, Xb, ntok, k_cur_b, stream_);
+  gemv_multi_dev_xf16(w.attn_v, Xb_f16, Xb, ntok, v_cur_b, stream_);
   if (g_.indexer) {
-    gemv_multi_dev(w.idx_q, Xb, ntok, idx_q, stream_);
-    gemv_multi_dev(w.idx_k, Xb, ntok, ik_cur_b, stream_);
+    gemv_multi_dev_xf16(w.idx_q, Xb_f16, Xb, ntok, idx_q, stream_);
+    gemv_multi_dev_xf16(w.idx_k, Xb_f16, Xb, ntok, ik_cur_b, stream_);
   }
   prefill::rmsnorm_batch(k_cur_b, kv_stride, w.k_norm, kv_heads, hd, g_.eps, ntok, k_cur_b,
                          kv_stride, stream_);
@@ -5842,18 +5900,23 @@ void TpFastForward::full_attn_batch_step(const float* Xb, float* out_b) {
   float* idx_q = nullptr;
   if (g_.indexer) idx_q = lalloc(ntok_ * static_cast<std::size_t>(idx_stride), "tp_fullb_idx_q");
 
-  gemv_multi_dev(w.attn_q, Xb, ntok, qgate);
+  const void* Xb_f16 = (parse_prefill_cublas_mode() == PrefillCublasMode::Fp16 && ntok >= 32)
+                           ? prefill::cublas_prepare_x_f16(
+                                 Xb, static_cast<std::size_t>(ntok) * static_cast<std::size_t>(w.attn_q.cols),
+                                 nullptr)
+                           : nullptr;
+  gemv_multi_dev_xf16(w.attn_q, Xb_f16, Xb, ntok, qgate);
   const bool kv16 = (w.kv_keys_f16 != nullptr);
   float* keys_base = kv16 ? lalloc(ntok_ * w.kv_local_dim, "tp_fullb_k16")
                           : (w.kv_keys + static_cast<std::size_t>(pos_base_) * w.kv_local_dim);
   float* values_base = kv16 ? lalloc(ntok_ * w.kv_local_dim, "tp_fullb_v16")
                             : (w.kv_values + static_cast<std::size_t>(pos_base_) * w.kv_local_dim);
-  gemv_multi_dev(w.attn_k, Xb, ntok, keys_base);
-  gemv_multi_dev(w.attn_v, Xb, ntok, values_base);
+  gemv_multi_dev_xf16(w.attn_k, Xb_f16, Xb, ntok, keys_base);
+  gemv_multi_dev_xf16(w.attn_v, Xb_f16, Xb, ntok, values_base);
   if (g_.indexer) {
-    gemv_multi_dev(w.idx_q, Xb, ntok, idx_q);
-    gemv_multi_dev(w.idx_k, Xb, ntok,
-                   sd_.indexer_keys + static_cast<std::size_t>(pos_base_) * g_.idx_dim);
+    gemv_multi_dev_xf16(w.idx_q, Xb_f16, Xb, ntok, idx_q);
+    gemv_multi_dev_xf16(w.idx_k, Xb_f16, Xb, ntok,
+                        sd_.indexer_keys + static_cast<std::size_t>(pos_base_) * g_.idx_dim);
   }
   prefill::rmsnorm_batch(keys_base, kv_stride, w.k_norm, kv_heads, hd, g_.eps, ntok, keys_base,
                          kv_stride, nullptr);
@@ -6243,10 +6306,15 @@ void TpFastForward::moe_batch_step(const float* Xb, float* out_b) {
       float* su_b = lalloc(ntok_ * m.sw_local, "tp_moe_batch_dr_su");
       float* sp_b = lalloc(ntok_ * m.sw_local, "tp_moe_batch_dr_sp");
       sh_b = lalloc(ntok_ * hidden, "tp_moe_batch_dr_sh");
-      gemv_multi_dev(m.shared_router, Xb, mtok, sc, stream_);
+      const void* Xb_f16 =
+          (parse_prefill_cublas_mode() == PrefillCublasMode::Fp16 && mtok >= 32)
+              ? prefill::cublas_prepare_x_f16(
+                    Xb, static_cast<std::size_t>(mtok) * static_cast<std::size_t>(hidden), stream_)
+              : nullptr;
+      gemv_multi_dev_xf16(m.shared_router, Xb_f16, Xb, mtok, sc, stream_);
       kernels::gpu_sigmoid(sc, sgate_b, mtok, stream_);
-      gemv_multi_dev(m.s_gate, Xb, mtok, sg_b, stream_);
-      gemv_multi_dev(m.s_up, Xb, mtok, su_b, stream_);
+      gemv_multi_dev_xf16(m.s_gate, Xb_f16, Xb, mtok, sg_b, stream_);
+      gemv_multi_dev_xf16(m.s_up, Xb_f16, Xb, mtok, su_b, stream_);
       glue::silu_mul(sg_b, su_b, sp_b,
                      static_cast<std::int64_t>(ntok_) * static_cast<std::int64_t>(m.sw_local),
                      stream_);
@@ -6362,12 +6430,29 @@ void TpFastForward::moe_batch_step(const float* Xb, float* out_b) {
   float* bU = nullptr;
   float* bP = nullptr;
   float* bY = nullptr;
+  void* Xg_f16 = nullptr;
+  void* bP_f16 = nullptr;
+  const bool moe_fp16_gu =
+      (parse_prefill_cublas_mode() == PrefillCublasMode::Fp16) &&
+      (m.gate_exps.dtype == DType::F32 || kernels::gemv_block_bytes(m.gate_exps.dtype) > 0) &&
+      (m.up_exps.dtype == DType::F32 || kernels::gemv_block_bytes(m.up_exps.dtype) > 0);
+  const bool moe_fp16_down =
+      moe_fp16_gu && parse_moe_fp16_down() &&
+      (m.down_exps.dtype == DType::F32 || kernels::gemv_block_bytes(m.down_exps.dtype) > 0);
   if (max_c > 0) {
     Xg = lalloc(static_cast<std::size_t>(max_c) * hidden, "tp_moe_batch_xg");
     bG = lalloc(static_cast<std::size_t>(max_c) * m.exp_w, "tp_moe_batch_g");
     bU = lalloc(static_cast<std::size_t>(max_c) * m.exp_w, "tp_moe_batch_u");
     bP = lalloc(static_cast<std::size_t>(max_c) * m.exp_w, "tp_moe_batch_prod");
     bY = lalloc(static_cast<std::size_t>(max_c) * hidden, "tp_moe_batch_y");
+    if (moe_fp16_gu && max_c >= 16) {
+      Xg_f16 = lpool_.alloc(static_cast<std::size_t>(max_c) * hidden * sizeof(std::uint16_t),
+                            "tp_moe_batch_xg_f16");
+      if (moe_fp16_down) {
+        bP_f16 = lpool_.alloc(static_cast<std::size_t>(max_c) * m.exp_w * sizeof(std::uint16_t),
+                              "tp_moe_batch_prod_f16");
+      }
+    }
   }
   for (std::uint64_t e = 0; e < n_experts; ++e) {
     const std::uint32_t me = counts[e];
@@ -6379,11 +6464,26 @@ void TpFastForward::moe_batch_step(const float* Xb, float* out_b) {
     const void* dg = expert_slice(m.gate_exps, ue, m.cache_gate, "tp_exp_gate");
     const void* du = expert_slice(m.up_exps, ue, m.cache_up, "tp_exp_up");
     const void* dd = expert_slice(m.down_exps, ue, m.cache_down, "tp_exp_down");
-    prefill::gather_rows_f32_unchecked(Xb, mtok, hidden, dtok, me_i, Xg, nullptr);
-    slice_gemv_multi(m.gate_exps, dg, Xg, me_i, bG);
-    slice_gemv_multi(m.up_exps, du, Xg, me_i, bU);
-    glue::silu_mul(bG, bU, bP, me_i * static_cast<std::int64_t>(m.exp_w), nullptr);
-    slice_gemv_multi(m.down_exps, dd, bP, me_i, bY);
+    if (moe_fp16_gu && me_i >= 16) {
+      prefill::gather_rows_f32_to_f16_unchecked(Xb, mtok, hidden, dtok, me_i, Xg_f16, nullptr);
+      slice_gemv_multi_xf16(m.gate_exps, dg, Xg_f16, me_i, bG);
+      slice_gemv_multi_xf16(m.up_exps, du, Xg_f16, me_i, bU);
+      if (moe_fp16_down) {
+        prefill::silu_mul_to_f16_clamped(
+            bG, bU, static_cast<std::size_t>(me_i) * static_cast<std::size_t>(m.exp_w), bP_f16,
+            nullptr);
+        slice_gemv_multi_xf16(m.down_exps, dd, bP_f16, me_i, bY);
+      } else {
+        glue::silu_mul(bG, bU, bP, me_i * static_cast<std::int64_t>(m.exp_w), nullptr);
+        slice_gemv_multi(m.down_exps, dd, bP, me_i, bY);
+      }
+    } else {
+      prefill::gather_rows_f32_unchecked(Xb, mtok, hidden, dtok, me_i, Xg, nullptr);
+      slice_gemv_multi(m.gate_exps, dg, Xg, me_i, bG);
+      slice_gemv_multi(m.up_exps, du, Xg, me_i, bU);
+      glue::silu_mul(bG, bU, bP, me_i * static_cast<std::int64_t>(m.exp_w), nullptr);
+      slice_gemv_multi(m.down_exps, dd, bP, me_i, bY);
+    }
     // M9-3：按 host 构造的 slot*ntok+token 行号写入 slot-major yslot（无同步校验）。
     glue::scatter_store_rows(bY, yslot, d_arow + off, me_i, hidden, nullptr);
   }
@@ -6419,10 +6519,15 @@ void TpFastForward::moe_batch_step(const float* Xb, float* out_b) {
     float* su_b = lalloc(ntok_ * m.sw_local, "tp_moe_batch_su");
     float* sp_b = lalloc(ntok_ * m.sw_local, "tp_moe_batch_sp");
     sh_b = lalloc(ntok_ * hidden, "tp_moe_batch_sh");
-    gemv_multi_dev(m.shared_router, Xb, mtok, sc);
+    const void* Xb_f16 =
+        (parse_prefill_cublas_mode() == PrefillCublasMode::Fp16 && mtok >= 32)
+            ? prefill::cublas_prepare_x_f16(
+                  Xb, static_cast<std::size_t>(mtok) * static_cast<std::size_t>(hidden), nullptr)
+            : nullptr;
+    gemv_multi_dev_xf16(m.shared_router, Xb_f16, Xb, mtok, sc);
     kernels::gpu_sigmoid(sc, sgate_b, mtok, nullptr);
-    gemv_multi_dev(m.s_gate, Xb, mtok, sg_b);
-    gemv_multi_dev(m.s_up, Xb, mtok, su_b);
+    gemv_multi_dev_xf16(m.s_gate, Xb_f16, Xb, mtok, sg_b);
+    gemv_multi_dev_xf16(m.s_up, Xb_f16, Xb, mtok, su_b);
     glue::silu_mul(sg_b, su_b, sp_b,
                    static_cast<std::int64_t>(ntok_) * static_cast<std::int64_t>(m.sw_local),
                    nullptr);
@@ -6442,10 +6547,15 @@ void TpFastForward::moe_batch_step(const float* Xb, float* out_b) {
     float* su_b = lalloc(ntok_ * m.sw_local, "tp_moe_batch_su");
     float* sp_b = lalloc(ntok_ * m.sw_local, "tp_moe_batch_sp");
     sh_b = lalloc(ntok_ * hidden, "tp_moe_batch_sh");
-    gemv_multi_dev(m.shared_router, Xb, mtok, sc);
+    const void* Xb_f16 =
+        (parse_prefill_cublas_mode() == PrefillCublasMode::Fp16 && mtok >= 32)
+            ? prefill::cublas_prepare_x_f16(
+                  Xb, static_cast<std::size_t>(mtok) * static_cast<std::size_t>(hidden), nullptr)
+            : nullptr;
+    gemv_multi_dev_xf16(m.shared_router, Xb_f16, Xb, mtok, sc);
     kernels::gpu_sigmoid(sc, sgate_b, mtok, nullptr);
-    gemv_multi_dev(m.s_gate, Xb, mtok, sg_b);
-    gemv_multi_dev(m.s_up, Xb, mtok, su_b);
+    gemv_multi_dev_xf16(m.s_gate, Xb_f16, Xb, mtok, sg_b);
+    gemv_multi_dev_xf16(m.s_up, Xb_f16, Xb, mtok, su_b);
     glue::silu_mul(sg_b, su_b, sp_b,
                    static_cast<std::int64_t>(ntok_) * static_cast<std::int64_t>(m.sw_local),
                    nullptr);
@@ -6482,10 +6592,15 @@ void TpFastForward::moe_batch_step(const float* Xb, float* out_b) {
     float* su_b = lalloc(ntok_ * m.sw_local, "tp_moe_batch_su");
     float* sp_b = lalloc(ntok_ * m.sw_local, "tp_moe_batch_sp");
     sh_b = lalloc(ntok_ * hidden, "tp_moe_batch_sh");
-    gemv_multi_dev(m.shared_router, Xb, mtok, sc);
+    const void* Xb_f16 =
+        (parse_prefill_cublas_mode() == PrefillCublasMode::Fp16 && mtok >= 32)
+            ? prefill::cublas_prepare_x_f16(
+                  Xb, static_cast<std::size_t>(mtok) * static_cast<std::size_t>(hidden), nullptr)
+            : nullptr;
+    gemv_multi_dev_xf16(m.shared_router, Xb_f16, Xb, mtok, sc);
     kernels::gpu_sigmoid(sc, sgate_b, mtok, nullptr);
-    gemv_multi_dev(m.s_gate, Xb, mtok, sg_b);
-    gemv_multi_dev(m.s_up, Xb, mtok, su_b);
+    gemv_multi_dev_xf16(m.s_gate, Xb_f16, Xb, mtok, sg_b);
+    gemv_multi_dev_xf16(m.s_up, Xb_f16, Xb, mtok, su_b);
     glue::silu_mul(sg_b, su_b, sp_b,
                    static_cast<std::int64_t>(ntok_) * static_cast<std::int64_t>(m.sw_local),
                    nullptr);

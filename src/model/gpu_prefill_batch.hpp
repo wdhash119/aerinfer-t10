@@ -82,6 +82,13 @@ void rope_batch(float* base, long long token_stride, long long rows_per_token, l
 /// （moe_batch_step 中 idx 由 host 侧按 token 升序构造并保证 t ∈ [0, ntok)）。
 void gather_rows_f32_unchecked(const float* x, long long n_rows, long long cols,
                                const std::int32_t* idx, long long m, float* y, void* stream);
+/// M28：融合行 gather + FP32->FP16（直接输出 __half* y_f16，跳过 FP32 中间缓冲与 f32_to_f16）。
+void gather_rows_f32_to_f16_unchecked(const float* x, long long n_rows, long long cols,
+                                      const std::int32_t* idx, long long m, void* y_f16,
+                                      void* stream);
+/// M28：融合 SwiGLU silu(g)*u + 限幅 [-65504, 65504] FP16 输出（供 MoE down_proj TC GEMM）。
+void silu_mul_to_f16_clamped(const float* g, const float* u, std::size_t n, void* y_f16,
+                             void* stream);
 void deinterleave_qgate_batch(const float* src, long long src_stride, float* q, float* gate,
                               long long q_stride, long long heads, long long head_dim,
                               long long ntok, void* stream);
@@ -100,6 +107,17 @@ void* cublas_f16_scratch(std::size_t n_halfs);
 /// M19-1：权重已为 FP16（__half*）时的 cuBLAS Tensor Core GEMM（仅转换 x_f32 -> x_f16）。
 void cublas_gemm_nt_wf16(const void* w_f16, std::int64_t rows, std::int64_t cols,
                          const float* x_f32, std::int64_t m, float* y_f32, void* stream);
+
+/// M28：将 x_f32 一次性转为 FP16 存入当前设备可复用 x_f16 缓冲并返回指针（供多投影共享）。
+const void* cublas_prepare_x_f16(const float* x_f32, std::size_t n_floats, void* stream);
+
+/// M28：权重与输入均已为 FP16（__half*）时的 cuBLAS Tensor Core GEMM（零 f32_to_f16 转换）。
+void cublas_gemm_nt_wf16_xf16(const void* w_f16, std::int64_t rows, std::int64_t cols,
+                              const void* x_f16, std::int64_t m, float* y_f32, void* stream);
+
+/// M28：权重为 FP32、输入已为 FP16（__half*）时的 cuBLAS Tensor Core GEMM（仅转换 w_f32）。
+void cublas_gemm_nt_wf32_xf16(const float* w_f32, std::int64_t rows, std::int64_t cols,
+                              const void* x_f16, std::int64_t m, float* y_f32, void* stream);
 
 /// M18-1：cuBLAS 加速的预填批量 HC read（ntok >= 32）。
 /// 与 hc_read_batch 同签名/语义，内部用 cublas_gemm_nt 替代 lo+inject 与 gate 标量 GEMM，

@@ -96,6 +96,46 @@ __global__ void hc_xn_batch_kernel(const float* const* __restrict__ stacks,
   }
 }
 
+// M28：融合写出 FP32 xn 与 FP16 xn_f16（消除 hc_read_batch_cublas 中两次 16M-elem f32_to_f16）。
+__global__ void hc_xn_batch_f16_kernel(const float* const* __restrict__ stacks,
+                                       const float* __restrict__ norm, long long streams,
+                                       long long hidden, float offset, float eps, long long ntok,
+                                       float* __restrict__ xn, __half* __restrict__ xn_f16) {
+  const long long tasks = ntok * streams;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const long long task = (long long)blockIdx.x * 8 + warp;
+  if (task >= tasks) return;
+  const long long t = task / streams;
+  const long long c = task % streams;
+  const float* xs = stacks[t];
+  const float* x = xs + c * hidden;
+  const float* g = norm + c * hidden;
+  float p[8];
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    const long long tid = lane + 32 * k;
+    float sum = 0.0f;
+    for (long long d = tid; d < hidden; d += 256) sum += x[d] * x[d];
+    p[k] = sum;
+  }
+  float sum = warp_bcast0(warp256_tree_sum(p));
+  const float inv = 1.0f / sqrtf(sum / (float)hidden + eps);
+  const long long width = streams * hidden;
+  const long long base = t * width + c * hidden;
+  float* dst = xn + base;
+  __half* dst16 = xn_f16 + base;
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    const long long tid = lane + 32 * k;
+    for (long long d = tid; d < hidden; d += 256) {
+      const float v = x[d] * inv * (offset + g[d]);
+      dst[d] = v;
+      dst16[d] = __float2half_rn(v);
+    }
+  }
+}
+
 // M11-3：融合 HC lo + inject。
 // down_inject 权重连续 [lowrank + streams, width]：行 r < lowrank 走 down 产生 lo，
 // 行 r >= lowrank 走 inject_rows 产生 inject_out（与旧 hc_inject 的 2*sigmoid 表达式一致）。
@@ -1520,6 +1560,111 @@ void gather_rows_f32_unchecked(const float* x, long long n_rows, long long cols,
   ck(cudaGetLastError(), "prefill::gather_rows_f32_unchecked launch");
 }
 
+namespace {
+
+__global__ void gather_rows_f32_to_f16_vec4_kernel(const float4* __restrict__ x, long long cols4,
+                                                   const int* __restrict__ idx,
+                                                   uint2* __restrict__ y) {
+  const long long row = blockIdx.x;
+  const long long c4 = (long long)blockIdx.y * blockDim.x + threadIdx.x;
+  if (c4 >= cols4) return;
+  const long long src_row = idx[row];
+  const float4 v = x[src_row * cols4 + c4];
+  const __half2 h01 = __floats2half2_rn(v.x, v.y);
+  const __half2 h23 = __floats2half2_rn(v.z, v.w);
+  uint2 out;
+  out.x = *reinterpret_cast<const unsigned int*>(&h01);
+  out.y = *reinterpret_cast<const unsigned int*>(&h23);
+  y[row * cols4 + c4] = out;
+}
+
+__global__ void gather_rows_f32_to_f16_kernel(const float* __restrict__ x, long long cols,
+                                              const int* __restrict__ idx,
+                                              __half* __restrict__ y) {
+  const long long row = blockIdx.x;
+  const long long c = (long long)blockIdx.y * blockDim.x + threadIdx.x;
+  if (c >= cols) return;
+  const long long src_row = idx[row];
+  y[row * cols + c] = __float2half_rn(x[src_row * cols + c]);
+}
+
+__device__ __forceinline__ float silu_mul_clamp_f16(float g, float u) {
+  const float v = (g / (1.0f + expf(-g))) * u;
+  return fminf(fmaxf(v, -65504.0f), 65504.0f);
+}
+
+__global__ void silu_mul_to_f16_clamped_vec4_kernel(const float4* __restrict__ g,
+                                                    const float4* __restrict__ u,
+                                                    uint2* __restrict__ y, std::size_t n4) {
+  const std::size_t idx = (std::size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= n4) return;
+  const float4 gv = g[idx];
+  const float4 uv = u[idx];
+  const __half2 h01 =
+      __floats2half2_rn(silu_mul_clamp_f16(gv.x, uv.x), silu_mul_clamp_f16(gv.y, uv.y));
+  const __half2 h23 =
+      __floats2half2_rn(silu_mul_clamp_f16(gv.z, uv.z), silu_mul_clamp_f16(gv.w, uv.w));
+  uint2 out;
+  out.x = *reinterpret_cast<const unsigned int*>(&h01);
+  out.y = *reinterpret_cast<const unsigned int*>(&h23);
+  y[idx] = out;
+}
+
+__global__ void silu_mul_to_f16_clamped_kernel(const float* __restrict__ g,
+                                               const float* __restrict__ u,
+                                               __half* __restrict__ y, std::size_t n) {
+  const std::size_t idx = (std::size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < n) y[idx] = __float2half_rn(silu_mul_clamp_f16(g[idx], u[idx]));
+}
+
+}  // namespace
+
+void gather_rows_f32_to_f16_unchecked(const float* x, long long n_rows, long long cols,
+                                      const std::int32_t* idx, long long m, void* y_f16,
+                                      void* stream) {
+  if (m <= 0 || cols <= 0) return;
+  if (n_rows <= 0 || x == nullptr || idx == nullptr || y_f16 == nullptr) {
+    throw Error(Error::Code::InvalidArgument,
+                "prefill::gather_rows_f32_to_f16_unchecked: invalid arguments");
+  }
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const bool vec4 = (cols % 4 == 0) && ((reinterpret_cast<std::uintptr_t>(x) & 15u) == 0u) &&
+                    ((reinterpret_cast<std::uintptr_t>(y_f16) & 7u) == 0u);
+  const unsigned gy = static_cast<unsigned>(
+      ((unsigned long long)(vec4 ? (cols / 4) : cols) + kThreads - 1) / kThreads);
+  dim3 grid(static_cast<unsigned>(m), gy);
+  if (vec4) {
+    gather_rows_f32_to_f16_vec4_kernel<<<grid, kThreads, 0, s>>>(
+        reinterpret_cast<const float4*>(x), cols / 4, reinterpret_cast<const int*>(idx),
+        reinterpret_cast<uint2*>(y_f16));
+  } else {
+    gather_rows_f32_to_f16_kernel<<<grid, kThreads, 0, s>>>(
+        x, cols, reinterpret_cast<const int*>(idx), reinterpret_cast<__half*>(y_f16));
+  }
+  ck(cudaGetLastError(), "prefill::gather_rows_f32_to_f16_unchecked launch");
+}
+
+void silu_mul_to_f16_clamped(const float* g, const float* u, std::size_t n, void* y_f16,
+                             void* stream) {
+  if (n == 0) return;
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const bool vec4 = ((n & 3u) == 0u) && ((reinterpret_cast<std::uintptr_t>(g) & 15u) == 0u) &&
+                    ((reinterpret_cast<std::uintptr_t>(u) & 15u) == 0u) &&
+                    ((reinterpret_cast<std::uintptr_t>(y_f16) & 7u) == 0u);
+  if (vec4) {
+    const std::size_t n4 = n >> 2;
+    silu_mul_to_f16_clamped_vec4_kernel<<<static_cast<unsigned>((n4 + kThreads - 1) / kThreads),
+                                          kThreads, 0, s>>>(
+        reinterpret_cast<const float4*>(g), reinterpret_cast<const float4*>(u),
+        reinterpret_cast<uint2*>(y_f16), n4);
+  } else {
+    silu_mul_to_f16_clamped_kernel<<<static_cast<unsigned>((n + kThreads - 1) / kThreads),
+                                     kThreads, 0, s>>>(
+        g, u, reinterpret_cast<__half*>(y_f16), n);
+  }
+  ck(cudaGetLastError(), "prefill::silu_mul_to_f16_clamped launch");
+}
+
 // ---------------------------------------------------------------------------
 // M18-1：cuBLAS 预填 GEMM 与 HC 批处理加速
 // ---------------------------------------------------------------------------
@@ -1571,6 +1716,17 @@ __global__ void hc_lo_epilogue_kernel(float* __restrict__ lo, std::size_t n, flo
   if (idx < n) {
     const float v = lo[idx] * inv_streams;
     lo[idx] = v / (1.0f + expf(-v));
+  }
+}
+
+__global__ void hc_lo_epilogue_f16_kernel(float* __restrict__ lo, __half* __restrict__ lo_f16,
+                                          std::size_t n, float inv_streams) {
+  const std::size_t idx = (std::size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < n) {
+    const float v = lo[idx] * inv_streams;
+    const float y = v / (1.0f + expf(-v));
+    lo[idx] = y;
+    lo_f16[idx] = __float2half_rn(y);
   }
 }
 
@@ -1644,9 +1800,15 @@ struct CublasDevCtx {
   }
 };
 
-CublasDevCtx& cublas_ctx() {
-  static auto* ctx = new CublasDevCtx();
-  return *ctx;
+CublasDevCtx& cublas_ctx(int cur_dev) {
+  constexpr int kMaxDevs = 16;
+  static auto* ctxs = []() {
+    auto* arr = new CublasDevCtx*[kMaxDevs];
+    for (int i = 0; i < kMaxDevs; ++i) arr[i] = new CublasDevCtx();
+    return arr;
+  }();
+  const int slot = (cur_dev >= 0 && cur_dev < kMaxDevs) ? cur_dev : 0;
+  return *ctxs[slot];
 }
 
 }  // namespace
@@ -1654,7 +1816,7 @@ CublasDevCtx& cublas_ctx() {
 float* cublas_f32_scratch(std::size_t n_floats) {
   int cur_dev = 0;
   ck(cudaGetDevice(&cur_dev), "cublas_f32_scratch getDevice");
-  auto& ctx = cublas_ctx();
+  auto& ctx = cublas_ctx(cur_dev);
   std::lock_guard<std::mutex> lk(ctx.mu);
   ctx.ensure_dev(cur_dev);
   return ctx.ensure_buf(ctx.w_f32, ctx.w_f32_cap, n_floats, "cublas_f32_scratch malloc");
@@ -1663,10 +1825,66 @@ float* cublas_f32_scratch(std::size_t n_floats) {
 void* cublas_f16_scratch(std::size_t n_halfs) {
   int cur_dev = 0;
   ck(cudaGetDevice(&cur_dev), "cublas_f16_scratch getDevice");
-  auto& ctx = cublas_ctx();
+  auto& ctx = cublas_ctx(cur_dev);
   std::lock_guard<std::mutex> lk(ctx.mu);
   ctx.ensure_dev(cur_dev);
   return ctx.ensure_buf(ctx.w_f16, ctx.w_f16_cap, n_halfs, "cublas_f16_scratch malloc");
+}
+
+const void* cublas_prepare_x_f16(const float* x_f32, std::size_t n_floats, void* stream) {
+  if (n_floats == 0) return nullptr;
+  int cur_dev = 0;
+  ck(cudaGetDevice(&cur_dev), "cublas_prepare_x_f16 getDevice");
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  auto& ctx = cublas_ctx(cur_dev);
+  std::lock_guard<std::mutex> lk(ctx.mu);
+  ctx.ensure_dev(cur_dev);
+  __half* xf = ctx.ensure_buf(ctx.x_f16, ctx.x_f16_cap, n_floats, "cublas x_f16 malloc");
+  launch_f32_to_f16(x_f32, xf, n_floats, s);
+  return xf;
+}
+
+void cublas_gemm_nt_wf16_xf16(const void* w_f16, std::int64_t rows, std::int64_t cols,
+                              const void* x_f16, std::int64_t m, float* y_f32, void* stream) {
+  if (rows <= 0 || cols <= 0 || m <= 0) return;
+  int cur_dev = 0;
+  ck(cudaGetDevice(&cur_dev), "cublas_gemm_nt_wf16_xf16 getDevice");
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  auto& ctx = cublas_ctx(cur_dev);
+  std::lock_guard<std::mutex> lk(ctx.mu);
+  ctx.ensure_dev(cur_dev);
+  ck_blas(cublasSetStream(ctx.handle, s), "cublasSetStream");
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
+  ck_blas(cublasGemmEx(ctx.handle, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(rows),
+                       static_cast<int>(m), static_cast<int>(cols), &alpha, w_f16, CUDA_R_16F,
+                       static_cast<int>(cols), x_f16, CUDA_R_16F, static_cast<int>(cols), &beta,
+                       y_f32, CUDA_R_32F, static_cast<int>(rows), CUBLAS_COMPUTE_32F,
+                       CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+          "cublasGemmEx wf16_xf16");
+}
+
+void cublas_gemm_nt_wf32_xf16(const float* w_f32, std::int64_t rows, std::int64_t cols,
+                              const void* x_f16, std::int64_t m, float* y_f32, void* stream) {
+  if (rows <= 0 || cols <= 0 || m <= 0) return;
+  int cur_dev = 0;
+  ck(cudaGetDevice(&cur_dev), "cublas_gemm_nt_wf32_xf16 getDevice");
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  auto& ctx = cublas_ctx(cur_dev);
+  std::lock_guard<std::mutex> lk(ctx.mu);
+  ctx.ensure_dev(cur_dev);
+  ck_blas(cublasSetStream(ctx.handle, s), "cublasSetStream");
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
+  const std::size_t nw = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
+  __half* wf = ctx.ensure_buf(ctx.w_f16, ctx.w_f16_cap, nw, "cublas w_f16 malloc");
+  launch_f32_to_f16(w_f32, wf, nw, s);
+  ck_blas(cublasGemmEx(ctx.handle, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(rows),
+                       static_cast<int>(m), static_cast<int>(cols), &alpha, wf, CUDA_R_16F,
+                       static_cast<int>(cols), x_f16, CUDA_R_16F, static_cast<int>(cols), &beta,
+                       y_f32, CUDA_R_32F, static_cast<int>(rows), CUBLAS_COMPUTE_32F,
+                       CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+          "cublasGemmEx wf32_xf16");
 }
 
 void cublas_gemm_nt_wf16(const void* w_f16, std::int64_t rows, std::int64_t cols,
@@ -1675,7 +1893,7 @@ void cublas_gemm_nt_wf16(const void* w_f16, std::int64_t rows, std::int64_t cols
   int cur_dev = 0;
   ck(cudaGetDevice(&cur_dev), "cublas_gemm_nt_wf16 getDevice");
   cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
-  auto& ctx = cublas_ctx();
+  auto& ctx = cublas_ctx(cur_dev);
   std::lock_guard<std::mutex> lk(ctx.mu);
   ctx.ensure_dev(cur_dev);
   ck_blas(cublasSetStream(ctx.handle, s), "cublasSetStream");
@@ -1698,7 +1916,7 @@ void cublas_gemm_nt(const float* w_f32, std::int64_t rows, std::int64_t cols, co
   int cur_dev = 0;
   ck(cudaGetDevice(&cur_dev), "cublas_gemm_nt getDevice");
   cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
-  auto& ctx = cublas_ctx();
+  auto& ctx = cublas_ctx(cur_dev);
   std::lock_guard<std::mutex> lk(ctx.mu);
   ctx.ensure_dev(cur_dev);
   ck_blas(cublasSetStream(ctx.handle, s), "cublasSetStream");
@@ -1738,6 +1956,88 @@ void hc_read_batch_cublas(const float* const* stacks_dev, const float* norm, con
   cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
   const long long width = streams * hidden;
   const float inv_streams = 1.0f / static_cast<float>(streams);
+  const std::size_t n_lo = static_cast<std::size_t>(ntok) * static_cast<std::size_t>(lowrank);
+  constexpr long long kChunk = 512;
+  const long long chunk_max = std::min(ntok, kChunk);
+
+  if (use_fp16) {
+    // M28：融合 xn->FP16、lo->FP16 并把 up 权重转换外提到 chunk 循环外，彻底消除 hc_read 冗余 f32_to_f16。
+    int cur_dev = 0;
+    ck(cudaGetDevice(&cur_dev), "hc_read_batch_cublas getDevice");
+    auto& ctx = cublas_ctx(cur_dev);
+    std::lock_guard<std::mutex> lk(ctx.mu);
+    ctx.ensure_dev(cur_dev);
+    ck_blas(cublasSetStream(ctx.handle, s), "cublasSetStream");
+    const std::size_t n_xn = static_cast<std::size_t>(ntok) * static_cast<std::size_t>(width);
+    const std::size_t n_w = static_cast<std::size_t>(width) * static_cast<std::size_t>(lowrank);
+    const std::size_t n_inj_w =
+        static_cast<std::size_t>(streams) * static_cast<std::size_t>(width);
+    __half* xf = ctx.ensure_buf(ctx.x_f16, ctx.x_f16_cap, std::max(n_xn, n_lo),
+                                "cublas hc x_f16 malloc");
+    __half* wf = ctx.ensure_buf(ctx.w_f16, ctx.w_f16_cap, std::max(n_w, n_inj_w),
+                                "cublas hc w_f16 malloc");
+    float* gate_raw = ctx.ensure_buf(
+        ctx.hc_gate, ctx.hc_gate_cap,
+        static_cast<std::size_t>(chunk_max) * static_cast<std::size_t>(width),
+        "cublas hc_gate malloc");
+
+    // 1) 一次遍历同时产出 xn[ntok, width] (FP32) 与 xf[ntok, width] (FP16)
+    hc_xn_batch_f16_kernel<<<grid_ceil(ntok * streams, 8), kThreads, 0, s>>>(
+        stacks_dev, norm, streams, hidden, offset, eps, ntok, xn, xf);
+    ck(cudaGetLastError(), "hc_xn_batch_f16 launch");
+
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+
+    // 2) lo[ntok, lowrank] = xf @ down^T
+    launch_f32_to_f16(down, wf, n_w, s);
+    ck_blas(cublasGemmEx(ctx.handle, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(lowrank),
+                         static_cast<int>(ntok), static_cast<int>(width), &alpha, wf, CUDA_R_16F,
+                         static_cast<int>(width), xf, CUDA_R_16F, static_cast<int>(width), &beta,
+                         lo, CUDA_R_32F, static_cast<int>(lowrank), CUBLAS_COMPUTE_32F,
+                         CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+            "cublasGemmEx hc_down");
+
+    // 3) inject_out[ntok, streams] = 2 * sigmoid((xf @ inject_rows^T) / streams)（直接复用 xf！）
+    if (inject_rows != nullptr && inject_out != nullptr) {
+      launch_f32_to_f16(inject_rows, wf, n_inj_w, s);
+      ck_blas(cublasGemmEx(ctx.handle, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(streams),
+                           static_cast<int>(ntok), static_cast<int>(width), &alpha, wf, CUDA_R_16F,
+                           static_cast<int>(width), xf, CUDA_R_16F, static_cast<int>(width), &beta,
+                           inject_out, CUDA_R_32F, static_cast<int>(streams), CUBLAS_COMPUTE_32F,
+                           CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+              "cublasGemmEx hc_inject");
+      const std::size_t n_inj =
+          static_cast<std::size_t>(ntok) * static_cast<std::size_t>(streams);
+      hc_inject_epilogue_kernel<<<static_cast<unsigned>((n_inj + kThreads - 1) / kThreads),
+                                  kThreads, 0, s>>>(inject_out, n_inj, inv_streams);
+      ck(cudaGetLastError(), "hc_inject_epilogue launch");
+    }
+
+    // 4) lo epilogue 融合写回 lo_f16（复用 xf 空间，此时 xn_f16 已消费完）
+    hc_lo_epilogue_f16_kernel<<<static_cast<unsigned>((n_lo + kThreads - 1) / kThreads), kThreads,
+                                0, s>>>(lo, xf, n_lo, inv_streams);
+    ck(cudaGetLastError(), "hc_lo_epilogue_f16 launch");
+
+    // 5) up[width, lowrank] 仅转换一次 FP16，随后分块执行 gate_raw GEMM + fused epilogue
+    launch_f32_to_f16(up, wf, n_w, s);
+    for (long long t0 = 0; t0 < ntok; t0 += kChunk) {
+      const long long bt = std::min(kChunk, ntok - t0);
+      ck_blas(cublasGemmEx(ctx.handle, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(width),
+                           static_cast<int>(bt), static_cast<int>(lowrank), &alpha, wf, CUDA_R_16F,
+                           static_cast<int>(lowrank), xf + t0 * lowrank, CUDA_R_16F,
+                           static_cast<int>(lowrank), &beta, gate_raw, CUDA_R_32F,
+                           static_cast<int>(width), CUBLAS_COMPUTE_32F,
+                           CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+              "cublasGemmEx hc_up");
+      const long long total = bt * hidden;
+      hc_gate_mixed_epilogue_kernel<<<static_cast<unsigned>((total + kThreads - 1) / kThreads),
+                                      kThreads, 0, s>>>(
+          gate_raw, xn + t0 * width, mixed + t0 * hidden, streams, hidden, bt);
+      ck(cudaGetLastError(), "hc_gate_mixed_epilogue launch");
+    }
+    return;
+  }
 
   // 1) xn[ntok, width]
   hc_xn_batch_kernel<<<grid_ceil(ntok * streams, 8), kThreads, 0, s>>>(
@@ -1745,15 +2045,14 @@ void hc_read_batch_cublas(const float* const* stacks_dev, const float* norm, con
   ck(cudaGetLastError(), "hc_xn_batch launch");
 
   // 2) lo[ntok, lowrank] = silu((xn @ down^T) / streams)
-  cublas_gemm_nt(down, lowrank, width, xn, ntok, lo, use_fp16, stream);
-  const std::size_t n_lo = static_cast<std::size_t>(ntok) * static_cast<std::size_t>(lowrank);
+  cublas_gemm_nt(down, lowrank, width, xn, ntok, lo, false, stream);
   hc_lo_epilogue_kernel<<<static_cast<unsigned>((n_lo + kThreads - 1) / kThreads), kThreads, 0,
                           s>>>(lo, n_lo, inv_streams);
   ck(cudaGetLastError(), "hc_lo_epilogue launch");
 
   // 3) inject_out[ntok, streams] = 2 * sigmoid((xn @ inject_rows^T) / streams)
   if (inject_rows != nullptr && inject_out != nullptr) {
-    cublas_gemm_nt(inject_rows, streams, width, xn, ntok, inject_out, use_fp16, stream);
+    cublas_gemm_nt(inject_rows, streams, width, xn, ntok, inject_out, false, stream);
     const std::size_t n_inj = static_cast<std::size_t>(ntok) * static_cast<std::size_t>(streams);
     hc_inject_epilogue_kernel<<<static_cast<unsigned>((n_inj + kThreads - 1) / kThreads), kThreads,
                                 0, s>>>(inject_out, n_inj, inv_streams);
@@ -1761,13 +2060,11 @@ void hc_read_batch_cublas(const float* const* stacks_dev, const float* norm, con
   }
 
   // 4) 分块 gate_raw[bt, width] = lo[bt, lowrank] @ up[width, lowrank]^T → fused sigmoid_mix
-  constexpr long long kChunk = 512;
-  const long long chunk_max = std::min(ntok, kChunk);
   float* gate_raw = nullptr;
   {
     int cur_dev = 0;
     ck(cudaGetDevice(&cur_dev), "hc_read_batch_cublas getDevice");
-    auto& ctx = cublas_ctx();
+    auto& ctx = cublas_ctx(cur_dev);
     std::lock_guard<std::mutex> lk(ctx.mu);
     ctx.ensure_dev(cur_dev);
     gate_raw = ctx.ensure_buf(ctx.hc_gate, ctx.hc_gate_cap,
@@ -1776,7 +2073,7 @@ void hc_read_batch_cublas(const float* const* stacks_dev, const float* norm, con
   }
   for (long long t0 = 0; t0 < ntok; t0 += kChunk) {
     const long long bt = std::min(kChunk, ntok - t0);
-    cublas_gemm_nt(up, width, lowrank, lo + t0 * lowrank, bt, gate_raw, use_fp16, stream);
+    cublas_gemm_nt(up, width, lowrank, lo + t0 * lowrank, bt, gate_raw, false, stream);
     const long long total = bt * hidden;
     hc_gate_mixed_epilogue_kernel<<<static_cast<unsigned>((total + kThreads - 1) / kThreads),
                                     kThreads, 0, s>>>(
