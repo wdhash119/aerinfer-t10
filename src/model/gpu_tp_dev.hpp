@@ -51,6 +51,31 @@ void gpu_forward_hc_tp_fast(const GpuModelGeom& g, const arch::Profile& p, const
                             std::vector<float>* last_hidden, std::vector<float>* logits,
                             const parallel::TpWeightProvider& tp, const parallel::RankRuntime& rt);
 
+/// M16（Track B）：MTP blk.40 投机解码统计（仅贪心无损路径，opt-in PT10_GPU_TP_MTP=1）。
+struct GpuTpMtpStats {
+  std::uint64_t rounds = 0;
+  std::uint64_t drafted = 0;
+  std::uint64_t accepted = 0;
+  double verify_ms = 0.0;
+  double rollback_ms = 0.0;
+  double draft_ms = 0.0;
+};
+
+/// M16：Prefill + MTP KV catch-up + 初始 K 步草稿（所有 TP rank 同序进入）。
+void gpu_mtp_prefill_tp(const GpuModelGeom& g, const arch::Profile& p, const WeightTable& w,
+                        const std::vector<int>& prompt_tokens, std::uint32_t k_draft,
+                        GpuModelState& st, int* first_token, std::vector<int>* draft_tokens,
+                        const parallel::TpWeightProvider& tp, const parallel::RankRuntime& rt);
+
+/// M16：多 token 校验 [cur_token, d_1, ..., d_K] + 精确状态回滚 + MTP KV catch-up + 下一轮 K 步草稿。
+/// 所有 TP rank 同序进入，各自独立得到一致的 accepted 与回滚后 position。
+void gpu_mtp_step_tp(const GpuModelGeom& g, const arch::Profile& p, const WeightTable& w,
+                     const std::vector<int>& verify_tokens, std::uint32_t k_draft,
+                     GpuModelState& st, std::vector<int>* out_tokens,
+                     std::vector<int>* next_drafts, std::uint32_t* accepted_out,
+                     const parallel::TpWeightProvider& tp, const parallel::RankRuntime& rt,
+                     GpuTpMtpStats* stats = nullptr);
+
 /// M7-3（T-30）进程级 TP 权重缓存只读计数/容量快照（非专家层权重 + replicated indexer +
 /// 输出 HC/lm_head 等走 TP 上传路径的权重；预算由 PT10_GPU_TP_CACHE_MB 控制）。
 /// 计数为进程累计值，reset 只清计数不清条目。

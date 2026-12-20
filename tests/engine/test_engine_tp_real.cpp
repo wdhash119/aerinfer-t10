@@ -137,7 +137,7 @@ int main() {
     max_tokens = std::atoi(mt);
   }
   if (max_tokens < 1) max_tokens = 1;
-  if (max_tokens > 32) max_tokens = 32;
+  if (max_tokens > 128) max_tokens = 128;
   pt10::parallel::Topology parsed = pt10::parallel::parse_topology(spec, 0);
   const bool ple_on = gpu_ple_enabled();
   std::printf(
@@ -176,19 +176,26 @@ int main() {
     CHECK(!info.devices[r].name.empty());
   }
 
-  // prompt：默认 {1,2,3}（与 M2-1/M3 golden 一致）；PT10_ENGINE_TP_PROMPT_LEN > 3 时构造确定性长 prompt（如 2056）。
+  // prompt：默认 {1,2,3}（与 M2-1/M3 golden 一致）；PT10_ENGINE_TP_PROMPT_TEXT 非空时直接分词；
+  // 否则 PT10_ENGINE_TP_PROMPT_LEN > 3 时构造确定性长 prompt（如 2056）。
+  const std::string prompt_text = env_string("PT10_ENGINE_TP_PROMPT_TEXT");
   int prompt_len = 3;
-  if (const char* pl = std::getenv("PT10_ENGINE_TP_PROMPT_LEN")) {
-    const int v = std::atoi(pl);
-    if (v >= 3) prompt_len = v;
-  }
   std::vector<int> prompt;
-  if (prompt_len == 3) {
-    prompt = {1, 2, 3};
+  if (!prompt_text.empty()) {
+    prompt = tok->encode(prompt_text, /*add_bos=*/false, /*parse_special=*/true);
+    prompt_len = static_cast<int>(prompt.size());
   } else {
-    prompt.resize(static_cast<std::size_t>(prompt_len));
-    for (int i = 0; i < prompt_len; ++i) {
-      prompt[static_cast<std::size_t>(i)] = (i % 997) + 1;
+    if (const char* pl = std::getenv("PT10_ENGINE_TP_PROMPT_LEN")) {
+      const int v = std::atoi(pl);
+      if (v >= 3) prompt_len = v;
+    }
+    if (prompt_len == 3) {
+      prompt = {1, 2, 3};
+    } else {
+      prompt.resize(static_cast<std::size_t>(prompt_len));
+      for (int i = 0; i < prompt_len; ++i) {
+        prompt[static_cast<std::size_t>(i)] = (i % 997) + 1;
+      }
     }
   }
   pt10::SamplingParams sp;
@@ -265,9 +272,8 @@ int main() {
   CHECK(u.kv_tokens_committed >= prompt.size());
   CHECK(u.finish_reason == "length" || u.finish_reason == "stop" || u.finish_reason == "eos");
 
-  // 单 token 贪心 top-1 应与 golden 一致（用同一分词器 decode_incremental 对比）：
-  // 默认无 PLE = 4960；PT10_GPU_PLE=1 时 = 96021（模型层 PLE 真实基线）。
-  if (max_tokens == 1 && u.completion_tokens == 1) {
+  // 单 token 贪心 top-1 应与 golden 一致（仅 prompt={1,2,3} 默认用例）：
+  if (prompt_text.empty() && prompt_len == 3 && max_tokens == 1 && u.completion_tokens == 1) {
     const int expected_top1 = ple_on ? 96021 : 4960;
     std::vector<int> carry;
     const std::string expected = tok->decode_incremental({expected_top1}, &carry);

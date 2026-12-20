@@ -57,6 +57,7 @@
 #ifdef PT10_ENGINE_HAS_TP
 #include <unistd.h>
 
+#include "gpu_tp_dev.hpp"
 #include "tp_forward.hpp"
 #endif
 
@@ -192,6 +193,31 @@ class ForwardRunner {
   virtual std::uint64_t tp_exchange_bytes() const { return 0; }
   /// 本次 reset() 以来设备显存采样峰值（字节；CPU 参考为 0）。TP 为各 rank 峰值之和。
   virtual std::uint64_t peak_device_bytes() const { return 0; }
+  /// M16 (Track B): 是否支持 MTP blk.40 投机解码。
+  virtual bool supports_mtp() const { return false; }
+  virtual void mtp_prefill(const std::vector<int>& prompt_tokens, std::uint32_t k_draft,
+                           int* first_token, std::vector<int>* draft_tokens) {
+    (void)prompt_tokens;
+    (void)k_draft;
+    (void)first_token;
+    (void)draft_tokens;
+    throw Error(Error::Code::Unsupported, "engine: mtp_prefill unsupported");
+  }
+  virtual void mtp_step(const std::vector<int>& verify_tokens, std::uint32_t start_pos,
+                        std::uint32_t k_draft, std::vector<int>* out_tokens,
+                        std::vector<int>* next_drafts, std::uint32_t* accepted_out,
+                        double* verify_ms_out, double* rollback_ms_out, double* draft_ms_out) {
+    (void)verify_tokens;
+    (void)start_pos;
+    (void)k_draft;
+    (void)out_tokens;
+    (void)next_drafts;
+    (void)accepted_out;
+    (void)verify_ms_out;
+    (void)rollback_ms_out;
+    (void)draft_ms_out;
+    throw Error(Error::Code::Unsupported, "engine: mtp_step unsupported");
+  }
 };
 
 /// CPU 参考前向后端（CpuReferenceModel）。weights 可以是 SyntheticWeights（合成路径）
@@ -397,6 +423,65 @@ class TpGpuRunner final : public ForwardRunner {
     return rank0 + workers;
   }
 
+  bool supports_mtp() const override { return group_ != nullptr; }
+
+  void mtp_prefill(const std::vector<int>& prompt_tokens, std::uint32_t k_draft, int* first_token,
+                   std::vector<int>* draft_tokens) override {
+    if (!group_) {
+      throw Error(Error::Code::Contract, "engine: tp worker group is not available");
+    }
+    group_->send_mtp_prefill(prompt_tokens, k_draft);
+    try {
+      model::gpu_mtp_prefill_tp(geom_, profile_, *weights_, prompt_tokens, k_draft, state_,
+                                first_token, draft_tokens, *pv_, *rt_);
+    } catch (...) {
+      (void)group_->terminate(nullptr);
+      throw;
+    }
+    const std::vector<std::uint32_t> positions = group_->wait_step_replies();
+    for (std::uint32_t p : positions) {
+      if (p != state_.position) {
+        (void)group_->terminate(nullptr);
+        throw Error(Error::Code::Contract, "engine: tp worker mtp_prefill position mismatch",
+                    std::to_string(p) + " vs " + std::to_string(state_.position));
+      }
+    }
+  }
+
+  void mtp_step(const std::vector<int>& verify_tokens, std::uint32_t start_pos,
+                std::uint32_t k_draft, std::vector<int>* out_tokens,
+                std::vector<int>* next_drafts, std::uint32_t* accepted_out,
+                double* verify_ms_out, double* rollback_ms_out, double* draft_ms_out) override {
+    if (start_pos != state_.position) {
+      throw Error(Error::Code::Contract, "engine: gpu mtp_step position mismatch",
+                  std::to_string(start_pos) + " vs " + std::to_string(state_.position));
+    }
+    if (!group_) {
+      throw Error(Error::Code::Contract, "engine: tp worker group is not available");
+    }
+    const std::uint32_t packed = ((k_draft & 0xFFu) << 24) | (start_pos & 0x00FFFFFFu);
+    group_->send_mtp_step(verify_tokens, packed);
+    model::GpuTpMtpStats st_local;
+    try {
+      model::gpu_mtp_step_tp(geom_, profile_, *weights_, verify_tokens, k_draft, state_,
+                             out_tokens, next_drafts, accepted_out, *pv_, *rt_, &st_local);
+    } catch (...) {
+      (void)group_->terminate(nullptr);
+      throw;
+    }
+    const std::vector<std::uint32_t> positions = group_->wait_step_replies();
+    for (std::uint32_t p : positions) {
+      if (p != state_.position) {
+        (void)group_->terminate(nullptr);
+        throw Error(Error::Code::Contract, "engine: tp worker mtp_step position mismatch",
+                    std::to_string(p) + " vs " + std::to_string(state_.position));
+      }
+    }
+    if (verify_ms_out != nullptr) *verify_ms_out = st_local.verify_ms;
+    if (rollback_ms_out != nullptr) *rollback_ms_out = st_local.rollback_ms;
+    if (draft_ms_out != nullptr) *draft_ms_out = st_local.draft_ms;
+  }
+
  private:
   arch::Profile profile_;
   std::unique_ptr<model::WeightTable> weights_;
@@ -466,6 +551,28 @@ int gpu_worker_main(std::uint32_t rank, int ctrl_fd, const RealEngineOptions& op
       // M15.5：后台 monitor 线程每 10ms 采样 + finalize 查 peak_device_bytes，不再在每步同步调 cudaMemGetInfo。
       model::gpu_forward_hc_tp(geom, profile, *table, tokens, state, &worker_hidden,
                                &worker_logits, pv, *rt);
+      return state.position;
+    };
+    ops.mtp_prefill = [&](std::uint32_t k_draft, const std::vector<int>& tokens) -> std::uint32_t {
+      int first_tok = 0;
+      std::vector<int> drafts;
+      model::gpu_mtp_prefill_tp(geom, profile, *table, tokens, k_draft, state, &first_tok, &drafts,
+                                pv, *rt);
+      return state.position;
+    };
+    ops.mtp_step = [&](std::uint32_t packed, const std::vector<int>& tokens) -> std::uint32_t {
+      const std::uint32_t start_pos = packed & 0x00FFFFFFu;
+      const std::uint32_t k_draft = (packed >> 24) & 0xFFu;
+      if (start_pos != state.position) {
+        throw Error(Error::Code::Contract, "engine: tp worker mtp_step position mismatch",
+                    "rank " + std::to_string(rank) + ": " + std::to_string(start_pos) + " vs " +
+                        std::to_string(state.position));
+      }
+      std::vector<int> out_toks;
+      std::vector<int> next_drafts;
+      std::uint32_t acc = 0;
+      model::gpu_mtp_step_tp(geom, profile, *table, tokens, k_draft, state, &out_toks,
+                             &next_drafts, &acc, pv, *rt, nullptr);
       return state.position;
     };
     ops.peak_device_bytes = [&monitor]() -> std::uint64_t { return monitor.peak_bytes(); };
@@ -622,6 +729,195 @@ class ReferenceEngine final : public Engine {
 
     backend_->reset();
     const std::uint64_t tp_bytes_start = backend_->tp_exchange_bytes();
+
+    // M16 (Track B): opt-in MTP blk.40 数学无损投机解码（仅贪心、无重复惩罚；支持 PLE）。
+    bool use_mtp = false;
+    std::uint32_t mtp_k = 3;
+    if (const char* me = std::getenv("PT10_GPU_TP_MTP")) {
+      if (me[0] == '1' && me[1] == '\0' && backend_->supports_mtp() && params.greedy() &&
+          params.repetition_penalty == 1.0f) {
+        use_mtp = true;
+        if (const char* ke = std::getenv("PT10_GPU_TP_MTP_K")) {
+          if (ke[0] != '\0') {
+            const long kv = std::strtol(ke, nullptr, 10);
+            if (kv >= 1) mtp_k = static_cast<std::uint32_t>(kv > 6 ? 6 : kv);
+          }
+        }
+      }
+    }
+
+    if (use_mtp) {
+      int first_token = 0;
+      std::vector<int> drafts;
+      const std::uint32_t init_k =
+          max_new > 1 ? std::min<std::uint32_t>(mtp_k, max_new - 1) : 0u;
+      backend_->mtp_prefill(prompt_tokens, init_k, &first_token, &drafts);
+      const auto t_prefill = Clock::now();
+      usage.prefill_ms = std::chrono::duration<double, std::milli>(t_prefill - t_start).count();
+      if (usage.prefill_ms <= 0.0) usage.prefill_ms = 1.0e-6;
+
+      std::string decoded_all;
+      std::vector<int> carry;
+      std::size_t emitted = 0;
+      std::uint32_t completion = 0;
+      double ttft_ms = 0.0;
+      bool ttft_recorded = false;
+      bool cancelled = false;
+      bool stopped_on_stop_string = false;
+      std::string stop_result;
+
+      auto emit_one = [&](std::uint32_t token) -> bool {
+        if (cancel_flag != nullptr && cancel_flag->load()) {
+          usage.finish_reason = "cancelled";
+          cancelled = true;
+          return false;
+        }
+        if (completion >= max_new) {
+          usage.finish_reason = "length";
+          return false;
+        }
+        if (is_eos(token)) {
+          usage.finish_reason = "eos";
+          return false;
+        }
+        ++completion;
+        if (!ttft_recorded) {
+          ttft_ms = ms_since(t_start);
+          ttft_recorded = true;
+        }
+        const std::string piece = decode_piece(static_cast<int>(token), carry);
+        decoded_all += piece;
+
+        std::size_t hit = std::string::npos;
+        for (const std::string& s : params.stop) {
+          if (s.empty()) continue;
+          const std::size_t pos = decoded_all.find(s);
+          if (pos != std::string::npos && (hit == std::string::npos || pos < hit)) hit = pos;
+        }
+        if (hit != std::string::npos) {
+          stop_result = decoded_all.substr(0, hit);
+          usage.finish_reason = "stop";
+          stopped_on_stop_string = true;
+          if (sink) {
+            if (hit > emitted) {
+              if (!sink(std::string_view(stop_result.data() + emitted, hit - emitted))) {
+                usage.finish_reason = "cancelled";
+                cancelled = true;
+              }
+            }
+            emitted = hit;
+          } else {
+            emitted = hit;
+          }
+          return false;
+        }
+        if (sink) {
+          std::size_t safe = decoded_all.size();
+          for (const std::string& s : params.stop) {
+            if (s.empty()) continue;
+            const std::size_t max_l = std::min<std::size_t>(s.size() - 1, decoded_all.size());
+            for (std::size_t l = 1; l <= max_l; ++l) {
+              if (decoded_all.compare(decoded_all.size() - l, l, s, 0, l) == 0) {
+                safe = std::min(safe, decoded_all.size() - l);
+              }
+            }
+          }
+          if (safe > emitted) {
+            if (!sink(std::string_view(decoded_all.data() + emitted, safe - emitted))) {
+              usage.finish_reason = "cancelled";
+              cancelled = true;
+              return false;
+            }
+            emitted = safe;
+          }
+        }
+        if (completion >= max_new) {
+          usage.finish_reason = "length";
+          return false;
+        }
+        return true;
+      };
+
+      std::uint64_t mtp_rounds = 0;
+      std::uint64_t mtp_drafted = 0;
+      std::uint64_t mtp_accepted = 0;
+      double mtp_verify_ms = 0.0;
+      double mtp_rollback_ms = 0.0;
+      double mtp_draft_ms = 0.0;
+
+      bool keep_going = emit_one(static_cast<std::uint32_t>(first_token));
+      int cur_tok = first_token;
+      while (keep_going) {
+        const std::uint32_t pos = backend_->position();
+        if (pos >= context) {
+          usage.finish_reason = "length";
+          break;
+        }
+        const std::uint32_t rem_ctx = context - pos;
+        const std::uint32_t rem_new = max_new - completion;
+        const std::uint32_t max_verify = std::min<std::uint32_t>(
+            rem_ctx, std::min<std::uint32_t>(rem_new, static_cast<std::uint32_t>(drafts.size()) + 1u));
+        std::vector<int> verify_tokens;
+        verify_tokens.reserve(max_verify);
+        verify_tokens.push_back(cur_tok);
+        for (std::uint32_t i = 0; i + 1u < max_verify; ++i) {
+          verify_tokens.push_back(drafts[i]);
+        }
+        const std::uint32_t next_k = (rem_new > max_verify) ? mtp_k : mtp_k;
+        std::vector<int> out_tokens;
+        std::vector<int> next_drafts;
+        std::uint32_t accepted = 0;
+        double v_ms = 0.0, r_ms = 0.0, d_ms = 0.0;
+        backend_->mtp_step(verify_tokens, pos, next_k, &out_tokens, &next_drafts, &accepted,
+                           &v_ms, &r_ms, &d_ms);
+        ++mtp_rounds;
+        mtp_drafted += static_cast<std::uint64_t>(verify_tokens.size() - 1);
+        mtp_accepted += accepted;
+        mtp_verify_ms += v_ms;
+        mtp_rollback_ms += r_ms;
+        mtp_draft_ms += d_ms;
+
+        for (int tok : out_tokens) {
+          if (!emit_one(static_cast<std::uint32_t>(tok))) {
+            keep_going = false;
+            break;
+          }
+          cur_tok = tok;
+        }
+        drafts = std::move(next_drafts);
+      }
+
+      if (std::getenv("PT10_GPU_STATS") != nullptr && mtp_rounds > 0) {
+        const double acc_rate = mtp_drafted > 0
+                                    ? static_cast<double>(mtp_accepted) /
+                                          static_cast<double>(mtp_drafted)
+                                    : 0.0;
+        const double avg_tok = static_cast<double>(mtp_rounds + mtp_accepted) /
+                               static_cast<double>(mtp_rounds);
+        std::fprintf(stderr,
+                     "[gpu-tp-mtp] k=%u rounds=%llu drafted=%llu accepted=%llu "
+                     "accept_rate=%.3f avg_tok=%.2f verify_ms=%.1f rollback_ms=%.1f "
+                     "draft_ms=%.1f\n",
+                     mtp_k, (unsigned long long)mtp_rounds, (unsigned long long)mtp_drafted,
+                     (unsigned long long)mtp_accepted, acc_rate, avg_tok, mtp_verify_ms,
+                     mtp_rollback_ms, mtp_draft_ms);
+        std::fflush(stderr);
+      }
+
+      std::string result = stopped_on_stop_string ? stop_result : decoded_all;
+      if (sink && !cancelled && emitted < result.size()) {
+        if (!sink(std::string_view(result.data() + emitted, result.size() - emitted))) {
+          usage.finish_reason = "cancelled";
+        }
+      }
+      usage.completion_tokens = completion;
+      const std::uint64_t tp_bytes_end = backend_->tp_exchange_bytes();
+      const std::uint64_t tp_bytes_delta =
+          tp_bytes_end >= tp_bytes_start ? (tp_bytes_end - tp_bytes_start) : 0;
+      finalize(usage, tel, t_start, t_prefill, ttft_ms, ttft_recorded, tp_bytes_delta);
+      return result;
+    }
+
     std::vector<float> logits;
     backend_->step(prompt_tokens, 0, nullptr, &logits);
     const auto t_prefill = Clock::now();

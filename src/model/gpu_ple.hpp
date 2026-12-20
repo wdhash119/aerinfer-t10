@@ -94,6 +94,10 @@ class GpuPleRuntime {
   /// finish 成功后调用：把 device history D2H 并写入 st.ple（含 ngram_previous）。
   void commit_to_state(GpuModelState& st);
 
+  /// M16 (Track B): 为前 count 个 token 捕获每步 PLE 状态快照（供 MTP 拒绝回滚使用）。
+  void enable_snapshots(std::size_t count) noexcept { snap_count_ = count; }
+  void commit_snapshot_to_state(std::size_t snap_idx, GpuModelState& st);
+
   /// 诊断统计。
   std::size_t weights_device_bytes() const noexcept;
   std::size_t table_bytes_read() const noexcept { return table_bytes_read_; }
@@ -120,11 +124,14 @@ class GpuPleRuntime {
     std::unique_ptr<pt10::ple::gpu::PleGpuWeightBuffer> fallback_weights;  ///< 预算不足时回退
     pt10::ple::gpu::PleGpuBuffer emb_batch;         ///< [n_tokens, embed_dim] device
     std::size_t prepared_tokens = 0;                ///< emb_batch 已准备 token 数
+    std::vector<std::vector<std::int32_t>> snap_ngram;
+    std::vector<std::vector<float>> snap_history;
   };
 
   Layer* find_layer(std::uint32_t layer) noexcept;
 
   std::vector<std::unique_ptr<Layer>> layers_;
+  std::size_t snap_count_ = 0;
   std::unique_ptr<pt10::ple::PleTable> owned_table_;
   const void* table_base_ = nullptr;
   std::uint64_t table_rows_ = 0;

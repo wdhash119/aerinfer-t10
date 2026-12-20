@@ -36,6 +36,8 @@ enum class FrameType : std::uint8_t {
   kOk = 4,
   kErr = 5,
   kReady = 6,
+  kMtpPrefill = 7,
+  kMtpStep = 8,
 };
 
 constexpr std::uint32_t kFrameMagic = 0x50543130u;
@@ -79,6 +81,8 @@ bool decode_frame(const std::uint8_t* data, std::size_t len, Frame* out,
 /// 构造帧。
 Frame make_simple_frame(FrameType type);
 Frame make_step_frame(std::uint32_t start_pos, const std::vector<int>& tokens);
+Frame make_mtp_prefill_frame(std::uint32_t start_pos, const std::vector<int>& tokens);
+Frame make_mtp_step_frame(std::uint32_t start_pos, const std::vector<int>& tokens);
 Frame make_ok_frame(std::uint32_t position, std::uint64_t peak_device_bytes = 0);
 Frame make_err_frame(Error::Code code, const std::string& message);
 Frame make_ready_frame(std::uint32_t rank, std::uint32_t position);

@@ -67,17 +67,24 @@ int run_worker_loop(int ctrl_fd, WorkerOps& ops) {
         }
         break;
       }
-      case FrameType::kStep: {
+      case FrameType::kStep:
+      case FrameType::kMtpPrefill:
+      case FrameType::kMtpStep: {
         StepPayload sp;
         std::string perr;
         if (!parse_step_payload(frame.payload, &sp, &perr)) {
           return send_err(ctrl_fd, Error::Code::InvalidArgument, "bad STEP frame: " + perr);
         }
         try {
-          if (!ops.step) {
-            throw Error(Error::Code::Internal, "tp worker: no STEP handler installed");
+          auto& fn = frame.type == FrameType::kMtpPrefill
+                         ? ops.mtp_prefill
+                         : (frame.type == FrameType::kMtpStep ? ops.mtp_step : ops.step);
+          if (!fn) {
+            throw Error(Error::Code::Internal,
+                        std::string("tp worker: no handler installed for ") +
+                            frame_type_name(frame.type));
           }
-          const std::uint32_t pos = ops.step(sp.start_pos, sp.tokens);
+          const std::uint32_t pos = fn(sp.start_pos, sp.tokens);
           last_pos = pos;
           if (send_ok(ctrl_fd, pos, current_peak()) != 0) return 1;
         } catch (const Error& e) {
@@ -440,6 +447,28 @@ void TpWorkerGroup::send_step(const std::vector<int>& tokens, std::uint32_t star
     std::string err;
     if (write_frame_fd(c.fd, frame, &err) != FrameIo::kOk) {
       fail("tp: failed to send STEP to worker rank " + std::to_string(c.rank), err);
+    }
+  }
+}
+
+void TpWorkerGroup::send_mtp_prefill(const std::vector<int>& tokens, std::uint32_t start_pos) {
+  check_workers_alive("before MTP_PREFILL");
+  const Frame frame = make_mtp_prefill_frame(start_pos, tokens);
+  for (auto& c : channels_) {
+    std::string err;
+    if (write_frame_fd(c.fd, frame, &err) != FrameIo::kOk) {
+      fail("tp: failed to send MTP_PREFILL to worker rank " + std::to_string(c.rank), err);
+    }
+  }
+}
+
+void TpWorkerGroup::send_mtp_step(const std::vector<int>& tokens, std::uint32_t start_pos) {
+  check_workers_alive("before MTP_STEP");
+  const Frame frame = make_mtp_step_frame(start_pos, tokens);
+  for (auto& c : channels_) {
+    std::string err;
+    if (write_frame_fd(c.fd, frame, &err) != FrameIo::kOk) {
+      fail("tp: failed to send MTP_STEP to worker rank " + std::to_string(c.rank), err);
     }
   }
 }

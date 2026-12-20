@@ -509,7 +509,11 @@ void GpuPleRuntime::begin(const GpuModelGeom& g, const arch::Profile& p, const W
                       " (synthetic small tables need PT10_GPU_PLE_NGRAM_* overrides)");
     }
 
-    lp->params = PleGpuParams{g.hc_streams, g.hidden, embed_dim, taps, kPleDilation, kPleEps, true};
+    bool ple_unit_off = true;
+    if (const char* ho = std::getenv("PT10_HC_OFFSET"); ho != nullptr && ho[0] == '0' && ho[1] == '\0') {
+      ple_unit_off = false;
+    }
+    lp->params = PleGpuParams{g.hc_streams, g.hidden, embed_dim, taps, kPleDilation, kPleEps, ple_unit_off};
 
     PleGpuWeightsSource src;
     src.key = pt10::ple::gpu::PleGpuTensor{key.data, key.dtype};
@@ -627,8 +631,21 @@ void GpuPleRuntime::prepare_layer_tokens(std::uint32_t layer, const int* tokens,
   }
   std::vector<std::uint64_t> ids(n_tokens * heads);
   pt10::ple::PleNgramContext next = lp->context;
-  pt10::ple::ple_ngram_row_ids(lp->constants, toks.data(), n_tokens, lp->eos, lp->vocab_size,
-                               next, ids.data());
+  if (snap_count_ > 0) {
+    const std::size_t ns = std::min(snap_count_, n_tokens);
+    lp->snap_ngram.resize(ns);
+    lp->snap_history.clear();
+    for (std::size_t t = 0; t < n_tokens; ++t) {
+      pt10::ple::ple_ngram_row_ids(lp->constants, &toks[t], 1, lp->eos, lp->vocab_size, next,
+                                   ids.data() + t * heads);
+      if (t < ns) {
+        lp->snap_ngram[t] = next.previous;
+      }
+    }
+  } else {
+    pt10::ple::ple_ngram_row_ids(lp->constants, toks.data(), n_tokens, lp->eos, lp->vocab_size,
+                                 next, ids.data());
+  }
   std::string err;
   const std::size_t emb_bytes = n_tokens * lp->embed_dim * sizeof(float);
   if (!lp->emb_batch.allocate(emb_bytes, err)) {
@@ -665,6 +682,17 @@ void GpuPleRuntime::inject_token_prepared(std::uint32_t layer, std::size_t token
   if (!lp->injector.inject_token(dev_stack, emb, err)) {
     throw Error(Error::Code::Device, "gpu_ple: PLE inject_token failed", err);
   }
+  if (token_index < snap_count_) {
+    if (lp->snap_history.size() <= token_index) {
+      lp->snap_history.resize(token_index + 1);
+    }
+    lp->snap_history[token_index].resize(lp->history_floats);
+    if (lp->history_floats > 0) {
+      if (!lp->injector.copy_history_to_host(lp->snap_history[token_index].data(), err)) {
+        throw Error(Error::Code::Device, "gpu_ple: PLE snapshot copy failed", err);
+      }
+    }
+  }
 }
 
 void GpuPleRuntime::inject_token(std::uint32_t layer, std::int32_t token, float* dev_stack) {
@@ -686,6 +714,21 @@ void GpuPleRuntime::commit_to_state(GpuModelState& st) {
         throw Error(Error::Code::Device, "gpu_ple: PLE history copy failed", err);
       }
     }
+  }
+  st.ple.initialized = true;
+  st.ple.layers = std::move(out);
+}
+
+void GpuPleRuntime::commit_snapshot_to_state(std::size_t snap_idx, GpuModelState& st) {
+  if (layers_.empty()) return;
+  std::vector<GpuModelState::PleLayerState> out(layers_.size());
+  for (std::size_t i = 0; i < layers_.size(); ++i) {
+    const Layer& lp = *layers_[i];
+    if (snap_idx >= lp.snap_ngram.size() || snap_idx >= lp.snap_history.size()) {
+      throw Error(Error::Code::Internal, "gpu_ple: snapshot index out of range");
+    }
+    out[i].ngram_previous = lp.snap_ngram[snap_idx];
+    out[i].history = lp.snap_history[snap_idx];
   }
   st.ple.initialized = true;
   st.ple.layers = std::move(out);

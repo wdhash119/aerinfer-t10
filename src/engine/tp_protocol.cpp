@@ -45,7 +45,7 @@ std::uint64_t get_u64(const std::uint8_t* p) {
 
 bool valid_frame_type(std::uint8_t t) {
   return t >= static_cast<std::uint8_t>(FrameType::kReset) &&
-         t <= static_cast<std::uint8_t>(FrameType::kReady);
+         t <= static_cast<std::uint8_t>(FrameType::kMtpStep);
 }
 
 void set_error(std::string* error, const std::string& msg) {
@@ -85,6 +85,8 @@ const char* frame_type_name(FrameType type) noexcept {
     case FrameType::kOk: return "OK";
     case FrameType::kErr: return "ERR";
     case FrameType::kReady: return "READY";
+    case FrameType::kMtpPrefill: return "MTP_PREFILL";
+    case FrameType::kMtpStep: return "MTP_STEP";
   }
   return "UNKNOWN";
 }
@@ -199,6 +201,18 @@ Frame make_step_frame(std::uint32_t start_pos, const std::vector<int>& tokens) {
   put_u32(f.payload, start_pos);
   put_u32(f.payload, static_cast<std::uint32_t>(tokens.size()));
   for (int t : tokens) put_u32(f.payload, static_cast<std::uint32_t>(static_cast<std::int32_t>(t)));
+  return f;
+}
+
+Frame make_mtp_prefill_frame(std::uint32_t start_pos, const std::vector<int>& tokens) {
+  Frame f = make_step_frame(start_pos, tokens);
+  f.type = FrameType::kMtpPrefill;
+  return f;
+}
+
+Frame make_mtp_step_frame(std::uint32_t start_pos, const std::vector<int>& tokens) {
+  Frame f = make_step_frame(start_pos, tokens);
+  f.type = FrameType::kMtpStep;
   return f;
 }
 
