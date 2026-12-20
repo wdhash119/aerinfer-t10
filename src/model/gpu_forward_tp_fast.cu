@@ -458,10 +458,17 @@ void gemv_multi_dev(const DevWeight& w, const float* x, std::int64_t m, float* y
     if (w.raw != nullptr && kernels::gemv_block_bytes(w.dtype) > 0) {
       const std::size_t n_elems =
           static_cast<std::size_t>(w.rows) * static_cast<std::size_t>(w.cols);
-      float* w_tmp = prefill::cublas_f32_scratch(n_elems);
-      kernels::dequant_row(w.raw, w.dtype, static_cast<std::int64_t>(n_elems), w_tmp, stream);
-      prefill::cublas_gemm_nt(w_tmp, static_cast<std::int64_t>(w.rows),
-                              static_cast<std::int64_t>(w.cols), x, m, y, use_fp16, stream);
+      if (use_fp16) {
+        void* w_f16 = prefill::cublas_f16_scratch(n_elems);
+        kernels::dequant_row_f16(w.raw, w.dtype, static_cast<std::int64_t>(n_elems), w_f16, stream);
+        prefill::cublas_gemm_nt_wf16(w_f16, static_cast<std::int64_t>(w.rows),
+                                     static_cast<std::int64_t>(w.cols), x, m, y, stream);
+      } else {
+        float* w_tmp = prefill::cublas_f32_scratch(n_elems);
+        kernels::dequant_row(w.raw, w.dtype, static_cast<std::int64_t>(n_elems), w_tmp, stream);
+        prefill::cublas_gemm_nt(w_tmp, static_cast<std::int64_t>(w.rows),
+                                static_cast<std::int64_t>(w.cols), x, m, y, false, stream);
+      }
       return;
     }
   }

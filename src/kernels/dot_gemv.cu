@@ -13,6 +13,7 @@
 // 「每组 8 个独立累加器、末尾树合并」，仍满足 pt10_test_kernels 的 norm_rel < 1e-4 门。
 #include "kernels.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -340,28 +341,159 @@ __global__ void gemv_quant_kernel(const void* __restrict__ w, const float* __res
 }
 
 // ---------------------------------------------------------------------------
-// 整行反量化：每线程一块，写 BE 个 float。
+// M19-1：warp 协作整块反量化（1 warp = 1 block，0 局部内存栈溢出，100% 合并写）。
+// 支持直出 float（dequant_row，与 block_decode.hpp 逐位一致）与 __half（dequant_row_f16）。
 // ---------------------------------------------------------------------------
-template <DType DT>
-__global__ void dequant_row_kernel(const void* __restrict__ w, long long nblocks, float* __restrict__ out,
-                                   long long cols) {
-  const long long b = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+template <typename OutT>
+__device__ __forceinline__ OutT to_dequant_out(float v);
+
+template <>
+__device__ __forceinline__ float to_dequant_out<float>(float v) {
+  return v;
+}
+
+template <>
+__device__ __forceinline__ __half to_dequant_out<__half>(float v) {
+  return __float2half_rn(v);
+}
+
+template <DType DT, typename OutT>
+__global__ void dequant_warp_kernel(const void* __restrict__ w, long long nblocks,
+                                    OutT* __restrict__ out) {
+  const long long b = (long long)blockIdx.x * kWarpsPerBlock + (threadIdx.x >> 5);
   if (b >= nblocks) return;
-  const std::size_t block_bytes = gguf_block_bytes(DT);
-  const long long block_elems = gguf_block_elements(DT);
-  float tmp[256];
-  const void* p = reinterpret_cast<const uint8_t*>(w) + (std::size_t)b * block_bytes;
-  dequant_block(DT, p, tmp);
-  if (cols < 0) return;
-  const long long row = b / (cols / block_elems);
-  const long long blk_in_row = b % (cols / block_elems);
-  float* dst = out + row * cols + blk_in_row * block_elems;
-  for (long long i = 0; i < block_elems; ++i) dst[i] = tmp[i];
+  const int l = threadIdx.x & 31;
+
+  if constexpr (DT == DType::Q8_0) {
+    const BlockQ8_0* blk = reinterpret_cast<const BlockQ8_0*>(w) + b;
+    OutT* dst = out + b * 32;
+    const float d = pt10_half_to_float(blk->d);
+    dst[l] = to_dequant_out<OutT>(PT10_FMUL(d, (float)blk->qs[l]));
+  } else if constexpr (DT == DType::Q4_0) {
+    const BlockQ4_0* blk = reinterpret_cast<const BlockQ4_0*>(w) + b;
+    OutT* dst = out + b * 32;
+    const float d = pt10_half_to_float(blk->d);
+    const uint8_t q = blk->qs[l & 15];
+    const int v = (l < 16) ? ((int)(q & 0x0Fu) - 8) : ((int)(q >> 4) - 8);
+    dst[l] = to_dequant_out<OutT>(PT10_FMUL(d, (float)v));
+  } else if constexpr (DT == DType::IQ4_NL) {
+    const BlockIQ4_NL* blk = reinterpret_cast<const BlockIQ4_NL*>(w) + b;
+    OutT* dst = out + b * 32;
+    const float d = pt10_half_to_float(blk->d);
+    const uint8_t q = blk->qs[l & 15];
+    const int idx = (l < 16) ? (int)(q & 0x0Fu) : (int)(q >> 4);
+    dst[l] = to_dequant_out<OutT>(PT10_FMUL(d, (float)iq4nl_value(idx)));
+  } else if constexpr (DT == DType::Q4_K) {
+    const BlockQ4_K* blk = reinterpret_cast<const BlockQ4_K*>(w) + b;
+    OutT* dst = out + b * 256;
+    const float d = pt10_half_to_float(blk->d);
+    const float mn = pt10_half_to_float(blk->dmin);
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+      uint8_t sc, m;
+      q4k_scale_min(blk->scales, g * 2 + 0, sc, m);
+      const float d1 = PT10_FMUL(d, (float)sc);
+      const float m1 = PT10_FMUL(mn, (float)m);
+      q4k_scale_min(blk->scales, g * 2 + 1, sc, m);
+      const float d2 = PT10_FMUL(d, (float)sc);
+      const float m2 = PT10_FMUL(mn, (float)m);
+      const uint8_t q = blk->qs[g * 32 + l];
+      dst[g * 64 + l] = to_dequant_out<OutT>(PT10_FSUB(PT10_FMUL(d1, (float)(int)(q & 0x0Fu)), m1));
+      dst[g * 64 + 32 + l] =
+          to_dequant_out<OutT>(PT10_FSUB(PT10_FMUL(d2, (float)(int)(q >> 4)), m2));
+    }
+  } else if constexpr (DT == DType::Q5_K) {
+    const BlockQ5_K* blk = reinterpret_cast<const BlockQ5_K*>(w) + b;
+    OutT* dst = out + b * 256;
+    const float d = pt10_half_to_float(blk->d);
+    const float mn = pt10_half_to_float(blk->dmin);
+    const uint8_t qhv = blk->qh[l];
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+      uint8_t sc, m;
+      q4k_scale_min(blk->scales, g * 2 + 0, sc, m);
+      const float d1 = PT10_FMUL(d, (float)sc);
+      const float m1 = PT10_FMUL(mn, (float)m);
+      q4k_scale_min(blk->scales, g * 2 + 1, sc, m);
+      const float d2 = PT10_FMUL(d, (float)sc);
+      const float m2 = PT10_FMUL(mn, (float)m);
+      const uint8_t q = blk->qs[g * 32 + l];
+      const uint32_t u1 = 1u << (g * 2);
+      const uint32_t u2 = 2u << (g * 2);
+      const int v1 = (int)(q & 0x0Fu) + ((qhv & u1) ? 16 : 0);
+      const int v2 = (int)(q >> 4) + ((qhv & u2) ? 16 : 0);
+      dst[g * 64 + l] = to_dequant_out<OutT>(PT10_FSUB(PT10_FMUL(d1, (float)v1), m1));
+      dst[g * 64 + 32 + l] = to_dequant_out<OutT>(PT10_FSUB(PT10_FMUL(d2, (float)v2), m2));
+    }
+  } else if constexpr (DT == DType::Q6_K) {
+    const BlockQ6_K* blk = reinterpret_cast<const BlockQ6_K*>(w) + b;
+    OutT* dst = out + b * 256;
+    const float d = pt10_half_to_float(blk->d);
+    const int is = l >> 4;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const uint8_t* ql = blk->ql + h * 64;
+      const uint8_t* qh = blk->qh + h * 32;
+      const int8_t* sc = blk->scales + h * 8;
+      const uint8_t ql0 = ql[l];
+      const uint8_t ql32 = ql[l + 32];
+      const uint8_t qhv = qh[l];
+      const int q1 = (int)((ql0 & 0x0Fu) | (((qhv >> 0) & 3u) << 4)) - 32;
+      const int q2 = (int)((ql32 & 0x0Fu) | (((qhv >> 2) & 3u) << 4)) - 32;
+      const int q3 = (int)((ql0 >> 4) | (((qhv >> 4) & 3u) << 4)) - 32;
+      const int q4 = (int)((ql32 >> 4) | (((qhv >> 6) & 3u) << 4)) - 32;
+      OutT* o = dst + h * 128;
+      o[l + 0] = to_dequant_out<OutT>(PT10_FMUL(PT10_FMUL(d, (float)sc[is + 0]), (float)q1));
+      o[l + 32] = to_dequant_out<OutT>(PT10_FMUL(PT10_FMUL(d, (float)sc[is + 2]), (float)q2));
+      o[l + 64] = to_dequant_out<OutT>(PT10_FMUL(PT10_FMUL(d, (float)sc[is + 4]), (float)q3));
+      o[l + 96] = to_dequant_out<OutT>(PT10_FMUL(PT10_FMUL(d, (float)sc[is + 6]), (float)q4));
+    }
+  }
 }
 
 bool supported_dtype(DType dt) {
   return dt == DType::Q8_0 || dt == DType::Q4_0 || dt == DType::Q4_K || dt == DType::Q5_K ||
          dt == DType::Q6_K || dt == DType::IQ4_NL;
+}
+
+template <typename OutT>
+void launch_dequant_row(const void* w, DType dtype, std::int64_t n, OutT* out, void* stream,
+                        const char* tag) {
+  if (!supported_dtype(dtype)) {
+    throw Error(Error::Code::Unsupported,
+                std::string(tag) + ": unsupported dtype id " + std::to_string((int)dtype));
+  }
+  const long long be = gemv_block_elements(dtype);
+  if (n <= 0 || n % be != 0) {
+    throw Error(Error::Code::InvalidArgument,
+                std::string(tag) + ": n must be a positive multiple of block elements");
+  }
+  const long long nblocks = n / be;
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const int grid = (int)((nblocks + kWarpsPerBlock - 1) / kWarpsPerBlock);
+  switch (dtype) {
+    case DType::Q8_0:
+      dequant_warp_kernel<DType::Q8_0, OutT><<<grid, kThreads, 0, s>>>(w, nblocks, out);
+      break;
+    case DType::Q4_0:
+      dequant_warp_kernel<DType::Q4_0, OutT><<<grid, kThreads, 0, s>>>(w, nblocks, out);
+      break;
+    case DType::Q4_K:
+      dequant_warp_kernel<DType::Q4_K, OutT><<<grid, kThreads, 0, s>>>(w, nblocks, out);
+      break;
+    case DType::Q5_K:
+      dequant_warp_kernel<DType::Q5_K, OutT><<<grid, kThreads, 0, s>>>(w, nblocks, out);
+      break;
+    case DType::Q6_K:
+      dequant_warp_kernel<DType::Q6_K, OutT><<<grid, kThreads, 0, s>>>(w, nblocks, out);
+      break;
+    case DType::IQ4_NL:
+      dequant_warp_kernel<DType::IQ4_NL, OutT><<<grid, kThreads, 0, s>>>(w, nblocks, out);
+      break;
+    default:
+      break;
+  }
+  ck(cudaGetLastError(), tag);
 }
 
 }  // namespace
@@ -429,39 +561,11 @@ void gemv_quant(const void* w, DType dtype, std::int64_t rows, std::int64_t cols
 }
 
 void dequant_row(const void* w, DType dtype, std::int64_t n, float* out, void* stream) {
-  if (!supported_dtype(dtype)) {
-    throw Error(Error::Code::Unsupported, "dequant_row: unsupported dtype id " + std::to_string((int)dtype));
-  }
-  const long long be = gemv_block_elements(dtype);
-  if (n <= 0 || n % be != 0) {
-    throw Error(Error::Code::InvalidArgument, "dequant_row: n must be a positive multiple of block elements");
-  }
-  const long long nblocks = n / be;
-  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
-  const int grid = (int)((nblocks + 127) / 128);
-  switch (dtype) {
-    case DType::Q8_0:
-      dequant_row_kernel<DType::Q8_0><<<grid, 128, 0, s>>>(w, nblocks, out, n);
-      break;
-    case DType::Q4_0:
-      dequant_row_kernel<DType::Q4_0><<<grid, 128, 0, s>>>(w, nblocks, out, n);
-      break;
-    case DType::Q4_K:
-      dequant_row_kernel<DType::Q4_K><<<grid, 128, 0, s>>>(w, nblocks, out, n);
-      break;
-    case DType::Q5_K:
-      dequant_row_kernel<DType::Q5_K><<<grid, 128, 0, s>>>(w, nblocks, out, n);
-      break;
-    case DType::Q6_K:
-      dequant_row_kernel<DType::Q6_K><<<grid, 128, 0, s>>>(w, nblocks, out, n);
-      break;
-    case DType::IQ4_NL:
-      dequant_row_kernel<DType::IQ4_NL><<<grid, 128, 0, s>>>(w, nblocks, out, n);
-      break;
-    default:
-      break;
-  }
-  ck(cudaGetLastError(), "dequant_row launch");
+  launch_dequant_row<float>(w, dtype, n, out, stream, "dequant_row");
+}
+
+void dequant_row_f16(const void* w, DType dtype, std::int64_t n, void* out_f16, void* stream) {
+  launch_dequant_row<__half>(w, dtype, n, static_cast<__half*>(out_f16), stream, "dequant_row_f16");
 }
 
 }  // namespace pt10::kernels

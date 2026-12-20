@@ -1073,6 +1073,35 @@ __global__ void f32_to_f16_kernel(const float* __restrict__ src, __half* __restr
   if (idx < n) dst[idx] = __float2half_rn(src[idx]);
 }
 
+__global__ void f32_to_f16_vec4_kernel(const float4* __restrict__ src, uint2* __restrict__ dst,
+                                       std::size_t n4) {
+  const std::size_t idx = (std::size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= n4) return;
+  const float4 v = src[idx];
+  const __half2 h01 = __floats2half2_rn(v.x, v.y);
+  const __half2 h23 = __floats2half2_rn(v.z, v.w);
+  uint2 out;
+  out.x = *reinterpret_cast<const unsigned int*>(&h01);
+  out.y = *reinterpret_cast<const unsigned int*>(&h23);
+  dst[idx] = out;
+}
+
+inline void launch_f32_to_f16(const float* src, __half* dst, std::size_t n, cudaStream_t s) {
+  if (n == 0) return;
+  const bool aligned = ((reinterpret_cast<std::uintptr_t>(src) & 15u) == 0u) &&
+                       ((reinterpret_cast<std::uintptr_t>(dst) & 7u) == 0u);
+  if (aligned && (n & 3u) == 0u) {
+    const std::size_t n4 = n >> 2;
+    f32_to_f16_vec4_kernel<<<static_cast<unsigned>((n4 + kThreads - 1) / kThreads), kThreads, 0,
+                             s>>>(reinterpret_cast<const float4*>(src),
+                                  reinterpret_cast<uint2*>(dst), n4);
+  } else {
+    f32_to_f16_kernel<<<static_cast<unsigned>((n + kThreads - 1) / kThreads), kThreads, 0, s>>>(
+        src, dst, n);
+  }
+  ck(cudaGetLastError(), "launch_f32_to_f16");
+}
+
 __global__ void hc_lo_epilogue_kernel(float* __restrict__ lo, std::size_t n, float inv_streams) {
   const std::size_t idx = (std::size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (idx < n) {
@@ -1167,6 +1196,38 @@ float* cublas_f32_scratch(std::size_t n_floats) {
   return ctx.ensure_buf(ctx.w_f32, ctx.w_f32_cap, n_floats, "cublas_f32_scratch malloc");
 }
 
+void* cublas_f16_scratch(std::size_t n_halfs) {
+  int cur_dev = 0;
+  ck(cudaGetDevice(&cur_dev), "cublas_f16_scratch getDevice");
+  auto& ctx = cublas_ctx();
+  std::lock_guard<std::mutex> lk(ctx.mu);
+  ctx.ensure_dev(cur_dev);
+  return ctx.ensure_buf(ctx.w_f16, ctx.w_f16_cap, n_halfs, "cublas_f16_scratch malloc");
+}
+
+void cublas_gemm_nt_wf16(const void* w_f16, std::int64_t rows, std::int64_t cols,
+                         const float* x_f32, std::int64_t m, float* y_f32, void* stream) {
+  if (rows <= 0 || cols <= 0 || m <= 0) return;
+  int cur_dev = 0;
+  ck(cudaGetDevice(&cur_dev), "cublas_gemm_nt_wf16 getDevice");
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  auto& ctx = cublas_ctx();
+  std::lock_guard<std::mutex> lk(ctx.mu);
+  ctx.ensure_dev(cur_dev);
+  ck_blas(cublasSetStream(ctx.handle, s), "cublasSetStream");
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
+  const std::size_t nx = static_cast<std::size_t>(m) * static_cast<std::size_t>(cols);
+  __half* xf = ctx.ensure_buf(ctx.x_f16, ctx.x_f16_cap, nx, "cublas x_f16 malloc");
+  launch_f32_to_f16(x_f32, xf, nx, s);
+  ck_blas(cublasGemmEx(ctx.handle, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(rows),
+                       static_cast<int>(m), static_cast<int>(cols), &alpha, w_f16, CUDA_R_16F,
+                       static_cast<int>(cols), xf, CUDA_R_16F, static_cast<int>(cols), &beta,
+                       y_f32, CUDA_R_32F, static_cast<int>(rows), CUBLAS_COMPUTE_32F,
+                       CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+          "cublasGemmEx wf16");
+}
+
 void cublas_gemm_nt(const float* w_f32, std::int64_t rows, std::int64_t cols, const float* x_f32,
                     std::int64_t m, float* y_f32, bool use_fp16, void* stream) {
   if (rows <= 0 || cols <= 0 || m <= 0) return;
@@ -1190,11 +1251,8 @@ void cublas_gemm_nt(const float* w_f32, std::int64_t rows, std::int64_t cols, co
     const std::size_t nx = static_cast<std::size_t>(m) * static_cast<std::size_t>(cols);
     __half* wf = ctx.ensure_buf(ctx.w_f16, ctx.w_f16_cap, nw, "cublas w_f16 malloc");
     __half* xf = ctx.ensure_buf(ctx.x_f16, ctx.x_f16_cap, nx, "cublas x_f16 malloc");
-    f32_to_f16_kernel<<<static_cast<unsigned>((nw + kThreads - 1) / kThreads), kThreads, 0, s>>>(
-        w_f32, wf, nw);
-    f32_to_f16_kernel<<<static_cast<unsigned>((nx + kThreads - 1) / kThreads), kThreads, 0, s>>>(
-        x_f32, xf, nx);
-    ck(cudaGetLastError(), "f32_to_f16_kernel launch");
+    launch_f32_to_f16(w_f32, wf, nw, s);
+    launch_f32_to_f16(x_f32, xf, nx, s);
     ck_blas(cublasGemmEx(ctx.handle, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(rows),
                          static_cast<int>(m), static_cast<int>(cols), &alpha, wf, CUDA_R_16F,
                          static_cast<int>(cols), xf, CUDA_R_16F, static_cast<int>(cols), &beta,

@@ -94,6 +94,13 @@ void cublas_gemm_nt(const float* w_f32, std::int64_t rows, std::int64_t cols, co
 /// M18-1：返回当前设备可复用的 F32 临时显存（用于量化权重整块反量化后喂 cublas_gemm_nt）。
 float* cublas_f32_scratch(std::size_t n_floats);
 
+/// M19-1：返回当前设备可复用的 F16 临时显存（__half*，供 dequant_row_f16 直出后喂 cublas_gemm_nt_wf16）。
+void* cublas_f16_scratch(std::size_t n_halfs);
+
+/// M19-1：权重已为 FP16（__half*）时的 cuBLAS Tensor Core GEMM（仅转换 x_f32 -> x_f16）。
+void cublas_gemm_nt_wf16(const void* w_f16, std::int64_t rows, std::int64_t cols,
+                         const float* x_f32, std::int64_t m, float* y_f32, void* stream);
+
 /// M18-1：cuBLAS 加速的预填批量 HC read（ntok >= 32）。
 /// 与 hc_read_batch 同签名/语义，内部用 cublas_gemm_nt 替代 lo+inject 与 gate 标量 GEMM，
 /// 并按 512-token 分块限制 gate_raw 临时显存（<= 16 MiB）。

@@ -26,10 +26,12 @@
 //   * 跨 rank 可见性：PTX .sys scope acquire/release + __threadfence_system()。
 //   * broadcast/allgather 走 data region 起始处并仍带 push_done 逐轮 lockstep（非热路径）；
 //     barrier 用独立的 barrier_ready 单调标志。
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -384,6 +386,139 @@ __global__ void pushreduce_kernel(CommArgs a) {
   }
 }
 
+// ---------------- M19-2：Prefill 大消息 FP16 线缆压缩 push+reduce（FP32 累加）----------------
+__device__ __forceinline__ uint2 pack_f4_to_h4(float4 v) {
+  const __half2 h01 = __floats2half2_rn(v.x, v.y);
+  const __half2 h23 = __floats2half2_rn(v.z, v.w);
+  uint2 out;
+  out.x = *reinterpret_cast<const unsigned int*>(&h01);
+  out.y = *reinterpret_cast<const unsigned int*>(&h23);
+  return out;
+}
+
+__device__ __forceinline__ float4 unpack_h4_to_f4(uint2 u) {
+  const __half2 h01 = *reinterpret_cast<const __half2*>(&u.x);
+  const __half2 h23 = *reinterpret_cast<const __half2*>(&u.y);
+  const float2 f01 = __half22float2(h01);
+  const float2 f23 = __half22float2(h23);
+  return make_float4(f01.x, f01.y, f23.x, f23.y);
+}
+
+__global__ void pushreduce_f16_kernel(CommArgs a) {
+  const int R = a.group_size;
+  const int me = a.my_group_index;
+  const int n = a.n;
+  const int c = a.chunk;
+  const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const int stride = gridDim.x * blockDim.x;
+  PeerFlags* self_flags = a.group[me].flags;
+  __shared__ unsigned long long s_ar_seq;
+  __shared__ unsigned long long s_inbox_target;
+  __shared__ unsigned long long s_result_target;
+  if (threadIdx.x == 0) {
+    s_ar_seq = ld_acquire_gpu(&self_flags->dev_seq[0]) + 1ULL;
+    s_inbox_target =
+        ld_acquire_gpu(&self_flags->dev_seq[1]) + static_cast<unsigned long long>(gridDim.x);
+    s_result_target =
+        ld_acquire_gpu(&self_flags->dev_seq[2]) + static_cast<unsigned long long>(gridDim.x);
+  }
+  __syncthreads();
+  const unsigned long long ar_seq = s_ar_seq;
+  const unsigned long long inbox_target = s_inbox_target;
+  const unsigned long long result_target = s_result_target;
+  const std::size_t region = static_cast<std::size_t>(2 * R) * static_cast<std::size_t>(c);
+  const std::size_t pbase = static_cast<std::size_t>(ar_seq & 1ULL) * region;
+  __half* self_h = reinterpret_cast<__half*>(a.group[me].data + pbase);
+
+  // pass 1：FP32 -> FP16(uint2) 推送到各 owner 的 inbox[me]（PCIe 写流量减半）
+  for (int s = 0; s < R; ++s) {
+    const int begin = s * c;
+    const int len = begin < n ? ((n - begin) < c ? (n - begin) : c) : 0;
+    if (len <= 0) continue;
+    const int len4 = len >> 2;
+    const float4* src4 = reinterpret_cast<const float4*>(a.local + begin);
+    uint2* dst4 = reinterpret_cast<uint2*>(
+        reinterpret_cast<__half*>(a.group[s].data + pbase) + static_cast<std::size_t>(me) * c);
+    for (int q = tid; q < len4; q += stride) {
+      dst4[q] = pack_f4_to_h4(src4[q]);
+    }
+  }
+  __threadfence_system();
+  __syncthreads();
+
+  block_complete(&self_flags->counters[0], inbox_target, ar_seq, a, 0);
+
+  if (threadIdx.x == 0) {
+    for (int p = 0; p < R; ++p) {
+      if (p == me) continue;
+      while (ld_acquire_sys(&self_flags->inbox_ready[p]) < ar_seq) poll_pause();
+    }
+  }
+  __syncthreads();
+  __threadfence_system();
+
+  // pass 2：FP32 升序归约本 rank 的 slice，直写 a.local[me]，并 FP16 推送到各 peer 的 result[me]
+  {
+    const int begin = me * c;
+    const int len = begin < n ? ((n - begin) < c ? (n - begin) : c) : 0;
+    const int len4 = len >> 2;
+    float4* local4 = reinterpret_cast<float4*>(a.local + begin);
+    for (int q = tid; q < len4; q += stride) {
+      float sx = 0.0f, sy = 0.0f, sz = 0.0f, sw = 0.0f;
+      for (int src = 0; src < R; ++src) {
+        const uint2 u = reinterpret_cast<const uint2*>(
+            self_h + static_cast<std::size_t>(src) * c)[q];
+        const float4 v = unpack_h4_to_f4(u);
+        sx += v.x;
+        sy += v.y;
+        sz += v.z;
+        sw += v.w;
+      }
+      const float4 sv = make_float4(sx, sy, sz, sw);
+      const uint2 h_sv = pack_f4_to_h4(sv);
+      local4[q] = unpack_h4_to_f4(h_sv);
+      for (int p = 0; p < R; ++p) {
+        if (p == me) continue;
+        reinterpret_cast<uint2*>(reinterpret_cast<__half*>(a.group[p].data + pbase) +
+                                 static_cast<std::size_t>(R + me) * c)[q] = h_sv;
+      }
+    }
+  }
+  __threadfence_system();
+  __syncthreads();
+
+  block_complete(&self_flags->counters[1], result_target, ar_seq, a, 1);
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    self_flags->dev_seq[0] = ar_seq;
+    self_flags->dev_seq[1] = inbox_target;
+    self_flags->dev_seq[2] = result_target;
+  }
+
+  if (threadIdx.x == 0) {
+    for (int s = 0; s < R; ++s) {
+      if (s == me) continue;
+      while (ld_acquire_sys(&self_flags->result_ready[s]) < ar_seq) poll_pause();
+    }
+  }
+  __syncthreads();
+  __threadfence_system();
+
+  // pass 3：仅解包其他 owner 的 result[s] 写回 a.local（me 分片已在 pass 2 直写）
+  for (int s = 0; s < R; ++s) {
+    if (s == me) continue;
+    const int begin = s * c;
+    const int len = begin < n ? ((n - begin) < c ? (n - begin) : c) : 0;
+    if (len <= 0) continue;
+    const int len4 = len >> 2;
+    const uint2* src4 =
+        reinterpret_cast<const uint2*>(self_h + static_cast<std::size_t>(R + s) * c);
+    float4* dst4 = reinterpret_cast<float4*>(a.local + begin);
+    for (int q = tid; q < len4; q += stride) {
+      dst4[q] = unpack_h4_to_f4(src4[q]);
+    }
+  }
+}
+
 // ---------------- broadcast（全 rank）----------------
 __global__ void broadcast_kernel(CommArgs a, int root) {
   const int n = a.n;
@@ -720,8 +855,18 @@ void launch_pushreduce(const OpenedPeers& peers, int my_rank, int n_ranks, int t
   g_result_total += static_cast<unsigned long long>(blocks);
   a.inbox_target = g_inbox_total;
   a.result_target = g_result_total;
-  pushreduce_kernel<<<blocks, kBlockThreads, 0, g_comm_stream>>>(a);
-  check_launch("pushreduce_kernel");
+  const bool want_fp16 = []() {
+    const char* v = std::getenv("PT10_PREFILL_AR_FP16");
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+  }();
+  if (want_fp16 && n >= 65536 && (n & 3) == 0 && (chunk & 3) == 0 &&
+      (reinterpret_cast<std::uintptr_t>(local) & 15u) == 0u) {
+    pushreduce_f16_kernel<<<blocks, kBlockThreads, 0, g_comm_stream>>>(a);
+    check_launch("pushreduce_f16_kernel");
+  } else {
+    pushreduce_kernel<<<blocks, kBlockThreads, 0, g_comm_stream>>>(a);
+    check_launch("pushreduce_kernel");
+  }
 }
 
 void launch_broadcast(const OpenedPeers& peers, int my_rank, int n_ranks, int root,
