@@ -76,4 +76,9 @@ void scatter_store_rows(const float* x, float* out, const std::int32_t* row_idx,
 void add_scaled_rows_dev(float* y, const float* x, const float* scale_rows, std::int64_t m,
                          std::int64_t cols, void* stream = nullptr);
 
+/// M29：单遍融合多槽位（k=0..top_k-1）加权累加，float4 向量化并保持与逐 slot 调用
+/// `add_scaled_rows_dev` 完全相同的升序 fmaf 口径，将 `y` 的读写从 top_k 次压降至 1 次。
+void add_scaled_slots_dev(float* y, const float* yslot, const float* wslot, std::int64_t top_k,
+                          std::int64_t m, std::int64_t cols, void* stream = nullptr);
+
 }  // namespace pt10::model::glue

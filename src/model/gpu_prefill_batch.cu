@@ -96,6 +96,73 @@ __global__ void hc_xn_batch_kernel(const float* const* __restrict__ stacks,
   }
 }
 
+// M29：向量化 hc_xn_batch_f16（128 线程/task，float4 合并读写，单遍加载 x 到寄存器）。
+// 仅当 (hidden & 3) == 0 且 hidden >= 512 && hidden <= 4096 时使用；保持 1.0f/sqrtf 口径。
+__global__ __launch_bounds__(128) void hc_xn_batch_f16_vec4_kernel(
+    const float* const* __restrict__ stacks, const float* __restrict__ norm, long long streams,
+    long long hidden, float offset, float eps, long long ntok, float* __restrict__ xn,
+    __half* __restrict__ xn_f16) {
+  const long long task = (long long)blockIdx.x;
+  const long long t = task / streams;
+  const long long c = task - t * streams;
+  const int tid = (int)threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const long long hidden4 = hidden >> 2;
+  const float4* x4 = reinterpret_cast<const float4*>(stacks[t] + c * hidden);
+  const float4* g4 = reinterpret_cast<const float4*>(norm + c * hidden);
+  const long long base = t * (streams * hidden) + c * hidden;
+  float4* dst4 = reinterpret_cast<float4*>(xn + base);
+  uint2* dst16_4 = reinterpret_cast<uint2*>(xn_f16 + base);
+
+  float4 xv[8];
+  float sum = 0.0f;
+  int cnt = 0;
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    const long long i = (long long)tid + k * 128;
+    if (i < hidden4) {
+      const float4 v = x4[i];
+      xv[k] = v;
+      sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+      ++cnt;
+    }
+  }
+  // 32-lane warp reduce
+#pragma unroll
+  for (int m = 16; m > 0; m >>= 1) sum += __shfl_down_sync(0xFFFFFFFFu, sum, m);
+  __shared__ float sh_sum[4];
+  if (lane == 0) sh_sum[warp] = sum;
+  __syncthreads();
+  if (warp == 0) {
+    float s4 = (lane < 4) ? sh_sum[lane] : 0.0f;
+    s4 += __shfl_down_sync(0xFFFFFFFFu, s4, 2);
+    s4 += __shfl_down_sync(0xFFFFFFFFu, s4, 1);
+    if (lane == 0) sh_sum[0] = 1.0f / sqrtf(s4 / (float)hidden + eps);
+  }
+  __syncthreads();
+  const float inv = sh_sum[0];
+
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    const long long i = (long long)tid + k * 128;
+    if (i < hidden4) {
+      const float4 v = xv[k];
+      const float4 gv = g4[i];
+      const float4 out = make_float4(v.x * inv * (offset + gv.x), v.y * inv * (offset + gv.y),
+                                     v.z * inv * (offset + gv.z), v.w * inv * (offset + gv.w));
+      dst4[i] = out;
+      const __half2 h01 = __floats2half2_rn(out.x, out.y);
+      const __half2 h23 = __floats2half2_rn(out.z, out.w);
+      uint2 u;
+      u.x = *reinterpret_cast<const unsigned int*>(&h01);
+      u.y = *reinterpret_cast<const unsigned int*>(&h23);
+      dst16_4[i] = u;
+    }
+  }
+  (void)cnt;
+}
+
 // M28：融合写出 FP32 xn 与 FP16 xn_f16（消除 hc_read_batch_cublas 中两次 16M-elem f32_to_f16）。
 __global__ void hc_xn_batch_f16_kernel(const float* const* __restrict__ stacks,
                                        const float* __restrict__ norm, long long streams,
@@ -414,6 +481,30 @@ __global__ void hc_gate_mixed_generic_kernel(const float* __restrict__ up, long 
   if (lane == 0) mixed[t * hidden + d] = acc / (float)streams;
 }
 
+// M29：hc_write_batch 2D float4 向量化版（grid=(ceil(hidden4/256), ntok)），
+// 每线程仅加载一次 stacks[t] 与 y4[t, d4]，循环写回全部 streams 个槽位。
+__global__ void hc_write_batch_vec4_kernel(const float* const* __restrict__ stacks,
+                                           const float* __restrict__ y,
+                                           const float* __restrict__ inject, long long streams,
+                                           long long hidden4, long long ntok) {
+  const long long t = (long long)blockIdx.y;
+  const long long d4 = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (d4 >= hidden4 || t >= ntok) return;
+  float4* stack_base = reinterpret_cast<float4*>(const_cast<float*>(stacks[t]));
+  const float4 yv = reinterpret_cast<const float4*>(y)[t * hidden4 + d4];
+  const float* inj_row = inject + t * streams;
+  for (long long c = 0; c < streams; ++c) {
+    const float inj = inj_row[c];
+    float4* dst = stack_base + c * hidden4 + d4;
+    float4 sv = *dst;
+    sv.x = fmaf(yv.x, inj, sv.x);
+    sv.y = fmaf(yv.y, inj, sv.y);
+    sv.z = fmaf(yv.z, inj, sv.z);
+    sv.w = fmaf(yv.w, inj, sv.w);
+    *dst = sv;
+  }
+}
+
 __global__ void hc_write_batch_kernel(const float* const* __restrict__ stacks,
                                       const float* __restrict__ y, const float* __restrict__ inject,
                                       long long streams, long long hidden, long long ntok) {
@@ -431,6 +522,79 @@ __global__ void hc_write_batch_kernel(const float* const* __restrict__ stacks,
 // ---------------------------------------------------------------------------
 // GDN 批处理
 // ---------------------------------------------------------------------------
+
+// M29：2D 并行因果 depthwise conv1d + SiLU（grid=(ceil(conv_ch/256), ceil(ntok/TILE_T))），
+// 仅读 hist 不写回；权重 w 与 bias 常驻寄存器，滑动窗口寄存器复用。
+template <int TILE_T>
+__global__ void gdn_conv_silu_batch_2d_kernel(const float* __restrict__ qkvz,
+                                              long long qkvz_stride,
+                                              const float* __restrict__ hist,
+                                              const float* __restrict__ w,
+                                              const float* __restrict__ bias, long long conv_ch,
+                                              long long K, long long ntok,
+                                              float* __restrict__ conv_out,
+                                              long long conv_out_stride) {
+  const long long c = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= conv_ch) return;
+  const long long t0 = (long long)blockIdx.y * TILE_T;
+  const long long t_end = (t0 + TILE_T < ntok) ? (t0 + TILE_T) : ntok;
+  if (t0 >= ntok) return;
+
+  const float b = (bias != nullptr) ? bias[c] : 0.0f;
+  const float* wc = w + c * K;
+  if (K <= 8) {
+    float wr[8];
+    float xr[8];
+    for (long long j = 0; j < K; ++j) wr[j] = wc[j];
+    // 预填充窗口：t0 - (K-1) .. t0 - 1
+    for (long long j = 0; j + 1 < K; ++j) {
+      const long long src_t = t0 + j - (K - 1);
+      if (src_t < 0) {
+        xr[j] = hist[(src_t + (K - 1)) * conv_ch + c];
+      } else {
+        xr[j] = qkvz[src_t * qkvz_stride + c];
+      }
+    }
+    for (long long t = t0; t < t_end; ++t) {
+      const float xcur = qkvz[t * qkvz_stride + c];
+      xr[K - 1] = xcur;
+      float acc = b;
+      for (long long j = 0; j < K; ++j) acc += wr[j] * xr[j];
+      conv_out[t * conv_out_stride + c] = acc / (1.0f + expf(-acc));
+      for (long long j = 0; j + 1 < K; ++j) xr[j] = xr[j + 1];
+    }
+  } else {
+    for (long long t = t0; t < t_end; ++t) {
+      float acc = b;
+      for (long long j = 0; j < K; ++j) {
+        const long long src_t = t + j - (K - 1);
+        const float xval = (src_t < 0) ? hist[(src_t + (K - 1)) * conv_ch + c]
+                                       : qkvz[src_t * qkvz_stride + c];
+        acc += wc[j] * xval;
+      }
+      conv_out[t * conv_out_stride + c] = acc / (1.0f + expf(-acc));
+    }
+  }
+}
+
+__global__ void gdn_conv_hist_update_kernel(const float* __restrict__ qkvz, long long qkvz_stride,
+                                            float* __restrict__ hist, long long conv_ch,
+                                            long long K, long long ntok) {
+  const long long c = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= conv_ch || K <= 1) return;
+  const long long keep = K - 1;
+  if (ntok >= keep) {
+    for (long long j = 0; j < keep; ++j) {
+      hist[j * conv_ch + c] = qkvz[(ntok - keep + j) * qkvz_stride + c];
+    }
+  } else {
+    for (long long j = 0; j < keep; ++j) {
+      const long long src = j + ntok;
+      hist[j * conv_ch + c] = (src < keep) ? hist[src * conv_ch + c]
+                                           : qkvz[(src - keep) * qkvz_stride + c];
+    }
+  }
+}
 
 __global__ void gdn_conv_silu_batch_kernel(const float* __restrict__ qkvz, long long qkvz_stride,
                                            float* __restrict__ hist, const float* __restrict__ w,
@@ -1332,8 +1496,16 @@ void hc_write_batch(const float* const* stacks_dev, const float* y, const float*
     throw Error(Error::Code::InvalidArgument, "prefill::hc_write_batch: invalid geometry");
   }
   cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
-  hc_write_batch_kernel<<<grid_ceil(ntok * streams * hidden, kThreads), kThreads, 0, s>>>(
-      stacks_dev, y, inject, streams, hidden, ntok);
+  if (((hidden & 3) == 0) && ((reinterpret_cast<std::uintptr_t>(y) & 15u) == 0) &&
+      ntok <= 65535) {
+    const long long hidden4 = hidden >> 2;
+    const dim3 grid((unsigned)grid_ceil(hidden4, kThreads), (unsigned)ntok);
+    hc_write_batch_vec4_kernel<<<grid, kThreads, 0, s>>>(stacks_dev, y, inject, streams, hidden4,
+                                                         ntok);
+  } else {
+    hc_write_batch_kernel<<<grid_ceil(ntok * streams * hidden, kThreads), kThreads, 0, s>>>(
+        stacks_dev, y, inject, streams, hidden, ntok);
+  }
   ck(cudaGetLastError(), "hc_write_batch launch");
 }
 
@@ -1345,6 +1517,19 @@ void gdn_conv_silu_batch(const float* qkvz, long long qkvz_stride, float* hist, 
     throw Error(Error::Code::InvalidArgument, "prefill::gdn_conv_silu_batch: invalid geometry");
   }
   cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  if (ntok >= 16) {
+    constexpr int kTileT = 16;
+    const dim3 grid((unsigned)grid_ceil(conv_ch, kThreads), (unsigned)grid_ceil(ntok, kTileT));
+    gdn_conv_silu_batch_2d_kernel<kTileT><<<grid, kThreads, 0, s>>>(
+        qkvz, qkvz_stride, hist, w, bias, conv_ch, K, ntok, conv_out, conv_out_stride);
+    ck(cudaGetLastError(), "gdn_conv_silu_batch_2d launch");
+    if (K > 1) {
+      gdn_conv_hist_update_kernel<<<grid_ceil(conv_ch, kThreads), kThreads, 0, s>>>(
+          qkvz, qkvz_stride, hist, conv_ch, K, ntok);
+      ck(cudaGetLastError(), "gdn_conv_hist_update launch");
+    }
+    return;
+  }
   gdn_conv_silu_batch_kernel<<<grid_ceil(conv_ch, kThreads), kThreads, 0, s>>>(
       qkvz, qkvz_stride, hist, w, bias, conv_ch, K, ntok, conv_out, conv_out_stride);
   ck(cudaGetLastError(), "gdn_conv_silu_batch launch");
@@ -1739,6 +1924,31 @@ __global__ void hc_inject_epilogue_kernel(float* __restrict__ inj, std::size_t n
   }
 }
 
+// M29：float4 向量化 hc_gate_mixed_epilogue（hidden 4 对齐时 1 线程处理 4 个连续 d）。
+__global__ void hc_gate_mixed_epilogue_vec4_kernel(const float4* __restrict__ gate_raw4,
+                                                   const float4* __restrict__ xn4,
+                                                   float4* __restrict__ mixed4, long long streams,
+                                                   long long hidden4, long long bt) {
+  const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  const long long total = bt * hidden4;
+  if (idx >= total) return;
+  const long long t = idx / hidden4;
+  const long long d4 = idx - t * hidden4;
+  const long long width4 = streams * hidden4;
+  const float inv_s = 1.0f / (float)streams;
+  float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  for (long long c = 0; c < streams; ++c) {
+    const long long off = t * width4 + c * hidden4 + d4;
+    const float4 gv = gate_raw4[off];
+    const float4 xv = xn4[off];
+    acc.x += (1.0f / (1.0f + expf(-gv.x))) * xv.x;
+    acc.y += (1.0f / (1.0f + expf(-gv.y))) * xv.y;
+    acc.z += (1.0f / (1.0f + expf(-gv.z))) * xv.z;
+    acc.w += (1.0f / (1.0f + expf(-gv.w))) * xv.w;
+  }
+  mixed4[idx] = make_float4(acc.x * inv_s, acc.y * inv_s, acc.z * inv_s, acc.w * inv_s);
+}
+
 __global__ void hc_gate_mixed_epilogue_kernel(const float* __restrict__ gate_raw,
                                               const float* __restrict__ xn,
                                               float* __restrict__ mixed, long long streams,
@@ -1982,9 +2192,17 @@ void hc_read_batch_cublas(const float* const* stacks_dev, const float* norm, con
         "cublas hc_gate malloc");
 
     // 1) 一次遍历同时产出 xn[ntok, width] (FP32) 与 xf[ntok, width] (FP16)
-    hc_xn_batch_f16_kernel<<<grid_ceil(ntok * streams, 8), kThreads, 0, s>>>(
-        stacks_dev, norm, streams, hidden, offset, eps, ntok, xn, xf);
-    ck(cudaGetLastError(), "hc_xn_batch_f16 launch");
+    if (((hidden & 3) == 0) && hidden <= 4096 &&
+        ((reinterpret_cast<std::uintptr_t>(xn) & 15u) == 0) &&
+        ((reinterpret_cast<std::uintptr_t>(xf) & 15u) == 0)) {
+      hc_xn_batch_f16_vec4_kernel<<<static_cast<unsigned>(ntok * streams), 128, 0, s>>>(
+          stacks_dev, norm, streams, hidden, offset, eps, ntok, xn, xf);
+      ck(cudaGetLastError(), "hc_xn_batch_f16_vec4 launch");
+    } else {
+      hc_xn_batch_f16_kernel<<<grid_ceil(ntok * streams, 8), kThreads, 0, s>>>(
+          stacks_dev, norm, streams, hidden, offset, eps, ntok, xn, xf);
+      ck(cudaGetLastError(), "hc_xn_batch_f16 launch");
+    }
 
     const float alpha = 1.0f;
     const float beta = 0.0f;
@@ -2030,11 +2248,24 @@ void hc_read_batch_cublas(const float* const* stacks_dev, const float* norm, con
                            static_cast<int>(width), CUBLAS_COMPUTE_32F,
                            CUBLAS_GEMM_DEFAULT_TENSOR_OP),
               "cublasGemmEx hc_up");
-      const long long total = bt * hidden;
-      hc_gate_mixed_epilogue_kernel<<<static_cast<unsigned>((total + kThreads - 1) / kThreads),
-                                      kThreads, 0, s>>>(
-          gate_raw, xn + t0 * width, mixed + t0 * hidden, streams, hidden, bt);
-      ck(cudaGetLastError(), "hc_gate_mixed_epilogue launch");
+      if (((hidden & 3) == 0) && ((reinterpret_cast<std::uintptr_t>(gate_raw) & 15u) == 0) &&
+          ((reinterpret_cast<std::uintptr_t>(xn) & 15u) == 0) &&
+          ((reinterpret_cast<std::uintptr_t>(mixed) & 15u) == 0)) {
+        const long long hidden4 = hidden >> 2;
+        const long long total4 = bt * hidden4;
+        hc_gate_mixed_epilogue_vec4_kernel<<<
+            static_cast<unsigned>((total4 + kThreads - 1) / kThreads), kThreads, 0, s>>>(
+            reinterpret_cast<const float4*>(gate_raw),
+            reinterpret_cast<const float4*>(xn + t0 * width),
+            reinterpret_cast<float4*>(mixed + t0 * hidden), streams, hidden4, bt);
+        ck(cudaGetLastError(), "hc_gate_mixed_epilogue_vec4 launch");
+      } else {
+        const long long total = bt * hidden;
+        hc_gate_mixed_epilogue_kernel<<<static_cast<unsigned>((total + kThreads - 1) / kThreads),
+                                        kThreads, 0, s>>>(
+            gate_raw, xn + t0 * width, mixed + t0 * hidden, streams, hidden, bt);
+        ck(cudaGetLastError(), "hc_gate_mixed_epilogue launch");
+      }
     }
     return;
   }

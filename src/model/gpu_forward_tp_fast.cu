@@ -6487,15 +6487,11 @@ void TpFastForward::moe_batch_step(const float* Xb, float* out_b) {
     // M9-3：按 host 构造的 slot*ntok+token 行号写入 slot-major yslot（无同步校验）。
     glue::scatter_store_rows(bY, yslot, d_arow + off, me_i, hidden, nullptr);
   }
-  // M9-3：按旧路径槽位顺序（k=0..top_k-1）以 FFMA(fmaf) 口径累积：无效/非 owned 槽位
-  // wslot=0 且 yslot 行清零，fmaf(0,0,out)=out（有限值不变）。
-  for (std::uint32_t k = 0; k < top_k; ++k) {
-    glue::add_scaled_rows_dev(out_b,
-                              yslot + static_cast<std::size_t>(k) * ntok_ * hidden,
-                              wslot + static_cast<std::size_t>(k) * ntok_,
-                              static_cast<std::int64_t>(ntok_),
-                              static_cast<std::int64_t>(hidden), nullptr);
-  }
+  // M9-3 / M29：按旧路径槽位顺序（k=0..top_k-1）单遍融合 FFMA(fmaf) 累积（float4 向量化）：
+  // 无效/非 owned 槽位 wslot=0 跳过，与逐 slot add_scaled_rows_dev 逐位一致。
+  glue::add_scaled_slots_dev(out_b, yslot, wslot, static_cast<std::int64_t>(top_k),
+                             static_cast<std::int64_t>(ntok_),
+                             static_cast<std::int64_t>(hidden), nullptr);
 
   // 4) 共享专家批量（与旧 TP 语义一致：shared_split 在 allreduce 前加入本地 partial，
   //    Replicated shared 在 allreduce 后加入；M21-1 在 PT10_PREFILL_COMM_OVERLAP=1 时与

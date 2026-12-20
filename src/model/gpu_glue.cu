@@ -132,6 +132,66 @@ __global__ void add_scaled_rows_dev_kernel(float* __restrict__ y, const float* _
   y[off] = fmaf(scale_rows[t], x[off], y[off]);
 }
 
+// M29：float4 向量化版 add_scaled_rows_dev（保持逐元素 fmaf 口径）。
+__global__ void add_scaled_rows_dev_vec4_kernel(float4* __restrict__ y4,
+                                                const float4* __restrict__ x4,
+                                                const float* __restrict__ scale_rows,
+                                                long long cols4) {
+  const long long t = (long long)blockIdx.x;
+  const long long c4 = (long long)blockIdx.y * blockDim.x + threadIdx.x;
+  if (c4 >= cols4) return;
+  const float s = scale_rows[t];
+  const long long off = t * cols4 + c4;
+  float4 yv = y4[off];
+  const float4 xv = x4[off];
+  yv.x = fmaf(s, xv.x, yv.x);
+  yv.y = fmaf(s, xv.y, yv.y);
+  yv.z = fmaf(s, xv.z, yv.z);
+  yv.w = fmaf(s, xv.w, yv.w);
+  y4[off] = yv;
+}
+
+// M29：单遍融合 k=0..top_k-1 槽位加权累加，float4 向量化且升序 fmaf 逐位对齐。
+__global__ void add_scaled_slots_dev_vec4_kernel(float4* __restrict__ y4,
+                                                 const float4* __restrict__ yslot4,
+                                                 const float* __restrict__ wslot,
+                                                 long long top_k, long long m, long long cols4) {
+  const long long t = (long long)blockIdx.x;
+  const long long c4 = (long long)blockIdx.y * blockDim.x + threadIdx.x;
+  if (c4 >= cols4) return;
+  const long long stride4 = m * cols4;
+  const long long off = t * cols4 + c4;
+  float4 acc = y4[off];
+  for (long long k = 0; k < top_k; ++k) {
+    const float s = wslot[k * m + t];
+    if (s == 0.0f) continue;
+    const float4 xv = yslot4[k * stride4 + off];
+    acc.x = fmaf(s, xv.x, acc.x);
+    acc.y = fmaf(s, xv.y, acc.y);
+    acc.z = fmaf(s, xv.z, acc.z);
+    acc.w = fmaf(s, xv.w, acc.w);
+  }
+  y4[off] = acc;
+}
+
+__global__ void add_scaled_slots_dev_kernel(float* __restrict__ y,
+                                            const float* __restrict__ yslot,
+                                            const float* __restrict__ wslot, long long top_k,
+                                            long long m, long long cols) {
+  const long long t = (long long)blockIdx.x;
+  const long long c = (long long)blockIdx.y * blockDim.x + threadIdx.x;
+  if (c >= cols) return;
+  const long long stride = m * cols;
+  const long long off = t * cols + c;
+  float acc = y[off];
+  for (long long k = 0; k < top_k; ++k) {
+    const float s = wslot[k * m + t];
+    if (s == 0.0f) continue;
+    acc = fmaf(s, yslot[k * stride + off], acc);
+  }
+  y[off] = acc;
+}
+
 inline int grid_for(long long total) { return (int)((total + kThreads - 1) / kThreads); }
 
 }  // namespace
@@ -234,11 +294,45 @@ void add_scaled_rows_dev(float* y, const float* x, const float* scale_rows, std:
                          std::int64_t cols, void* stream) {
   if (m <= 0 || cols <= 0)
     throw Error(Error::Code::InvalidArgument, "glue::add_scaled_rows_dev: invalid geometry");
-  const unsigned gy = (unsigned)(((unsigned long long)cols + kThreads - 1) / kThreads);
-  dim3 grid((unsigned)m, gy);
-  add_scaled_rows_dev_kernel<<<grid, kThreads, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
-      y, x, scale_rows, (long long)cols);
+  const bool aligned = ((cols & 3) == 0) &&
+                       ((reinterpret_cast<std::uintptr_t>(y) & 15u) == 0) &&
+                       ((reinterpret_cast<std::uintptr_t>(x) & 15u) == 0);
+  if (aligned) {
+    const long long cols4 = cols >> 2;
+    const unsigned gy = (unsigned)(((unsigned long long)cols4 + kThreads - 1) / kThreads);
+    dim3 grid((unsigned)m, gy);
+    add_scaled_rows_dev_vec4_kernel<<<grid, kThreads, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<float4*>(y), reinterpret_cast<const float4*>(x), scale_rows, cols4);
+  } else {
+    const unsigned gy = (unsigned)(((unsigned long long)cols + kThreads - 1) / kThreads);
+    dim3 grid((unsigned)m, gy);
+    add_scaled_rows_dev_kernel<<<grid, kThreads, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+        y, x, scale_rows, (long long)cols);
+  }
   ck(cudaGetLastError(), "glue::add_scaled_rows_dev launch");
+}
+
+void add_scaled_slots_dev(float* y, const float* yslot, const float* wslot, std::int64_t top_k,
+                          std::int64_t m, std::int64_t cols, void* stream) {
+  if (top_k <= 0 || m <= 0 || cols <= 0)
+    throw Error(Error::Code::InvalidArgument, "glue::add_scaled_slots_dev: invalid geometry");
+  const bool aligned = ((cols & 3) == 0) &&
+                       ((reinterpret_cast<std::uintptr_t>(y) & 15u) == 0) &&
+                       ((reinterpret_cast<std::uintptr_t>(yslot) & 15u) == 0);
+  if (aligned) {
+    const long long cols4 = cols >> 2;
+    const unsigned gy = (unsigned)(((unsigned long long)cols4 + kThreads - 1) / kThreads);
+    dim3 grid((unsigned)m, gy);
+    add_scaled_slots_dev_vec4_kernel<<<grid, kThreads, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<float4*>(y), reinterpret_cast<const float4*>(yslot), wslot,
+        (long long)top_k, (long long)m, cols4);
+  } else {
+    const unsigned gy = (unsigned)(((unsigned long long)cols + kThreads - 1) / kThreads);
+    dim3 grid((unsigned)m, gy);
+    add_scaled_slots_dev_kernel<<<grid, kThreads, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+        y, yslot, wslot, (long long)top_k, (long long)m, (long long)cols);
+  }
+  ck(cudaGetLastError(), "glue::add_scaled_slots_dev launch");
 }
 
 }  // namespace pt10::model::glue
