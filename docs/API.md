@@ -1,13 +1,13 @@
-# pt10-serve API 参考（v0）
+# aerinfer-serve API 参考
 
-本文描述 `src/server/`（`pt10_server`）与 `src/serve/`（`pt10-serve`）提供的 HTTP 接口、参数支持矩阵、降级行为、错误码，以及分词器与 chat template 的来源。权威类型定义见 `include/pt10/api.hpp` 与 `include/pt10/tokenizer.hpp`。
+本文描述 `src/server/`（`pt10_server`）与 `src/serve/`（`aerinfer-serve`）提供的 HTTP 接口、参数支持矩阵、降级行为、错误码，以及分词器与 chat template 的来源。权威类型定义见 `include/pt10/api.hpp` 与 `include/pt10/tokenizer.hpp`。
 
 ## 一、启动与路由
 
-`pt10-serve` 是 v0 的 HTTP 前端，支持两条引擎路径：
+`aerinfer-serve` 是 HTTP/SSE 推理前端，支持两条引擎路径：
 
-- **真实 Engine**（M2-5，提交 `68c329e`）：传 `--gguf <bundle>` 且**不加** `--mock-model` 时，
-  `pt10-serve` 调 `Engine::create`（`pt10_engine`）打开真实 Qwen4-35B-A3B bundle（`.gguf-bundle` manifest /
+- **真实 Engine**：传 `--gguf <bundle>` 且**不加** `--mock-model` 时，
+  `aerinfer-serve` 调 `Engine::create`（`pt10_engine`）打开真实 Qwen4-35B-A3B bundle（`.gguf-bundle` manifest /
   含分片的目录 / 单个 `.gguf`），同时加载真实分词器并注册真实引擎；`--gguf` 既是模型路径也是分词器来源。
   前向由环境变量 `PT10_ENGINE_BACKEND=cpu|gpu|auto` 选择（大小写不敏感，未设/空/未知值 = `auto`：
   构建里编入 GPU 整模前向 `src/model/gpu_model.cu` 就用 GPU（`info().topology=="gpu-model"`），
@@ -30,21 +30,21 @@ prefill 180.7 s。该前向是「逐算子 H2D/sync/D2H + 每层全量 F32 解�
 
 ```bash
 # 1) 真实 Engine（--gguf 指向 bundle manifest / 目录 / 单个 .gguf；不加 --mock-model）
-PT10_ENGINE_BACKEND=gpu ./build/src/serve/pt10-serve \
+PT10_ENGINE_BACKEND=gpu ./build/src/serve/aerinfer-serve \
     --gguf /path/to/Qwen4-35B-A3B-OpenUncensored.gguf-bundle \
-    --model-id pt10-real --port 8080
+    --model-id aerinfer --port 8080
 
 # 1b) 真实 Engine 多 rank TP（tp2 / tp4；需要对应可见 GPU，独占运行）
-CUDA_VISIBLE_DEVICES=0,1 ./build/src/serve/pt10-serve \
+CUDA_VISIBLE_DEVICES=0,1,2,3 ./build/src/serve/aerinfer-serve \
     --gguf /path/to/Qwen4-35B-A3B-OpenUncensored.gguf-bundle \
-    --topology tp2 --model-id pt10-real --port 8080
+    --topology tp4 --max-concurrency 4 --model-id aerinfer --port 8080
 
 # 2) MockEngine（无鉴权，随机端口）
-./build/src/serve/pt10-serve --mock-model --model-id mock-model \
+./build/src/serve/aerinfer-serve --mock-model --model-id mock-model \
     --mock-pieces Hello,' world' --port 8080
 
 # 3) MockEngine + 真实分词器（GGUF metadata 的 BPE + chat template；需要链接 pt10_gguf）
-./build/src/serve/pt10-serve --mock-model --gguf /path/to/model.gguf \
+./build/src/serve/aerinfer-serve --mock-model --gguf /path/to/model.gguf \
     --model-id qwen4 --port 8080 --api-key secret
 ```
 
@@ -286,7 +286,7 @@ min/max/mean=-9.4318/8.3547/-0.51023；TP4 开 PLE wall 1077–1099 ms（独立�
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
-cmake --build build -j 8 --target pt10_test_server pt10_test_tokenizer pt10_test_engine pt10_test_engine_real pt10_test_engine_tp pt10_test_engine_tp_real pt10-serve
+cmake --build build -j 8 --target pt10_test_server pt10_test_tokenizer pt10_test_engine pt10_test_engine_real pt10_test_engine_tp pt10_test_engine_tp_real aerinfer-serve
 ./build/tests/server/pt10_test_server
 ./build/tests/engine/pt10_test_engine
 ./build/tests/engine/pt10_test_engine_tp

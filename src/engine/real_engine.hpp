@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// 真实权重引擎（M2-5）：GgufWeightTable（M2-1，按需解码 + 单窗口缓存）驱动的前向，
-// 供 Engine::create 的真实 bundle 分支与 pt10-serve --gguf 使用。
+// 真实权重引擎：GgufWeightTable（按需解码 + 缓存）驱动的前向，
+// 供 Engine::create 的真实 bundle 分支与 aerinfer-serve --gguf 使用。
 //
 // 前向后端（单卡、单 rank）：
 //   - kCpu：CpuReferenceModel（M2-1 已验；40 层整模一次 ~9 min，作为正确性回退）。

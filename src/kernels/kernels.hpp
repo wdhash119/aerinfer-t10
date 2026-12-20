@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// prototype-t10 内核层伞头：本域自有内核声明 + 移植内核的公共类型（后者在别处）。
+// aerinfer-t10 内核层伞头：本域自有内核声明 + 移植内核的公共类型（后者在别处）。
 // 移植来的声明在各自 hpp 里（fdec_int8tc_sm75.hpp / fattn_q8_sm75.hpp / lmhead_prune_sm75.hpp），
 // 本头在末尾 include 它们；shale 移植的 KvQ8 / Likeliest（MIT）在同目录 shale_types.hpp，
 // 本头 include 它，消费者无需改 include。

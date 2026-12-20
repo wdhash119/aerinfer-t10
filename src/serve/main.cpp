@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// pt10-serve：v0 CLI。
+// aerinfer-serve：OpenAI / Anthropic 兼容 HTTP/SSE 推理服务 CLI。
 //   --mock-model           MockEngine（降级/回归路径；无 --gguf 时的默认）。
-//   --gguf PATH            真实分词器来源；PATH 可以是单个 .gguf 或 bundle（.gguf-bundle
+//   --gguf PATH            真实分词器与模型来源：单个 .gguf 或 bundle（.gguf-bundle
 //                          manifest / 目录，取 primary/text 分片）。
-//                          不给 --mock-model 时，--gguf 同时作为真实模型路径启动真实 Engine
-//                          （pt10_engine 的 Engine::create：GgufWeightTable + 真实前向；
-//                          前向默认 GPU 整模（若编入），可用 PT10_ENGINE_BACKEND=cpu 回退）。
+//                          不给 --mock-model 时启动真实 Engine（pt10_engine 的
+//                          Engine::create；前向默认 GPU，可用 PT10_ENGINE_BACKEND=cpu 回退）。
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -29,10 +28,10 @@ namespace {
 
 void usage() {
   std::fprintf(stderr,
-               "pt10-serve [options]\n"
+               "aerinfer-serve [options]\n"
                "  --mock-model            用 MockEngine 起服务（降级/回归；无 --gguf 时默认）\n"
                "  --mock-pieces A,B,C     MockEngine 输出片段（逗号分隔）\n"
-               "  --model-id NAME         注册名（默认 mock-model；真实引擎默认 pt10-real）\n"
+               "  --model-id NAME         注册名（默认 mock-model；真实引擎默认 aerinfer）\n"
                "  --gguf PATH             真实模型/分词器来源：.gguf 文件或 bundle（manifest/目录）。\n"
                "                          不给 --mock-model 时启动真实 Engine（pt10_engine）；\n"
                "                          给了 --mock-model 时只换分词器\n"
@@ -46,7 +45,12 @@ void usage() {
                "  --topology SPEC         真实 Engine 多 rank TP 拓扑：tp2 / tp4（空=单卡；\n"
                "                          pp!=1 不支持；仅真实 bundle + GPU 前向；\n"
                "                          需在 CUDA 初始化前调用，子进程 CUDA_VISIBLE_DEVICES 范围内映射）\n"
-               "环境变量：PT10_ENGINE_BACKEND=cpu|gpu|auto（真实引擎前向选择，默认 auto）\n");
+               "常用环境变量（完整列表见 docs/OPTIMIZATION.md）：\n"
+               "  PT10_ENGINE_BACKEND=auto|gpu|cpu   前向后端选择（默认 auto）\n"
+               "  PT10_PREFILL_CUBLAS=fp16           FP16 Tensor Core Prefill/MoE GEMM\n"
+               "  PT10_CONTINUOUS_BATCH=1            多请求连续批处理 + 分块 Prefill\n"
+               "  PT10_PAGED_KV=1 PT10_PREFIX_CACHE=1 Paged KV 显存池与前缀缓存\n"
+               "  PT10_GPU_TP_MTP=1 PT10_GPU_TP_GRAPH=1 MTP 投机解码与 CUDA Graph\n");
 }
 
 // 无 --gguf 时给 MockEngine 用的最小分词器：每个字节一个 token，ChatML 风格模板。
@@ -195,7 +199,7 @@ int main(int argc, char** argv) {
     return 2;
   }
   const std::string model_id =
-      !model_id_flag.empty() ? model_id_flag : (real_mode ? "pt10-real" : "mock-model");
+      !model_id_flag.empty() ? model_id_flag : (real_mode ? "aerinfer" : "mock-model");
 
   // 分词器：容器在 registry 之前构造、晚于 Engine 销毁（Engine 只借它的指针/引用外部持有）。
   std::shared_ptr<pt10::Tokenizer> tokenizer;
@@ -271,7 +275,7 @@ int main(int argc, char** argv) {
   server->set_tokenizer(tokenizer);
 
   std::fprintf(stderr,
-               "pt10-serve listening on %s:%u (model '%s', %s%s%s, %zu api key(s))\n",
+               "aerinfer-serve listening on %s:%u (model '%s', %s%s%s, %zu api key(s))\n",
                cfg.bind_address.c_str(), cfg.port, model_id.c_str(),
                real_engine ? "real-engine" : "mock-engine",
                (real_engine && !topology_spec.empty()) ? ", topology=" : "",

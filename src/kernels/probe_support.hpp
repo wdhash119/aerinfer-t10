@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// 内核标定辅助（pt10-probe 用）：流式只读带宽内核与 CUDA 错误检查。
+// 内核标定辅助（aerinfer-probe 用）：流式只读带宽内核与 CUDA 错误检查。
 #pragma once
 
 #include <cstddef>

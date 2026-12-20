@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// 标定用流式只读内核（pt10-probe 的实测带宽分母）。不需要特殊架构特性，sm_75 直接跑。
+// 标定用流式只读内核（aerinfer-probe 的实测带宽分母）。不需要特殊架构特性，sm_75 直接跑。
 #include "probe_support.hpp"
 
 #include <cuda_runtime.h>

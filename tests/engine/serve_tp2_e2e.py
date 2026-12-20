@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""pt10-serve 真实多 rank TP（默认 tp2）HTTP 端到端回归脚本（T-17 / M5-2）。
+"""aerinfer-serve 真实多 rank TP（默认 tp2）HTTP 端到端回归脚本（T-17 / M5-2）。
 
 流程：
-  1) 在后台启动 pt10-serve --gguf <bundle> --topology <spec> --port <free>（独占 GPU 窗口，
+  1) 在后台启动 aerinfer-serve --gguf <bundle> --topology <spec> --port <free>（独占 GPU 窗口，
      调用方负责 /public/src/pt10-gpu.lock 与 CUDA_VISIBLE_DEVICES 映射）；
   2) 等 /health 200，核对启动日志 topology=/devices=、/v1/models 注册名；
   3) 连续两轮真实生成（均为非流式贪心 max_tokens=1）：
@@ -17,7 +17,7 @@
 用法示例（远程 /public/src/pt10-engine）：
   mkdir /public/src/pt10-gpu.lock
   CUDA_VISIBLE_DEVICES=0,1 python3 tests/engine/serve_tp2_e2e.py \
-      --serve-bin build/src/serve/pt10-serve \
+      --serve-bin build/src/serve/aerinfer-serve \
       --bundle /public/llm/models/qwen/qwen4-35b-a3b-gguf/Qwen4-35B-A3B-OpenUncensored.gguf-bundle \
       --topology tp2 --expect-topology tp2 --expect-devices 2 \
       --log logs/m5-serve-tp2-e2e.server.log
@@ -300,7 +300,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument(
         "--serve-bin",
-        default=os.environ.get("PT10_SERVE_BIN", "build/src/serve/pt10-serve"),
+        default=os.environ.get("PT10_SERVE_BIN", "build/src/serve/aerinfer-serve"),
     )
     ap.add_argument("--bundle", default=os.environ.get("PT10_BUNDLE", DEFAULT_BUNDLE))
     ap.add_argument("--topology", default="tp2")
@@ -316,7 +316,7 @@ def main() -> int:
     ap.add_argument(
         "--compare-single-card",
         action="store_true",
-        help="TP2 清理后再启动单卡 pt10-serve，用同一 prompt 配对比较输出文本",
+        help="TP2 清理后再启动单卡 aerinfer-serve，用同一 prompt 配对比较输出文本",
     )
     args = ap.parse_args()
 
@@ -541,10 +541,10 @@ def main() -> int:
                     pass
             wait_pids_gone(remaining, timeout_s=3.0)
         checks.ok(not remaining, "no worker child processes remain", str(remaining))
-        # 额外按 /proc/<pid>/comm 查同名 pt10-serve 残留（只报信息，不误判命令行/其它目录）
+        # 额外按 /proc/<pid>/comm 查同名 aerinfer-serve 残留（只报信息，不误判命令行/其它目录）
         leftover = find_procs_by_comm(os.path.basename(args.serve_bin))
         if leftover:
-            log(f"note: pt10-serve processes still present: {leftover}")
+            log(f"note: aerinfer-serve processes still present: {leftover}")
         if not args.skip_gpu_check:
             gpu_after = wait_gpus_zero(timeout_s=10.0)
             log(f"gpu after = {gpu_after}")

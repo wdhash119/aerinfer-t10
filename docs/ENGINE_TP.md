@@ -1,7 +1,7 @@
 # Engine 多 rank TP 实现与用法（`docs/ENGINE_TP.md`）
 
 更新时间：2026-12-18（GMT+8）。owner：w-engine（看板 T-4 设计 / T-10 M4-4 落地 / T-17 M5-2 TP 补全 / T-22 M6-1 Engine PLE e2e 与文档同步）。
-本文描述已实现的方案 A：`pt10-serve` / `Engine::create` 的多 rank TP 进程编排、控制协议、
+本文描述已实现的方案 A：`aerinfer-serve` / `Engine::create` 的多 rank TP 进程编排、控制协议、
 权重/状态归属、用法、测试与已知边界。
 
 ## 1. 实现状态一览
@@ -15,11 +15,11 @@
 | 控制帧协议 RESET/STEP/SHUTDOWN/OK/ERR/READY（socketpair） | **已实现** | `src/engine/tp_protocol.*`、`src/engine/tp_control.*` |
 | 各 rank 各自 `GgufWeightTable` + `TpWeightProvider`（mmap 共享文件页） | **已实现** | `create_tp_engine` / `gpu_worker_main` |
 | worker 启动/就绪/错误/关闭握手、异常回收（无僵尸子进程） | **已实现** | `TpWorkerGroup`（`wait_ready` / `shutdown` / `terminate`）、`PR_SET_PDEATHSIG=SIGKILL` |
-| `pt10-serve --topology SPEC` CLI 透传 | **已实现** | `src/serve/main.cpp` |
+| `aerinfer-serve --topology SPEC` CLI 透传 | **已实现** | `src/serve/main.cpp` |
 | `info().topology` / `info().devices`、`Usage`/`Telemetry.tp_exchange_bytes` | **已实现** | TP 路径填 `parallel::to_string(topo)`、各 rank 的 `DeviceInfo`、`generate` 前后 `RankRuntime::exchange_bytes()` 差值 |
 | 无 GPU 协议/启动器/清理单测 | **已实现** | `tests/engine/test_engine_tp.cpp`（`pt10_test_engine_tp`，192 断言：新增 OK peak 负载、worker 早退/EOF/STEP 后退出健康检查、pre-fork 设备预检） |
 | 真实多 rank 端到端（opt-in） | **已实现** | `tests/engine/test_engine_tp_real.cpp`（`PT10_REAL_ENGINE_TP=1`，`PT10_ENGINE_TP_SPEC` 支持 tp2/tp4；核对 topology/devices/输出/tp_exchange_bytes 公式/peak_device_bytes；golden 默认 top-1=4960，`PT10_GPU_PLE=1` 时 top-1=96021） |
-| HTTP/TP2 真实端到端脚本 | **已实现** | `tests/engine/serve_tp2_e2e.py`（后台起 `pt10-serve --topology tp2`，两轮真实请求 + 可选单卡配对，SIGTERM 清理/GPU 回 0） |
+| HTTP/TP2 真实端到端脚本 | **已实现** | `tests/engine/serve_tp2_e2e.py`（后台起 `aerinfer-serve --topology tp2`，两轮真实请求 + 可选单卡配对，SIGTERM 清理/GPU 回 0） |
 | 设备显存峰值遥测 `peak_device_bytes` | **已实现** | `DeviceMemoryMonitor`（engine.cpp，cudaMemGetInfo 10ms 采样）＋ worker OK 帧上报；TP 口径为各 rank 峰值之和（见 §4） |
 | PLE opt-in（`PT10_GPU_PLE=1`）在 Engine 单卡/TP 生效 | **已实现**（单卡 M4-5/T-14；TP M5-1/T-16；Engine e2e M6-1/T-22） | 各 rank 继承 env、replicated 计算、无新增集合通信；真实 Engine 单卡与 TP2 输出 PLE golden top-1=96021（见 §4/§6/§7） |
 | Engine PLE 真实 e2e（opt-in） | **已实现** | `tests/engine/test_engine_ple_real.cpp`（`PT10_REAL_ENGINE_PLE=1`；`PT10_ENGINE_TP_SPEC` 空=单卡、`tp2`/`tp4`=多 rank TP；核对输出/公式/peak_device_bytes） |
@@ -37,12 +37,12 @@
 ## 2. 进程模型（方案 A，实际落地形态）
 
 ```text
-rank0 = 调用 Engine::create 的进程（pt10-serve 主进程；未初始化 CUDA）
+rank0 = 调用 Engine::create 的进程（aerinfer-serve 主进程；未初始化 CUDA）
   ├─ 解析 TopologyHandle::spec（tp2/tp4，pp==1；空 = 原单进程路径）
   ├─ fork N-1 个 worker 子进程（rank 1..N-1），每个 worker 一条 socketpair 控制通道
   ├─ rank0 自己：打开 GgufWeightTable → RankRuntime(rank 0) → TpWeightProvider →
   │              TpGpuRunner → 等全部 worker READY → 传给 ReferenceEngine
-  └─ pt10-serve：起 HttpServer（与单卡路径相同，只注册一个 Engine 别名）→ 阻塞服务
+  └─ aerinfer-serve：起 HttpServer（与单卡路径相同，只注册一个 Engine 别名）→ 阻塞服务
        └─ 请求 → ReferenceEngine::generate → TpGpuRunner reset/step（所有 rank 同序）
 worker rank r（子进程）：
   ├─ PR_SET_PDEATHSIG=SIGKILL（rank0 异常死亡时自动被杀，不留孤儿占显存）

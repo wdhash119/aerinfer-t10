@@ -1,38 +1,39 @@
 # aerinfer-t10
 
-> 原项目名 `prototype-t10`，现更名为 **aerinfer-t10**（内部命名空间/目标/环境变量 `pt10`、`pt10_test_*`、`PT10_*` 保持兼容不变）。
+专精 **4× NVIDIA Tesla T10 16G（`sm_75` · PCIe Gen3 · 无 NVLink）** 与 **Qwen4 架构（Qwen4-35B-A3B）** 的原生 C++/CUDA 推理引擎。零 ggml / llama.cpp / NCCL 依赖，仅使用两个 MIT 单头第三方库，提供 OpenAI 与 Anthropic 双协议 HTTP/SSE 服务。
 
-专精 **WS-DEV（4×Tesla T10 16G · sm_75 · PCIe Gen3 · 无 NVLink）** 与 **Qwen4 架构**的推理引擎，从零起步，吸收三个来源的长处：
+> 说明：项目原名 `prototype-t10`，现统一为 **aerinfer-t10**，可执行文件为 **`aerinfer-serve`** 与 **`aerinfer-probe`**。内部 C++ 命名空间 `pt10::`、冻结头 `include/pt10/*.hpp`、内部静态库 `pt10_*`、单元测试 `pt10_test_*` 及环境变量 `PT10_*` 保持向后兼容不变。
 
-- **shale**（MIT）：sm_75 手写 PTX 内核与 16 GB 显存预算法 → **可直接移植**，逐文件标注 provenance。
-- **seppia**（BUSL-1.1）：分层设计、KV 压缩思路、spill 门禁与每请求一行遥测 → **只借设计，禁止复制代码**。
-- **NInfer-t10**（Apache-2.0）：4 卡 TP/PP 与 Qwen4 落地经验、带宽墙与字节账实测结论 → 作为设计输入与数值参照。
+## 核心特性（截至 M28）
 
-约束性文档是 **[docs/CONTRACTS.md](docs/CONTRACTS.md)**；架构说明见 `docs/ARCHITECTURE.md`。
+- **原生 GGUF / Bundle 直读**：直接读取单文件、分片目录及 `.gguf-bundle`（含 PLE 独立分片），支持 Q4_K / Q5_K / Q6_K / Q8_0 / IQ4_NL / F16 / BF16 / F32。
+- **4 卡 Tensor Parallelism（TP4 / TP2）**：基于 PCIe P2P peer-write 的 FP16-wire AllReduce 与通信-计算重叠（`pushreduce_f16_kernel`），路由专家全显存常驻与设备端零同步路由。
+- **长上下文与稀疏注意力加速**：
+  - FullAttn **FP16 Tensor Core FlashAttention** 与 **Tensor Core QSA 块选 + O(N) Radix Top-K**；
+  - GDN **Chunkwise 并行扫描**；
+  - **FP16 Paged KV Block Pool** 与 **Chunk-0 Prefix Cache** 命中跳算；
+  - **Chunked Prefill**（默认 `2048`）与多请求 **Continuous Batching**。
+- **低延迟解码**：单请求 / 批处理 **分段 CUDA Graph**、**MTP（Multi-Token Prediction, `blk.40`）投机解码**（含 Batched MTP 联合验证）、**MoE 全链路 FP16 Tensor Core GEMM** 与 Hyper-Connections 融合算子。
+- **双协议服务**：`aerinfer-serve` 同时提供 OpenAI（`/v1/chat/completions`、`/v1/completions`、`/v1/models`）与 Anthropic（`/v1/messages`、`/v1/messages/count_tokens`）接口及 SSE 流式输出。
 
-## v0 范围
+## 性能实测（`WS-DEVGUET`，4× Tesla T10 16G TP4，Qwen4-35B-A3B UD-Q4_K_XL）
 
-GGUF 直读（无 ggml）、OpenAI + Anthropic 双 API（含 SSE）、架构可扩展（`Qwen4ExpMoE` / `Qwen4Dense` 由 metadata 切换）、4 卡 TP 结构与接口（2-rank 通信 smoke）、PLE host-RAM n-gram 表、单流 decode。
+### 长上下文 Prefill（全栈 TP4 + Paged KV + Prefix Cache + MTP + FP16 TC MoE）
 
-**M2** 才是 35B-A3B 在 4 卡端到端出 token。v1：rk4v4 4-bit KV、CUDA Graph、投机解码按域开关、连续批处理、缓存恢复。
+| 场景 | Prompt Tokens | M27 TTFT / Prefill TPS | **M28 TTFT / Prefill TPS** | 峰值显存（4 卡 MiB） |
+|---|---:|---:|---:|---|
+| `exact8k`（冷启动首请求） | `8,034` | `6,680.0 ms` / `1,202.7 tok/s` | **`6,279.9 ms` / `1,279.3 tok/s`** | `[7925, 7925, 7925, 7925]` |
+| `exact16k` | `16,435` | `10,176.9 ms` / `1,614.9 tok/s` | **`8,422.4 ms` / `1,951.3 tok/s`** | `[8005, 8005, 8005, 8005]` |
+| `exact32k_A` | `32,835` | `21,567.6 ms` / `1,522.4 tok/s` | **`18,077.8 ms` / `1,816.3 tok/s`** | `[8071, 8419, 8419, 8419]` |
+| `exact32k_B` | `32,835` | `21,454.3 ms` / `1,530.5 tok/s` | **`18,141.1 ms` / `1,810.0 tok/s`** | `[8137, 8485, 8485, 8551]` |
 
-## 性能与优化成果（M11–M13）
+> 32K Prefill TTFT 从 M26 的 `100.5 s` 经 M27（Tensor Core QSA 块选与 Radix Top-K）压至 `21.5 s`，再经 M28（MoE FP16 Tensor Core GEMM 与高频 `f32_to_f16` 融合消除）进一步压至 **`18.1 s`**（累计 **5.55×** 提速）。
 
-在 4×Tesla T10 16G 上，M11–M13（2026-12-19/20，master `bab31d0`）完成了三轮深度优化，全部由独立验收与 ABBA 实测确认，默认路径保持逐位一致：
+完整优化历程（M11–M28）、全部环境变量表与剖析数据见 **[docs/OPTIMIZATION.md](docs/OPTIMIZATION.md)** 及 `docs/optimization/M11.md`–`M28.md`。
 
-| 指标（N=2056 one-shot + 32 步 decode，中位） | M10 基线 `0b18a35` | M13 最终 `bab31d0` |
-|---|---:|---:|
-| 单卡 one-shot（默认 sync / resident） | 11,610.55 ms | ~8,750–8,850 / **8,684.1 ms** |
-| 单卡 decode 稳态（sync / resident） | 163.95 ms/tok | ~82–83 / **44.8 ms/tok** |
-| 单卡预热热池 one-shot（warm8@6144） | 11,610.55 ms | **7,685.5 ms** |
-| **TP4 prefill / decode 稳态** | 41,917 ms / 203–214 ms | **6,308.2 ms / 28.35 ms/tok** |
-| **TP2 prefill / decode 稳态** | 43,165 ms / 191–193 ms | **7,949.2 ms / 33.20 ms/tok** |
+## 构建与测试
 
-常用开关：`PT10_GPU_STATE_RESIDENT=1`（设备端状态驻留）、`PT10_GPU_TP_EXPERT_CACHE_MB=8192/12288`（TP4/TP2 专家全驻留）、`PT10_GPU_DEVICE_ROUTE=1`（TP 设备端路由去每 token 40 次同步）、`PT10_GPU_MOE_BATCH=1`（TP 批处理）。Track B 有损实验路径（`PT10_MMVQ=1`、`PT10_TC_GEMM=1`）默认关闭且不建议生产启用。
-
-完整成果、开关表、验收数据与后续方向见 **[docs/OPTIMIZATION.md](docs/OPTIMIZATION.md)**；分阶段报告见 `docs/optimization/M11.md`、`M12.md`、`M13.md`。
-
-## 构建（红线：本地 Windows 无 CUDA，编译与测试只在远程）
+> CUDA 架构硬性限定为 **`sm_75`**（Tesla T10 / Turing），传入其他架构将触发 `FATAL_ERROR`。
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=75 -DBUILD_TESTING=ON
@@ -40,18 +41,57 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-CUDA 架构被硬性限制为 **75**，传别的值直接 `FATAL_ERROR`。第三方只有两个 MIT 单头库，不引入 ggml / llama.cpp / NCCL。
+构建产物：
+- `build/src/serve/aerinfer-serve`：HTTP/SSE 推理服务主程序
+- `build/src/tools/aerinfer-probe`：`sm_75` 显存带宽与核心算子标定工具
 
-## 目录
+## 快速启动（4× T10 TP4 全栈推荐配置）
 
-| 目录 | 内容 |
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3 \
+PT10_GPU_MOE_BATCH=1 \
+PT10_GPU_STATE_RESIDENT=1 \
+PT10_GPU_TP_EXPERT_CACHE_MB=8192 \
+PT10_GPU_DEVICE_ROUTE=1 \
+PT10_HC_Q8_DIRECT=1 \
+PT10_GPU_TP_GDN_SHARD=1 \
+PT10_GPU_TP_LMHEAD_LOCAL_ARGMAX=1 \
+PT10_GPU_TP_GRAPH=1 \
+PT10_GPU_PLE=1 \
+PT10_QWEN4_GGUF_ALIGN=1 \
+PT10_PREFILL_CUBLAS=fp16 \
+PT10_PREFILL_AR_FP16=1 \
+PT10_PREFILL_FLASH_ATTN=1 \
+PT10_PREFILL_GDN_CHUNK=1 \
+PT10_PREFILL_COMM_OVERLAP=1 \
+PT10_CONTINUOUS_BATCH=1 \
+PT10_CB_BATCH_DECODE=1 \
+PT10_CB_BATCH_GRAPH=1 \
+PT10_PAGED_KV=1 \
+PT10_PAGED_KV_BLOCK=64 \
+PT10_PAGED_KV_MB=1024 \
+PT10_PREFIX_CACHE=1 \
+PT10_GPU_TP_MTP=1 \
+PT10_GPU_TP_MTP_K=1 \
+./build/src/serve/aerinfer-serve \
+  --gguf /path/to/Qwen4-35B-A3B-OpenUncensored.gguf-bundle \
+  --topology tp4 --max-concurrency 4 --bind 127.0.0.1 --port 18080 --no-anthropic-version
+```
+
+## 目录与文档导航
+
+| 目录 / 文档 | 说明 |
 |---|---|
-| `include/pt10/` | 冻结的公共头（协调器持有） |
-| `src/arch` | `Profile` 构建与模型 kind 工厂 |
-| `src/gguf` `src/tensor` | GGUF 直读、dtype/块量化解码 |
-| `src/kernels` | sm_75 内核与 `pt10-probe` 标定 |
-| `src/model` `src/engine` | 前向组装与 decode 循环 |
-| `src/parallel` | rank 模型、shard plan、P2P peer-write allreduce |
-| `src/kv` `src/ple` | KV 分页 + codec 接口、n-gram PLE 表 |
-| `src/server` `src/tokenizer` `src/serve` | HTTP/SSE、两套 API、分词器 |
-| `tests/` | 与 `src/` 同域的测试，含 CPU 参考实现与数值黄金门 |
+| `include/pt10/` | 冻结公共接口头（协调器持有） |
+| `src/arch` | `Profile` 构建与模型架构适配（`Qwen4ExpMoE` / `Qwen4Dense`） |
+| `src/gguf` `src/tensor` | GGUF / Bundle 直读与块量化解码 |
+| `src/kernels` | `sm_75` CUDA/PTX 内核（FlashAttn、QSA、GDN、量化 GEMV/反量化） |
+| `src/model` `src/engine` | TP4/单卡前向组装、Continuous Batching、MTP 与 CUDA Graph |
+| `src/parallel` | Rank 拓扑、ShardPlan、PCIe P2P peer-write AllReduce |
+| `src/kv` `src/ple` | Paged KV 显存池、Prefix Cache、n-gram PLE 注入 |
+| `src/server` `src/tokenizer` `src/serve` | HTTP/SSE 服务、OpenAI/Anthropic API、BPE 分词器、`aerinfer-serve` |
+| `src/tools` | `aerinfer-probe` 内核标定工具 |
+| `tests/` | 与 `src/` 同域的单元测试、CPU 参考实现与数值黄金门 |
+| `docs/CONTRACTS.md` `docs/ARCHITECTURE.md` | 工程约束、模块边界与整体架构 |
+| `docs/API.md` `docs/ENGINE_TP.md` | HTTP API 参考与多 rank TP 进程编排说明 |
+| `docs/OPTIMIZATION.md` `docs/optimization/M*.md` | M11–M28 性能优化汇总与逐阶段实测报告 |

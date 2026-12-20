@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// pt10-probe：在 T10 上实测每个内核的 GB/s 与占实测峰值带宽的比例，输出 JSON。
-// 用法：pt10-probe [--iters N] [--out /path/probe.json]
+// aerinfer-probe：在 T10 上实测每个内核的 GB/s 与占实测峰值带宽的比例，输出 JSON。
+// 用法：aerinfer-probe [--iters N] [--out /path/probe.json]
 // 禁止拿文档数字交差：peak 与每内核 GB/s 全部来自本机 cudaEvent 计时。
 #include <cuda_runtime.h>
 
@@ -538,7 +538,7 @@ int main(int argc, char** argv) {
   const std::string load_after = gpu_mem_csv();
   // ---- JSON ----
   std::string json = "{\n";
-  json += "  \"tool\": \"pt10-probe\",\n";
+  json += "  \"tool\": \"aerinfer-probe\",\n";
   json += "  \"device\": \"" + json_escape(prop.name) + "\",\n";
   json += "  \"cc\": \"" + std::to_string(prop.major) + "." + std::to_string(prop.minor) + "\",\n";
   json += "  \"sm_count\": " + std::to_string(prop.multiProcessorCount) + ",\n";
