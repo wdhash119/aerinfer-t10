@@ -1229,6 +1229,157 @@ __global__ void qsa_expand_mask_kernel(const int* __restrict__ picked, long long
   mask_out[pos] = (b < n_blocks && picked[b] != 0) ? (unsigned char)1 : (unsigned char)0;
 }
 
+__device__ __forceinline__ std::uint32_t qsa_pack_h2_u32(__half lo, __half hi) {
+  __half2 h2 = __halves2half2(lo, hi);
+  return *reinterpret_cast<const std::uint32_t*>(&h2);
+}
+
+__device__ __forceinline__ void qsa_mma_m16n8k8_f32_f16(
+    float& d0, float& d1, float& d2, float& d3, std::uint32_t a0, std::uint32_t a1,
+    std::uint32_t b0, float c0, float c1, float c2, float c3) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+  asm volatile(
+      "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+      "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+      : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+      : "r"(a0), "r"(a1), "r"(b0), "f"(c0), "f"(c1), "f"(c2), "f"(c3));
+#else
+  (void)a0;
+  (void)a1;
+  (void)b0;
+  d0 = c0;
+  d1 = c1;
+  d2 = c2;
+  d3 = c3;
+#endif
+}
+
+// M27-1: sm_75 Tensor Core 分块 QSA 块打分核（compress=4, D in {64, 128, 256}）。
+// 利用 sum_h (q_{t,h} . k_pos) == (sum_h q_{t,h}) . k_pos 精确代数等价性，
+// 将每个 CTA 映射为 64 个 query token × 32 个 K 位置（8 个 QSA 块）：
+//   1. 每线程在寄存器内完成 index_heads 归约并打包为 m16n8k8 A 片段（零 Q shared）；
+//   2. 128 线程合并 float4 向量加载 K[32, D] 到 shared（消除旧核 32x 非合并访问与 64x 重复读）；
+//   3. Tensor Core mma.sync 计算 16x32 点积，单次 __shfl_xor_sync(1) 完成 compress=4 块内取 max。
+template <int D>
+__global__ __launch_bounds__(128) void qsa_block_scores_tc_c4_kernel(
+    const float* __restrict__ q_heads_batch, long long q_stride, const float* __restrict__ k_cache,
+    long long ntok, long long pos_base, long long max_blocks, long long index_heads,
+    float* __restrict__ scores_batch) {
+  constexpr int kBr = 64;
+  constexpr int kBc = 32;  // 8 QSA blocks * 4 tokens/block
+  constexpr int kPad = 8;
+  constexpr int kLdm = D + kPad;
+  constexpr int kDBlocks = D / 8;
+
+  const long long b_start = (long long)blockIdx.x * 8LL;
+  const long long kv_start = b_start * 4LL;
+  const long long q_start = (long long)blockIdx.y * kBr;
+  if (q_start >= ntok) return;
+  const long long q_last = min(q_start + (long long)kBr - 1LL, ntok - 1LL);
+  const long long max_valid_pos = pos_base + q_last;
+  if (kv_start > max_valid_pos) return;
+
+  __shared__ __align__(16) __half sh_k[kBc * kLdm];
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int gid = lane >> 2;
+  const int tid4 = lane & 3;
+
+  // 1. 协作向量加载 K[32, D] -> sh_k (FP16)
+  constexpr int kVecPerRow = D / 4;
+  constexpr int kTotalVec = kBc * kVecPerRow;
+  for (int idx = tid; idx < kTotalVec; idx += 128) {
+    const int r = idx / kVecPerRow;
+    const int c = (idx % kVecPerRow) * 4;
+    const long long pos = kv_start + r;
+    __half2* dst = reinterpret_cast<__half2*>(&sh_k[r * kLdm + c]);
+    if (pos <= max_valid_pos) {
+      const float4 fv = *reinterpret_cast<const float4*>(k_cache + pos * D + c);
+      dst[0] = __floats2half2_rn(fv.x, fv.y);
+      dst[1] = __floats2half2_rn(fv.z, fv.w);
+    } else {
+      const __half2 z = __floats2half2_rn(0.0f, 0.0f);
+      dst[0] = z;
+      dst[1] = z;
+    }
+  }
+
+  // 2. 寄存器内归约 sum_h q_{t, h, d} -> q_frag
+  const long long r0 = q_start + warp * 16 + gid;
+  const long long r1 = r0 + 8;
+  const float* q0_ptr = (r0 < ntok) ? (q_heads_batch + r0 * q_stride) : nullptr;
+  const float* q1_ptr = (r1 < ntok) ? (q_heads_batch + r1 * q_stride) : nullptr;
+  std::uint32_t q_frag[kDBlocks][2];
+#pragma unroll
+  for (int db = 0; db < kDBlocks; ++db) {
+    const int d0 = db * 8 + tid4 * 2;
+    float s00 = 0.0f, s01 = 0.0f, s10 = 0.0f, s11 = 0.0f;
+    if (q0_ptr != nullptr) {
+      for (long long h = 0; h < index_heads; ++h) {
+        const float2 qv = *reinterpret_cast<const float2*>(q0_ptr + h * D + d0);
+        s00 += qv.x;
+        s01 += qv.y;
+      }
+    }
+    if (q1_ptr != nullptr) {
+      for (long long h = 0; h < index_heads; ++h) {
+        const float2 qv = *reinterpret_cast<const float2*>(q1_ptr + h * D + d0);
+        s10 += qv.x;
+        s11 += qv.y;
+      }
+    }
+    q_frag[db][0] = qsa_pack_h2_u32(__float2half_rn(s00), __float2half_rn(s01));
+    q_frag[db][1] = qsa_pack_h2_u32(__float2half_rn(s10), __float2half_rn(s11));
+  }
+  __syncthreads();
+
+  // 3. Tensor Core MMA: S[16, 32] = Q_sum[16, D] * K[32, D]^T
+  float s[4][4] = {};
+#pragma unroll
+  for (int db = 0; db < kDBlocks; ++db) {
+    const std::uint32_t a0 = q_frag[db][0];
+    const std::uint32_t a1 = q_frag[db][1];
+    const int b_col = db * 8 + tid4 * 2;
+#pragma unroll
+    for (int nb = 0; nb < 4; ++nb) {
+      const int b_row = nb * 8 + gid;
+      const std::uint32_t b0 = *reinterpret_cast<const std::uint32_t*>(&sh_k[b_row * kLdm + b_col]);
+      qsa_mma_m16n8k8_f32_f16(s[nb][0], s[nb][1], s[nb][2], s[nb][3], a0, a1, b0, s[nb][0],
+                              s[nb][1], s[nb][2], s[nb][3]);
+    }
+  }
+
+  // 4. 因果掩码 + compress=4 块内 max（单次 shuffle）+ 写出
+  const long long c0 = pos_base + r0;
+  const long long c1 = pos_base + r1;
+  const long long nb0 = c0 / 4LL + 1LL;
+  const long long nb1 = c1 / 4LL + 1LL;
+#pragma unroll
+  for (int nb = 0; nb < 4; ++nb) {
+    const long long p0 = kv_start + nb * 8 + tid4 * 2;
+    const long long p1 = p0 + 1LL;
+    const long long b = b_start + nb * 2 + (tid4 >> 1);
+    float m0 = fmaxf((p0 <= c0) ? s[nb][0] : -INFINITY, (p1 <= c0) ? s[nb][1] : -INFINITY);
+    m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 1));
+    if ((tid4 & 1) == 0 && r0 < ntok && b < nb0) {
+      scores_batch[r0 * max_blocks + b] = m0;
+    }
+    float m1 = fmaxf((p0 <= c1) ? s[nb][2] : -INFINITY, (p1 <= c1) ? s[nb][3] : -INFINITY);
+    m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 1));
+    if ((tid4 & 1) == 0 && r1 < ntok && b < nb1) {
+      scores_batch[r1 * max_blocks + b] = m1;
+    }
+  }
+}
+
+__device__ __forceinline__ std::uint32_t qsa_float_to_ordered_u32(float x) {
+  if (x == 0.0f) x = 0.0f;
+  const std::uint32_t u = __float_as_uint(x);
+  return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
 __global__ void qsa_block_scores_batch_kernel(const float* __restrict__ q_heads_batch,
                                               long long q_stride, const float* __restrict__ k_cache,
                                               long long ntok, long long pos_base,
@@ -1261,7 +1412,6 @@ __global__ void qsa_pick_batch_kernel(const float* __restrict__ scores_batch, lo
                                       long long pos_base, long long max_blocks, long long compress,
                                       long long budget,
                                       unsigned char* __restrict__ picked_batch) {
-  __shared__ float sh_scores[kQsaPickSharedScores];
   const long long t = (long long)blockIdx.x;
   if (t >= ntok) return;
   const long long center_block = (pos_base + t) / compress;
@@ -1269,35 +1419,104 @@ __global__ void qsa_pick_batch_kernel(const float* __restrict__ scores_batch, lo
   const float* scores = scores_batch + t * max_blocks;
   unsigned char* picked = picked_batch + t * max_blocks;
   const long long tid = threadIdx.x;
-  const bool use_shared = n_blocks <= (long long)kQsaPickSharedScores;
-  if (use_shared) {
-    for (long long b = tid; b < n_blocks; b += blockDim.x) sh_scores[b] = scores[b];
+  const bool all_selected = budget >= n_blocks;
+  if (all_selected) {
+    for (long long b = tid; b < max_blocks; b += blockDim.x) {
+      picked[b] = (b < n_blocks) ? (unsigned char)1 : (unsigned char)0;
+    }
+    return;
+  }
+  if (budget <= 1) {
+    for (long long b = tid; b < max_blocks; b += blockDim.x) {
+      picked[b] = (b == center_block) ? (unsigned char)1 : (unsigned char)0;
+    }
+    return;
+  }
+
+  // M27-2: O(n_blocks) 4-pass 8-bit Radix Histogram Top-K（带精确升序 tie-breaking）。
+  // 彻底消除 n_blocks > 2048（16K=4096, 32K=8192）时旧核的 O(n_blocks^2) 全局内存爆炸。
+  __shared__ unsigned int sh_hist[256];
+  __shared__ unsigned int sh_prefix;
+  __shared__ unsigned int sh_rem_k;
+  __shared__ unsigned int sh_eq_base;
+  __shared__ unsigned int sh_warp_eq[8];
+
+  if (tid == 0) {
+    sh_prefix = 0u;
+    sh_rem_k = static_cast<unsigned int>(budget - 1);
+  }
+  __syncthreads();
+
+  for (int pass = 0; pass < 4; ++pass) {
+    const int shift = 24 - pass * 8;
+    const std::uint32_t mask = (pass == 0) ? 0u : (~0u << (shift + 8));
+    const std::uint32_t pref = sh_prefix;
+    sh_hist[tid] = 0u;
+    __syncthreads();
+    for (long long b = tid; b < n_blocks; b += blockDim.x) {
+      if (b == center_block) continue;
+      const std::uint32_t key = qsa_float_to_ordered_u32(scores[b]);
+      if ((key & mask) == pref) {
+        atomicAdd(&sh_hist[(key >> shift) & 0xFFu], 1u);
+      }
+    }
+    __syncthreads();
+    if (tid == 0) {
+      unsigned int rem = sh_rem_k;
+      unsigned int chosen_bin = 0u;
+      for (int bin = 255; bin >= 0; --bin) {
+        const unsigned int c = sh_hist[bin];
+        if (c >= rem) {
+          chosen_bin = static_cast<unsigned int>(bin);
+          break;
+        }
+        rem -= c;
+      }
+      sh_prefix = pref | (chosen_bin << shift);
+      sh_rem_k = rem;
+    }
     __syncthreads();
   }
-  const float* sc = use_shared ? sh_scores : scores;
-  const bool all_selected = budget >= n_blocks;
-  for (long long b = tid; b < max_blocks; b += blockDim.x) {
-    if (b >= n_blocks) {
-      picked[b] = 0;
-      continue;
-    }
+
+  const std::uint32_t thresh = sh_prefix;
+  const unsigned int eq_quota = sh_rem_k;
+  if (tid == 0) sh_eq_base = 0u;
+  __syncthreads();
+
+  const unsigned int lane = static_cast<unsigned int>(tid & 31);
+  const unsigned int warp = static_cast<unsigned int>(tid >> 5);
+  for (long long base = 0; base < max_blocks; base += blockDim.x) {
+    const long long b = base + tid;
     unsigned char sel = 0;
-    if (all_selected || b == center_block) {
-      sel = 1;
-    } else {
-      const float sb = sc[b];
-      long long rank = 0;
-      for (long long bb = 0; bb < n_blocks; ++bb) {
-        const float sbb = sc[bb];
-        if (sbb > sb || (sbb == sb && bb < b)) ++rank;
+    unsigned int is_eq = 0u;
+    if (b < n_blocks) {
+      if (b == center_block) {
+        sel = 1;
+      } else {
+        const std::uint32_t key = qsa_float_to_ordered_u32(scores[b]);
+        if (key > thresh) {
+          sel = 1;
+        } else if (key == thresh) {
+          is_eq = 1u;
+        }
       }
-      const float sc_center = sc[center_block];
-      const long long center_before =
-          (sc_center > sb || (sc_center == sb && center_block < b)) ? 1 : 0;
-      const long long non_center_before = rank - center_before;
-      sel = (non_center_before < budget - 1) ? 1 : 0;
     }
-    picked[b] = sel;
+    const unsigned int wmask = __ballot_sync(0xffffffffu, is_eq != 0u);
+    const unsigned int lane_excl = __popc(wmask & ((1u << lane) - 1u));
+    if (lane == 31) sh_warp_eq[warp] = lane_excl + is_eq;
+    __syncthreads();
+    unsigned int warp_off = 0u;
+    for (unsigned int w = 0; w < warp; ++w) warp_off += sh_warp_eq[w];
+    const unsigned int eq_rank = sh_eq_base + warp_off + lane_excl;
+    if (is_eq && eq_rank < eq_quota) sel = 1;
+    if (b < max_blocks) picked[b] = sel;
+    __syncthreads();
+    if (tid == 0) {
+      unsigned int tot = 0u;
+      for (int w = 0; w < 8; ++w) tot += sh_warp_eq[w];
+      sh_eq_base += tot;
+    }
+    __syncthreads();
   }
 }
 
@@ -2166,11 +2385,28 @@ void gpu_qsa_select_blocks_batch(const float* q_heads_batch, std::int64_t q_stri
   }
   cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
   const long long budget = block_budget > 0 ? block_budget : 1;
-  const dim3 sgrid((unsigned)((max_blocks + 63) / 64), (unsigned)ntok);
-  qsa_block_scores_batch_kernel<<<sgrid, 64, 0, s>>>(
-      q_heads_batch, (long long)q_stride, k_cache, (long long)ntok, (long long)pos_base,
-      (long long)max_blocks, (long long)index_heads, (long long)index_dim,
-      (long long)compress_ratio, scores_batch);
+  if (compress_ratio == 4 && (index_dim == 64 || index_dim == 128 || index_dim == 256)) {
+    const dim3 tcgrid((unsigned)((max_blocks + 7) / 8), (unsigned)((ntok + 63) / 64));
+    if (index_dim == 64) {
+      qsa_block_scores_tc_c4_kernel<64><<<tcgrid, 128, 0, s>>>(
+          q_heads_batch, (long long)q_stride, k_cache, (long long)ntok, (long long)pos_base,
+          (long long)max_blocks, (long long)index_heads, scores_batch);
+    } else if (index_dim == 128) {
+      qsa_block_scores_tc_c4_kernel<128><<<tcgrid, 128, 0, s>>>(
+          q_heads_batch, (long long)q_stride, k_cache, (long long)ntok, (long long)pos_base,
+          (long long)max_blocks, (long long)index_heads, scores_batch);
+    } else {
+      qsa_block_scores_tc_c4_kernel<256><<<tcgrid, 128, 0, s>>>(
+          q_heads_batch, (long long)q_stride, k_cache, (long long)ntok, (long long)pos_base,
+          (long long)max_blocks, (long long)index_heads, scores_batch);
+    }
+  } else {
+    const dim3 sgrid((unsigned)((max_blocks + 63) / 64), (unsigned)ntok);
+    qsa_block_scores_batch_kernel<<<sgrid, 64, 0, s>>>(
+        q_heads_batch, (long long)q_stride, k_cache, (long long)ntok, (long long)pos_base,
+        (long long)max_blocks, (long long)index_heads, (long long)index_dim,
+        (long long)compress_ratio, scores_batch);
+  }
   ck(cudaGetLastError(), "gpu_qsa_select_blocks_batch scores launch");
   qsa_pick_batch_kernel<<<(unsigned)ntok, kQsaPickThreads, 0, s>>>(
       scores_batch, (long long)ntok, (long long)pos_base, (long long)max_blocks,
