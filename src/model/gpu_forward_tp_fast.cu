@@ -1281,9 +1281,41 @@ __global__ void expand_kv_map_kernel(const float* __restrict__ src, float* __res
 // ---------------------------------------------------------------------------
 constexpr std::size_t kTpStateCacheBudgetBytes = 768ull << 20;
 
-// M23-1: FP16 KV Cache 压缩开关（PT10_GPU_KV_FP16=1 时直接以 __half 存本地 K/V，
+// M24-2: Paged KV Block Pool 开关与参数（PT10_PAGED_KV=1 自动启用 FP16 KV 池化，
+// 消除单槽连续 cap_pos 预留碎片，支持 8K-32K 超长上下文跨槽动态按块分配与回收）。
+inline bool parse_paged_kv_enabled() {
+  const char* e = std::getenv("PT10_PAGED_KV");
+  return e != nullptr && e[0] == '1' && e[1] == '\0';
+}
+
+inline std::uint32_t parse_paged_kv_block_size() {
+  const char* e = std::getenv("PT10_PAGED_KV_BLOCK");
+  std::uint32_t v = 64u;
+  if (e != nullptr && e[0] != '\0') {
+    const long parsed = std::strtol(e, nullptr, 10);
+    if (parsed >= 32 && parsed <= 256 && (parsed % 32) == 0) {
+      v = static_cast<std::uint32_t>(parsed);
+    }
+  }
+  return v;
+}
+
+inline std::size_t parse_paged_kv_budget_mb() {
+  const char* e = std::getenv("PT10_PAGED_KV_MB");
+  std::size_t v = 1024u;
+  if (e != nullptr && e[0] != '\0') {
+    const long parsed = std::strtol(e, nullptr, 10);
+    if (parsed >= 64 && parsed <= 12288) {
+      v = static_cast<std::size_t>(parsed);
+    }
+  }
+  return v;
+}
+
+// M23-1: FP16 KV Cache 压缩开关（PT10_GPU_KV_FP16=1 或 PT10_PAGED_KV=1 时直接以 __half 存本地 K/V，
 // 省去 FP32 keys/values 与 GQA 展开的 rep_keys/rep_values，TP4 下 FullAttn KV 显存降低 10x）。
 inline bool parse_gpu_kv_fp16_enabled() {
+  if (parse_paged_kv_enabled()) return true;
   const char* e = std::getenv("PT10_GPU_KV_FP16");
   return e != nullptr && e[0] == '1' && e[1] == '\0';
 }
@@ -1300,20 +1332,190 @@ __global__ void copy_kv_f32_to_f16_kernel(const float* __restrict__ k_src,
   }
 }
 
+__global__ void copy_kv_f32_to_f16_paged_kernel(const float* __restrict__ k_src,
+                                                const float* __restrict__ v_src,
+                                                __half* __restrict__ k_pool_layer,
+                                                __half* __restrict__ v_pool_layer,
+                                                const std::int32_t* __restrict__ block_table,
+                                                int block_size, std::uint32_t pos_base,
+                                                std::size_t ntok, std::size_t kv_local_dim) {
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + static_cast<std::size_t>(threadIdx.x);
+  const std::size_t total = ntok * kv_local_dim;
+  if (idx < total) {
+    const std::size_t t = idx / kv_local_dim;
+    const std::size_t d = idx - t * kv_local_dim;
+    const std::size_t pos = static_cast<std::size_t>(pos_base) + t;
+    const std::size_t bs = static_cast<std::size_t>(block_size);
+    const std::size_t blk = pos / bs;
+    const std::size_t off_in_blk = pos - blk * bs;
+    const std::size_t phys_pos = static_cast<std::size_t>(block_table[blk]) * bs + off_in_blk;
+    const std::size_t dst_off = phys_pos * kv_local_dim + d;
+    k_pool_layer[dst_off] = __float2half_rn(k_src[idx]);
+    v_pool_layer[dst_off] = __float2half_rn(v_src[idx]);
+  }
+}
+
+__global__ void copy_kv_f16_paged_to_contig_kernel(const __half* __restrict__ k_pool_layer,
+                                                   const __half* __restrict__ v_pool_layer,
+                                                   __half* __restrict__ k_dst,
+                                                   __half* __restrict__ v_dst,
+                                                   const std::int32_t* __restrict__ block_table,
+                                                   int block_size, std::size_t n_pos,
+                                                   std::size_t kv_local_dim) {
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + static_cast<std::size_t>(threadIdx.x);
+  const std::size_t total = n_pos * kv_local_dim;
+  if (idx < total) {
+    const std::size_t pos = idx / kv_local_dim;
+    const std::size_t d = idx - pos * kv_local_dim;
+    const std::size_t bs = static_cast<std::size_t>(block_size);
+    const std::size_t blk = pos / bs;
+    const std::size_t off_in_blk = pos - blk * bs;
+    const std::size_t phys_pos = static_cast<std::size_t>(block_table[blk]) * bs + off_in_blk;
+    const std::size_t src_off = phys_pos * kv_local_dim + d;
+    k_dst[idx] = k_pool_layer[src_off];
+    v_dst[idx] = v_pool_layer[src_off];
+  }
+}
+
+__global__ void copy_kv_f16_contig_to_paged_kernel(const __half* __restrict__ k_src,
+                                                   const __half* __restrict__ v_src,
+                                                   __half* __restrict__ k_pool_layer,
+                                                   __half* __restrict__ v_pool_layer,
+                                                   const std::int32_t* __restrict__ block_table,
+                                                   int block_size, std::size_t n_pos,
+                                                   std::size_t kv_local_dim) {
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + static_cast<std::size_t>(threadIdx.x);
+  const std::size_t total = n_pos * kv_local_dim;
+  if (idx < total) {
+    const std::size_t pos = idx / kv_local_dim;
+    const std::size_t d = idx - pos * kv_local_dim;
+    const std::size_t bs = static_cast<std::size_t>(block_size);
+    const std::size_t blk = pos / bs;
+    const std::size_t off_in_blk = pos - blk * bs;
+    const std::size_t phys_pos = static_cast<std::size_t>(block_table[blk]) * bs + off_in_blk;
+    const std::size_t dst_off = phys_pos * kv_local_dim + d;
+    k_pool_layer[dst_off] = k_src[idx];
+    v_pool_layer[dst_off] = v_src[idx];
+  }
+}
+
 __global__ void scatter_kv_f16_dpos_kernel(const float* __restrict__ k_cur,
                                            const float* __restrict__ v_cur,
                                            __half* __restrict__ kv_keys_f16,
                                            __half* __restrict__ kv_values_f16,
                                            const std::int32_t* __restrict__ d_pos,
-                                           int kv_local_dim) {
+                                           int kv_local_dim,
+                                           const std::int32_t* __restrict__ block_table = nullptr,
+                                           int block_size = 0) {
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx < kv_local_dim) {
+    const int p = *d_pos;
+    const std::size_t phys_pos =
+        (block_table != nullptr)
+            ? (static_cast<std::size_t>(block_table[p / block_size]) *
+                   static_cast<std::size_t>(block_size) +
+               static_cast<std::size_t>(p % block_size))
+            : static_cast<std::size_t>(p);
     const std::size_t off =
-        static_cast<std::size_t>(*d_pos) * static_cast<std::size_t>(kv_local_dim) +
-        static_cast<std::size_t>(idx);
+        phys_pos * static_cast<std::size_t>(kv_local_dim) + static_cast<std::size_t>(idx);
     kv_keys_f16[off] = __float2half_rn(k_cur[idx]);
     kv_values_f16[off] = __float2half_rn(v_cur[idx]);
   }
+}
+
+constexpr std::uint32_t kMaxPagedBlocks = 1024u;
+constexpr int kMaxPagedDevices = 16;
+
+struct TpPagedKvPool {
+  std::mutex mu;
+  int device = -1;
+  std::uint32_t n_layers = 0;
+  std::uint32_t n_full_layers = 0;
+  std::uint32_t kv_local_dim = 0;
+  std::uint32_t block_size = 0;
+  std::uint32_t num_blocks = 0;
+  std::vector<int> layer_to_full;
+  __half* k_pool = nullptr;
+  __half* v_pool = nullptr;
+  std::vector<std::int32_t> free_blocks;
+
+  std::size_t layer_stride_elems() const {
+    return static_cast<std::size_t>(num_blocks) * static_cast<std::size_t>(block_size) *
+           static_cast<std::size_t>(kv_local_dim);
+  }
+  __half* k_layer(std::uint32_t l) const {
+    return k_pool + static_cast<std::size_t>(layer_to_full[l]) * layer_stride_elems();
+  }
+  __half* v_layer(std::uint32_t l) const {
+    return v_pool + static_cast<std::size_t>(layer_to_full[l]) * layer_stride_elems();
+  }
+
+  bool ensure_init(int dev, const std::vector<bool>& layer_full, std::uint32_t kvd,
+                   std::uint32_t blk_sz, std::size_t budget_mb) {
+    std::lock_guard<std::mutex> lk(mu);
+    std::uint32_t nf = 0;
+    for (bool f : layer_full) {
+      if (f) ++nf;
+    }
+    if (dev < 0 || nf == 0 || kvd == 0 || blk_sz == 0) return false;
+    if (k_pool != nullptr && device == dev && n_layers == layer_full.size() &&
+        n_full_layers == nf && kv_local_dim == kvd && block_size == blk_sz) {
+      return true;
+    }
+    if (k_pool != nullptr) {
+      int cur = -1;
+      (void)cudaGetDevice(&cur);
+      if (device >= 0 && cur != device) (void)cudaSetDevice(device);
+      cudaFree(k_pool);
+      cudaFree(v_pool);
+      if (cur >= 0 && cur != device) (void)cudaSetDevice(cur);
+      k_pool = nullptr;
+      v_pool = nullptr;
+      free_blocks.clear();
+      num_blocks = 0;
+    }
+    const std::size_t bytes_per_block = static_cast<std::size_t>(nf) * blk_sz * kvd * 2u * sizeof(__half);
+    const std::size_t budget_bytes = budget_mb << 20;
+    const std::size_t nb = budget_bytes / bytes_per_block;
+    if (nb == 0) return false;
+    int cur = -1;
+    (void)cudaGetDevice(&cur);
+    if (cur != dev) ck(cudaSetDevice(dev), "paged_kv setDevice");
+    const std::size_t half_bytes =
+        static_cast<std::size_t>(nf) * nb * blk_sz * kvd * sizeof(__half);
+    ck(cudaMalloc(reinterpret_cast<void**>(&k_pool), half_bytes), "paged_kv k_pool");
+    ck(cudaMalloc(reinterpret_cast<void**>(&v_pool), half_bytes), "paged_kv v_pool");
+    if (cur >= 0 && cur != dev) (void)cudaSetDevice(cur);
+    device = dev;
+    n_layers = static_cast<std::uint32_t>(layer_full.size());
+    n_full_layers = nf;
+    kv_local_dim = kvd;
+    block_size = blk_sz;
+    num_blocks = static_cast<std::uint32_t>(nb);
+    layer_to_full.assign(n_layers, -1);
+    int fi = 0;
+    for (std::uint32_t l = 0; l < n_layers; ++l) {
+      if (layer_full[l]) layer_to_full[l] = fi++;
+    }
+    free_blocks.resize(nb);
+    for (std::size_t i = 0; i < nb; ++i) {
+      free_blocks[i] = static_cast<std::int32_t>(nb - 1u - i);
+    }
+    return true;
+  }
+};
+
+inline TpPagedKvPool& tp_paged_kv_pool(int dev) {
+  static TpPagedKvPool* pools[kMaxPagedDevices] = {};
+  if (dev < 0 || dev >= kMaxPagedDevices) {
+    throw Error(Error::Code::InvalidArgument, "tp_paged_kv_pool: device out of range",
+                std::to_string(dev));
+  }
+  if (pools[dev] == nullptr) pools[dev] = new TpPagedKvPool();
+  return *pools[dev];
 }
 
 struct TpStateLayerDev {
@@ -1342,6 +1544,10 @@ struct TpStateCache {
   std::uint32_t ssm_n = 0;
   bool indexer = false;
   bool kv_fp16 = false;        ///< M23-1: FullAttn KV 以 __half 紧凑存储
+  bool kv_paged = false;       ///< M24-2: FullAttn KV 由全局 TpPagedKvPool 按块分配
+  std::uint32_t page_block_size = 0;
+  std::vector<std::int32_t> h_block_table;
+  std::int32_t* d_block_table = nullptr;  ///< [kMaxPagedBlocks] 固定设备端块表（不随扩容重分配）
   bool plan_known = false;     ///< 至少一个 full 层已登记布局
   std::uint32_t plan_heads_local = 0;
   std::uint32_t plan_kv_heads_local = 0;
@@ -1379,12 +1585,70 @@ inline TpStateCache& tp_state_cache() {
   return tp_state_cache_for(active_tp_slot_ref());
 }
 
+inline void tp_paged_kv_release_blocks(TpStateCache& c) {
+  if (!c.kv_paged || c.h_block_table.empty() || c.device < 0 || c.device >= kMaxPagedDevices) {
+    c.h_block_table.clear();
+    if (c.kv_paged) c.cap_pos = 0;
+    return;
+  }
+  TpPagedKvPool& pool = tp_paged_kv_pool(c.device);
+  {
+    std::lock_guard<std::mutex> lk(pool.mu);
+    for (std::int32_t bid : c.h_block_table) {
+      pool.free_blocks.push_back(bid);
+    }
+  }
+  c.h_block_table.clear();
+  c.cap_pos = 0;
+}
+
+inline bool tp_paged_kv_ensure_blocks(TpStateCache& c, std::uint32_t need_pos, int dev) {
+  if (!c.kv_paged || c.page_block_size == 0) return false;
+  const std::uint32_t blk_sz = c.page_block_size;
+  const std::uint32_t need_blocks =
+      (need_pos == 0u) ? 1u : ((need_pos + blk_sz - 1u) / blk_sz);
+  if (need_blocks > kMaxPagedBlocks) {
+    throw Error(Error::Code::InvalidArgument, "tp_paged_kv_ensure_blocks: context exceeds kMaxPagedBlocks",
+                std::to_string(need_pos));
+  }
+  if (c.d_block_table == nullptr) {
+    ck(cudaMalloc(reinterpret_cast<void**>(&c.d_block_table),
+                  static_cast<std::size_t>(kMaxPagedBlocks) * sizeof(std::int32_t)),
+       "paged_kv d_block_table");
+    ++c.alloc_gen;
+  }
+  const std::size_t old_n = c.h_block_table.size();
+  if (old_n >= need_blocks) {
+    c.cap_pos = static_cast<std::uint32_t>(old_n) * blk_sz;
+    return true;
+  }
+  const std::size_t add = static_cast<std::size_t>(need_blocks) - old_n;
+  TpPagedKvPool& pool = tp_paged_kv_pool(dev);
+  {
+    std::lock_guard<std::mutex> lk(pool.mu);
+    if (pool.free_blocks.size() < add) return false;
+    c.h_block_table.reserve(need_blocks);
+    for (std::size_t i = 0; i < add; ++i) {
+      c.h_block_table.push_back(pool.free_blocks.back());
+      pool.free_blocks.pop_back();
+    }
+  }
+  ck(cudaMemcpyAsync(c.d_block_table + old_n, c.h_block_table.data() + old_n,
+                     add * sizeof(std::int32_t), cudaMemcpyHostToDevice, 0),
+     "paged_kv update d_block_table");
+  c.cap_pos = static_cast<std::uint32_t>(c.h_block_table.size()) * blk_sz;
+  return true;
+}
+
 inline void tp_state_cache_free_buffers(TpStateCache& c, int cur_dev) {
   const int old = c.device;
   bool switched = false;
   if (old >= 0 && cur_dev >= 0 && old != cur_dev) {
     cudaSetDevice(old);
     switched = true;
+  }
+  if (c.kv_paged) {
+    tp_paged_kv_release_blocks(c);
   }
   for (auto& l : c.layers) {
     if (l.conv != nullptr) cudaFree(l.conv);
@@ -1393,9 +1657,15 @@ inline void tp_state_cache_free_buffers(TpStateCache& c, int cur_dev) {
     if (l.values != nullptr) cudaFree(l.values);
     if (l.rep_keys != nullptr) cudaFree(l.rep_keys);
     if (l.rep_values != nullptr) cudaFree(l.rep_values);
-    if (l.keys_f16 != nullptr) cudaFree(l.keys_f16);
-    if (l.values_f16 != nullptr) cudaFree(l.values_f16);
+    if (!c.kv_paged) {
+      if (l.keys_f16 != nullptr) cudaFree(l.keys_f16);
+      if (l.values_f16 != nullptr) cudaFree(l.values_f16);
+    }
     if (l.indexer != nullptr) cudaFree(l.indexer);
+  }
+  if (c.d_block_table != nullptr) {
+    cudaFree(c.d_block_table);
+    c.d_block_table = nullptr;
   }
   if (switched) cudaSetDevice(cur_dev);
   c.layers.clear();
@@ -1405,6 +1675,8 @@ inline void tp_state_cache_free_buffers(TpStateCache& c, int cur_dev) {
   c.sh_values.clear();
   c.sh_idx.clear();
   c.layer_full.clear();
+  c.kv_paged = false;
+  c.page_block_size = 0;
   c.device_bytes = 0;
   c.cap_pos = 0;
   c.valid = false;
@@ -1735,8 +2007,10 @@ struct FullW {
   float* kv_values = nullptr;  ///< [max_pos, kv_local_dim]
   float* rep_keys = nullptr;     ///< [max_pos, heads_local, head_dim]
   float* rep_values = nullptr;   ///< [max_pos, heads_local, head_dim]
-  __half* kv_keys_f16 = nullptr;   ///< [max_pos, kv_local_dim] (M23-1)
-  __half* kv_values_f16 = nullptr; ///< [max_pos, kv_local_dim] (M23-1)
+  __half* kv_keys_f16 = nullptr;   ///< [max_pos, kv_local_dim] 或 paged pool 基址 (M23-1/M24-2)
+  __half* kv_values_f16 = nullptr; ///< [max_pos, kv_local_dim] 或 paged pool 基址 (M23-1/M24-2)
+  const std::int32_t* kv_block_table = nullptr;  ///< M24-2: Paged KV 设备端块表
+  std::uint32_t kv_block_size = 0;               ///< M24-2: Paged KV 块大小（32 的倍数）
   float* k_cur = nullptr;        ///< [kv_local_dim] (M15 d_pos graph scratch)
   float* v_cur = nullptr;      ///< [kv_local_dim] (M15 d_pos graph scratch)
   float* ik_cur = nullptr;     ///< [idx_dim] (M15 d_pos graph scratch)
@@ -2493,6 +2767,14 @@ class TpFastForward {
                                   std::vector<GpuModelState>& slot_states,
                                   std::vector<std::unique_ptr<GpuPleRuntime>>& ples, bool ple_env,
                                   std::vector<int>* out_tokens);
+  bool try_run_mtp_batch_graph(const std::vector<int>& slot_ids,
+                               const std::vector<std::uint32_t>& positions, std::uint32_t n_verify,
+                               const std::vector<std::uint32_t>& next_k_draft,
+                               std::vector<GpuModelState>& slot_states,
+                               std::vector<std::unique_ptr<GpuPleRuntime>>& ples, bool ple_env,
+                               std::vector<std::vector<int>>* out_tokens,
+                               std::vector<std::vector<int>>* out_next_drafts,
+                               std::vector<std::uint32_t>* out_accepted);
   void init_embedding();
   void init_embedding_decode(void* row_raw, float* partial, float* dst_stack, int token_idx = 0);
   void run_layer(std::uint32_t l);
@@ -4498,11 +4780,19 @@ void TpFastForward::state_cache_prepare(std::uint32_t max_pos, int dev,
       (layout.kv_heads_local == 1 ||
        (layout.gqa > 0 && (layout.q_head_base % layout.gqa) == 0 &&
         (layout.q_head_base / layout.gqa) == layout.kv_head_base));
+  const std::uint32_t paged_blk_sz = parse_paged_kv_block_size();
+  const bool want_kv_paged = want_kv_fp16 && parse_paged_kv_enabled() && dev >= 0 &&
+                             dev < kMaxPagedDevices && !g_.indexer &&
+                             tp_paged_kv_pool(dev).ensure_init(dev, g_.layer_full, kv_local_dim,
+                                                               paged_blk_sz,
+                                                               parse_paged_kv_budget_mb());
   auto bytes_at = [&](std::uint32_t cap) -> std::size_t {
     std::size_t b = 0;
     for (std::uint32_t l = 0; l < g_.n_layers; ++l) {
       if (g_.layer_full[l]) {
-        if (want_kv_fp16) {
+        if (want_kv_paged) {
+          // Paged KV 块由全局 TpPagedKvPool 统一承载，不计入单槽连续分配预算
+        } else if (want_kv_fp16) {
           b += static_cast<std::size_t>(cap) * kv_local_dim * 2 * sizeof(__half);
         } else {
           b += static_cast<std::size_t>(cap) * kv_local_dim * 2 * sizeof(float);
@@ -4528,6 +4818,8 @@ void TpFastForward::state_cache_prepare(std::uint32_t max_pos, int dev,
                     sc.kv_local_dim == kv_local_dim && sc.rep_dim == rep_dim &&
                     sc.idx_dim == idx_dim && sc.conv_n == conv_n && sc.ssm_n == ssm_n &&
                     sc.indexer == g_.indexer && sc.kv_fp16 == want_kv_fp16 &&
+                    sc.kv_paged == want_kv_paged &&
+                    (!want_kv_paged || sc.page_block_size == paged_blk_sz) &&
                     sc.layers.size() == g_.n_layers &&
                     sc.layer_full.size() == g_.n_layers &&
                     sc.sh_conv.size() == g_.n_layers && sc.sh_ssm.size() == g_.n_layers &&
@@ -4556,6 +4848,8 @@ void TpFastForward::state_cache_prepare(std::uint32_t max_pos, int dev,
     sc.ssm_n = ssm_n;
     sc.indexer = g_.indexer;
     sc.kv_fp16 = want_kv_fp16;
+    sc.kv_paged = want_kv_paged;
+    sc.page_block_size = want_kv_paged ? paged_blk_sz : 0u;
     sc.layer_full = g_.layer_full;
     sc.plan_known = layout.valid;
     sc.plan_heads_local = layout.heads_local;
@@ -4630,7 +4924,35 @@ void TpFastForward::state_cache_prepare(std::uint32_t max_pos, int dev,
   }
   if (hit) sc.cached_position = pos_base_;
 
-  if (max_pos > sc.cap_pos) {
+  if (sc.kv_paged) {
+    // 新请求复用该槽位时（!hit）立即归还旧请求占用的物理块到共享池，彻底消除单槽碎片
+    if (!hit) {
+      tp_paged_kv_release_blocks(sc);
+    }
+    TpPagedKvPool& pool = tp_paged_kv_pool(dev);
+    for (std::uint32_t l = 0; l < g_.n_layers; ++l) {
+      TpStateLayerDev& sl = sc.layers[l];
+      if (g_.layer_full[l]) {
+        sl.keys_f16 = pool.k_layer(l);
+        sl.values_f16 = pool.v_layer(l);
+      } else if (sl.conv == nullptr) {
+        ck(cudaMalloc(reinterpret_cast<void**>(&sl.conv),
+                      static_cast<std::size_t>(conv_n) * sizeof(float)),
+           "tp state cache conv_hist");
+        ck(cudaMalloc(reinterpret_cast<void**>(&sl.ssm),
+                      static_cast<std::size_t>(ssm_n) * sizeof(float)),
+           "tp state cache ssm");
+      }
+    }
+    if (max_pos > sc.cap_pos || sc.d_block_table == nullptr) {
+      if (!tp_paged_kv_ensure_blocks(sc, max_pos, dev)) {
+        throw Error(Error::Code::InvalidArgument,
+                    "tp_paged_kv_pool: out of physical KV blocks (increase PT10_PAGED_KV_MB)",
+                    "need_pos=" + std::to_string(max_pos));
+      }
+    }
+    sc.device_bytes = bytes_at(sc.cap_pos);
+  } else if (max_pos > sc.cap_pos) {
     std::uint32_t new_cap = sc.cap_pos > 0 ? sc.cap_pos + sc.cap_pos / 2 + 256u
                                            : std::max<std::uint32_t>(max_pos + 256u, 256u);
     if (new_cap < max_pos) new_cap = max_pos;
@@ -4857,6 +5179,8 @@ void TpFastForward::prepare_state(std::uint32_t l, bool full) {
       w.rep_values = slot.rep_values;
       w.kv_keys_f16 = slot.keys_f16;
       w.kv_values_f16 = slot.values_f16;
+      w.kv_block_table = scp->kv_paged ? scp->d_block_table : nullptr;
+      w.kv_block_size = scp->kv_paged ? scp->page_block_size : 0u;
       sd_.indexer_keys = g_.indexer ? slot.indexer : nullptr;
     } else {
       const std::size_t kv_elems = static_cast<std::size_t>(w.kv_heads_local) * g_.head_dim;
@@ -4867,6 +5191,8 @@ void TpFastForward::prepare_state(std::uint32_t l, bool full) {
       w.rep_values = lalloc(static_cast<std::size_t>(max_pos_) * rep_elems, "tp_rep_values");
       w.kv_keys_f16 = nullptr;
       w.kv_values_f16 = nullptr;
+      w.kv_block_table = nullptr;
+      w.kv_block_size = 0u;
       sd_.indexer_keys =
           g_.indexer
               ? lalloc(static_cast<std::size_t>(max_pos_) * g_.idx_dim, "tp_indexer_keys")
@@ -4887,8 +5213,14 @@ void TpFastForward::prepare_state(std::uint32_t l, bool full) {
           h2d(tmp_k, fs.keys.data(), n * sizeof(float), "tp kv keys H2D f16");
           h2d(tmp_v, fs.values.data(), n * sizeof(float), "tp kv values H2D f16");
           const unsigned int blks = static_cast<unsigned int>((n + 255u) / 256u);
-          copy_kv_f32_to_f16_kernel<<<blks, 256, 0, nullptr>>>(tmp_k, tmp_v, w.kv_keys_f16,
-                                                               w.kv_values_f16, n);
+          if (w.kv_block_table != nullptr) {
+            copy_kv_f32_to_f16_paged_kernel<<<blks, 256, 0, nullptr>>>(
+                tmp_k, tmp_v, w.kv_keys_f16, w.kv_values_f16, w.kv_block_table,
+                static_cast<int>(w.kv_block_size), 0u, pos_base_, w.kv_local_dim);
+          } else {
+            copy_kv_f32_to_f16_kernel<<<blks, 256, 0, nullptr>>>(tmp_k, tmp_v, w.kv_keys_f16,
+                                                                 w.kv_values_f16, n);
+          }
           ck(cudaGetLastError(), "tp kv f32->f16 upload");
         } else {
           h2d(w.kv_keys, fs.keys.data(), n * sizeof(float), "tp kv keys H2D");
@@ -5124,9 +5456,15 @@ void TpFastForward::full_attn_step(std::uint32_t pos, const float* xn, float* ou
   gemv_dev(w.attn_v, xn, v_slot);
   if (kv16) {
     const unsigned int blks = static_cast<unsigned int>((w.kv_local_dim + 255u) / 256u);
-    copy_kv_f32_to_f16_kernel<<<blks, 256, 0, nullptr>>>(
-        k_slot, v_slot, w.kv_keys_f16 + static_cast<std::size_t>(pos) * w.kv_local_dim,
-        w.kv_values_f16 + static_cast<std::size_t>(pos) * w.kv_local_dim, w.kv_local_dim);
+    if (w.kv_block_table != nullptr) {
+      copy_kv_f32_to_f16_paged_kernel<<<blks, 256, 0, nullptr>>>(
+          k_slot, v_slot, w.kv_keys_f16, w.kv_values_f16, w.kv_block_table,
+          static_cast<int>(w.kv_block_size), pos, 1u, w.kv_local_dim);
+    } else {
+      copy_kv_f32_to_f16_kernel<<<blks, 256, 0, nullptr>>>(
+          k_slot, v_slot, w.kv_keys_f16 + static_cast<std::size_t>(pos) * w.kv_local_dim,
+          w.kv_values_f16 + static_cast<std::size_t>(pos) * w.kv_local_dim, w.kv_local_dim);
+    }
     ck(cudaGetLastError(), "tp full_step kv f16 store");
   }
 
@@ -5171,7 +5509,8 @@ void TpFastForward::full_attn_step(std::uint32_t pos, const float* xn, float* ou
   if (kv16) {
     kernels::gpu_full_attn_kv_f16(w.q_buf, w.kv_keys_f16, w.kv_values_f16, n_pos, w.heads_local,
                                   w.kv_heads_local, hd, w.attn_out, w.gate_buf, w.y, dmask,
-                                  nullptr, w.gqa, w.q_head_base, w.kv_head_base);
+                                  nullptr, w.gqa, w.q_head_base, w.kv_head_base, w.kv_block_table,
+                                  w.kv_block_size);
   } else {
     // 把本 token 的本地 KV 按 GQA 映射展开到本地 q-head 视图（历史位置已在 prepare/前步展开）。
     launch_expand_kv(w, pos, 1);
@@ -5204,7 +5543,7 @@ void TpFastForward::full_attn_step_dpos(const float* xn, float* out) {
     const unsigned int blocks = static_cast<unsigned int>((w.kv_local_dim + 255u) / 256u);
     scatter_kv_f16_dpos_kernel<<<blocks, 256, 0, stream_>>>(
         w.k_cur, w.v_cur, w.kv_keys_f16, w.kv_values_f16, d_pos_,
-        static_cast<int>(w.kv_local_dim));
+        static_cast<int>(w.kv_local_dim), w.kv_block_table, static_cast<int>(w.kv_block_size));
     ck(cudaGetLastError(), "tp scatter_kv_f16_dpos launch");
   } else {
     const std::uint64_t rep_dim = static_cast<std::uint64_t>(w.heads_local) * hd;
@@ -5257,7 +5596,8 @@ void TpFastForward::full_attn_step_dpos(const float* xn, float* out) {
   if (w.kv_keys_f16 != nullptr) {
     kernels::gpu_full_attn_kv_f16_dpos(w.q_buf, w.kv_keys_f16, w.kv_values_f16, d_pos_,
                                        w.heads_local, w.kv_heads_local, hd, w.attn_out, w.gate_buf,
-                                       w.y, dmask, stream_, w.gqa, w.q_head_base, w.kv_head_base);
+                                       w.y, dmask, stream_, w.gqa, w.q_head_base, w.kv_head_base,
+                                       w.kv_block_table, w.kv_block_size);
   } else {
     kernels::gpu_full_attn_dpos(w.q_buf, w.rep_keys, w.rep_values, d_pos_, w.heads_local,
                                 w.heads_local, hd, w.attn_out, w.gate_buf, w.y, dmask,
@@ -5338,7 +5678,8 @@ void TpFastForward::full_attn_batch_step_dpos(const float* Xb, float* out_b) {
       const unsigned int kf_blocks =
           static_cast<unsigned int>((w.kv_local_dim + threads - 1) / threads);
       scatter_kv_f16_dpos_kernel<<<kf_blocks, threads, 0, stream_>>>(
-          k_t, v_t, w.kv_keys_f16, w.kv_values_f16, dpos_t, static_cast<int>(w.kv_local_dim));
+          k_t, v_t, w.kv_keys_f16, w.kv_values_f16, dpos_t, static_cast<int>(w.kv_local_dim),
+          w.kv_block_table, static_cast<int>(w.kv_block_size));
       ck(cudaGetLastError(), "tp fullg scatter_kv_f16_dpos");
     } else {
       scatter_expand_kv_dpos_kernel<<<kv_blocks, threads, 0, stream_>>>(
@@ -5381,7 +5722,8 @@ void TpFastForward::full_attn_batch_step_dpos(const float* Xb, float* out_b) {
       if (w.kv_keys_f16 != nullptr) {
         kernels::gpu_full_attn_kv_f16_dpos(q_t, w.kv_keys_f16, w.kv_values_f16, dpos_t, heads,
                                            kv_heads, hd, w.attn_out, g_t, y_t, dmask, stream_,
-                                           w.gqa, w.q_head_base, w.kv_head_base);
+                                           w.gqa, w.q_head_base, w.kv_head_base, w.kv_block_table,
+                                           w.kv_block_size);
       } else {
         kernels::gpu_full_attn_dpos(q_t, w.rep_keys, w.rep_values, dpos_t, heads, heads, hd,
                                     w.attn_out, g_t, y_t, dmask, graph_attn_fast_, stream_);
@@ -5394,7 +5736,7 @@ void TpFastForward::full_attn_batch_step_dpos(const float* Xb, float* out_b) {
           q_buf, qdim, w.kv_keys_f16, w.kv_values_f16, kv_stride,
           static_cast<std::int64_t>(heads), static_cast<std::int64_t>(kv_heads),
           static_cast<std::int64_t>(hd), gate_buf, qdim, y_b, qdim, ntok, d_pos_, stream_, w.gqa,
-          w.q_head_base, w.kv_head_base);
+          w.q_head_base, w.kv_head_base, w.kv_block_table, w.kv_block_size);
     } else {
       kernels::gpu_full_attn_batch_dense_dpos(q_buf, qdim, w.rep_keys, w.rep_values,
                                               static_cast<std::int64_t>(rep_dim),
@@ -5471,10 +5813,16 @@ void TpFastForward::full_attn_batch_step(const float* Xb, float* out_b) {
   if (kv16) {
     const std::size_t n_kv = ntok_ * w.kv_local_dim;
     const unsigned int blks = static_cast<unsigned int>((n_kv + 255u) / 256u);
-    copy_kv_f32_to_f16_kernel<<<blks, 256, 0, nullptr>>>(
-        keys_base, values_base,
-        w.kv_keys_f16 + static_cast<std::size_t>(pos_base_) * w.kv_local_dim,
-        w.kv_values_f16 + static_cast<std::size_t>(pos_base_) * w.kv_local_dim, n_kv);
+    if (w.kv_block_table != nullptr) {
+      copy_kv_f32_to_f16_paged_kernel<<<blks, 256, 0, nullptr>>>(
+          keys_base, values_base, w.kv_keys_f16, w.kv_values_f16, w.kv_block_table,
+          static_cast<int>(w.kv_block_size), pos_base_, ntok_, w.kv_local_dim);
+    } else {
+      copy_kv_f32_to_f16_kernel<<<blks, 256, 0, nullptr>>>(
+          keys_base, values_base,
+          w.kv_keys_f16 + static_cast<std::size_t>(pos_base_) * w.kv_local_dim,
+          w.kv_values_f16 + static_cast<std::size_t>(pos_base_) * w.kv_local_dim, n_kv);
+    }
     ck(cudaGetLastError(), "tp fullb kv f16 store");
   }
   if (g_.indexer) {
@@ -5521,7 +5869,7 @@ void TpFastForward::full_attn_batch_step(const float* Xb, float* out_b) {
           static_cast<long long>(hd), gate_buf + static_cast<std::size_t>(batch_lo) * qdim, qdim,
           y_b + static_cast<std::size_t>(batch_lo) * qdim, qdim, batch_hi - batch_lo,
           static_cast<std::uint32_t>(pos_base_ll + batch_lo), nullptr, w.gqa, w.q_head_base,
-          w.kv_head_base);
+          w.kv_head_base, w.kv_block_table, w.kv_block_size);
     } else {
       kernels::gpu_full_attn_batch_dense(
           q_buf + static_cast<std::size_t>(batch_lo) * qdim, qdim, w.rep_keys, w.rep_values,
@@ -5555,7 +5903,8 @@ void TpFastForward::full_attn_batch_step(const float* Xb, float* out_b) {
     if (kv16) {
       kernels::gpu_full_attn_kv_f16(q_row, w.kv_keys_f16, w.kv_values_f16, n_pos, heads, kv_heads,
                                     hd, w.attn_out, gate_row, y_row, dmask, nullptr, w.gqa,
-                                    w.q_head_base, w.kv_head_base);
+                                    w.q_head_base, w.kv_head_base, w.kv_block_table,
+                                    w.kv_block_size);
     } else {
       kernels::gpu_full_attn(q_row, w.rep_keys, w.rep_values, n_pos, heads, heads, hd,
                              w.attn_out, gate_row, y_row, dmask, nullptr);
@@ -5803,9 +6152,9 @@ void TpFastForward::moe_batch_step(const float* Xb, float* out_b) {
                                static_cast<std::int64_t>(md.topk_group), md.renormalize, d_sel,
                                d_selw, stream_);
 
-  // M16-2：小批次（ntok <= 8，如 MTP verify）启用设备端路由零同步批量 MoE：
+  // M16-2 / M24-1：小批次（ntok <= 16，覆盖 MTP verify 与 B=4 K=1/2/3）启用设备端路由零同步批量 MoE：
   // 0 次每层 D2H/CPU 分组/H2D 同步 + 批量 shared expert + 单次 allreduce_batch。
-  if (dev_route_ && ntok_ <= 8 && dr_prod_ != nullptr && dr_err_ != nullptr) {
+  if (dev_route_ && ntok_ <= 16 && dr_prod_ != nullptr && dr_err_ != nullptr) {
     TpDevRouteRuntime& dr = tp_devroute_runtime();
     float* sh_b = nullptr;
     float* sgate_b = nullptr;
@@ -9448,6 +9797,179 @@ inline TpBatchDecodeGraphCache& tp_batch_decode_graph_cache() {
   return *c;
 }
 
+inline bool parse_cb_batch_mtp_graph_enabled() {
+  if (!parse_cb_batch_graph_enabled()) return false;
+  if (const char* e = std::getenv("PT10_CB_BATCH_MTP_GRAPH");
+      e != nullptr && e[0] == '0' && e[1] == '\0') {
+    return false;
+  }
+  return true;
+}
+
+static constexpr std::size_t kMaxMtpBatchGraphTokens = 64;
+
+struct TpMtpBatchGraphKey {
+  int device = -1;
+  std::uint64_t geom_hash = 0;
+  std::uintptr_t weight_table = 0;
+  std::uintptr_t rt_ptr = 0;
+  std::size_t weight_evictions = 0;
+  std::size_t expert_evictions = 0;
+  std::uint32_t B = 0;
+  std::uint32_t n_verify = 0;
+  int slot_ids[kMaxTpSlots] = {};
+  std::uint64_t alloc_gen[kMaxTpSlots] = {};
+  std::uint32_t cap_pos[kMaxTpSlots] = {};
+  std::uint64_t snap_ptr_sig[kMaxTpSlots] = {};
+  std::uint64_t attn_fast_mask = 0;
+  std::uint64_t qsa_active_mask = 0;
+  bool ple_on = false;
+  bool gdn_shard = false;
+  bool hc_q8_direct = false;
+  bool kv_fp16 = false;
+
+  bool operator==(const TpMtpBatchGraphKey& o) const noexcept {
+    if (device != o.device || geom_hash != o.geom_hash || weight_table != o.weight_table ||
+        rt_ptr != o.rt_ptr || weight_evictions != o.weight_evictions ||
+        expert_evictions != o.expert_evictions || B != o.B || n_verify != o.n_verify ||
+        attn_fast_mask != o.attn_fast_mask || qsa_active_mask != o.qsa_active_mask ||
+        ple_on != o.ple_on || gdn_shard != o.gdn_shard || hc_q8_direct != o.hc_q8_direct ||
+        kv_fp16 != o.kv_fp16) {
+      return false;
+    }
+    for (std::uint32_t b = 0; b < B; ++b) {
+      if (slot_ids[b] != o.slot_ids[b] || alloc_gen[b] != o.alloc_gen[b] ||
+          cap_pos[b] != o.cap_pos[b] || snap_ptr_sig[b] != o.snap_ptr_sig[b]) {
+        return false;
+      }
+    }
+    return true;
+  }
+};
+
+struct TpMtpBatchGraphEntry {
+  bool valid = false;
+  TpMtpBatchGraphKey key;
+  int device = -1;
+  cudaStream_t stream = nullptr;
+  cudaEvent_t ev_to_ple = nullptr;
+  cudaEvent_t ev_from_ple = nullptr;
+  DevPool ppool;
+  DevPool lpool;
+  std::int32_t* d_positions = nullptr;
+  std::int32_t* h_positions = nullptr;
+  float* d_stacks[kMaxMtpBatchGraphTokens] = {};
+  float** d_stacks_dev = nullptr;
+  void* d_emb_row_raw = nullptr;
+  float* d_emb_partial = nullptr;
+  std::int32_t* d_dr_err = nullptr;
+  std::int32_t* h_err = nullptr;
+  float* h_pairs = nullptr;
+  std::size_t h_pairs_cap = 0;
+  std::vector<std::uint32_t> ple_layers;
+  std::vector<cudaGraphExec_t> seg_execs;
+  std::uint64_t hits = 0;
+  std::uint64_t captures = 0;
+  std::uint64_t last_used = 0;
+
+  void clear_execs() {
+    for (cudaGraphExec_t& e : seg_execs) {
+      if (e != nullptr) {
+        cudaGraphExecDestroy(e);
+        e = nullptr;
+      }
+    }
+    seg_execs.clear();
+    ple_layers.clear();
+    valid = false;
+  }
+
+  void ensure_device(int dev) {
+    if (device == dev && stream != nullptr) return;
+    clear_execs();
+    ppool.release();
+    lpool.release();
+    if (ev_to_ple != nullptr) {
+      cudaEventDestroy(ev_to_ple);
+      ev_to_ple = nullptr;
+    }
+    if (ev_from_ple != nullptr) {
+      cudaEventDestroy(ev_from_ple);
+      ev_from_ple = nullptr;
+    }
+    if (stream != nullptr) {
+      cudaStreamDestroy(stream);
+      stream = nullptr;
+    }
+    if (h_positions != nullptr) {
+      cudaFreeHost(h_positions);
+      h_positions = nullptr;
+    }
+    if (h_err != nullptr) {
+      cudaFreeHost(h_err);
+      h_err = nullptr;
+    }
+    if (h_pairs != nullptr) {
+      cudaFreeHost(h_pairs);
+      h_pairs = nullptr;
+      h_pairs_cap = 0;
+    }
+    ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "cb mtp graph stream");
+    ck(cudaEventCreateWithFlags(&ev_to_ple, cudaEventDisableTiming), "cb mtp graph ev_to_ple");
+    ck(cudaEventCreateWithFlags(&ev_from_ple, cudaEventDisableTiming),
+       "cb mtp graph ev_from_ple");
+    ck(cudaMallocHost(&h_positions, kMaxMtpBatchGraphTokens * sizeof(std::int32_t)),
+       "cb mtp graph h_pos");
+    ck(cudaMallocHost(&h_err, sizeof(std::int32_t)), "cb mtp graph h_err");
+    device = dev;
+  }
+
+  void ensure_h_pairs(std::size_t n) {
+    if (n <= h_pairs_cap && h_pairs != nullptr) return;
+    if (h_pairs != nullptr) {
+      cudaFreeHost(h_pairs);
+      h_pairs = nullptr;
+      h_pairs_cap = 0;
+    }
+    ck(cudaMallocHost(&h_pairs, n * sizeof(float)), "cb mtp graph h_pairs");
+    h_pairs_cap = n;
+  }
+};
+
+struct TpMtpBatchGraphCache {
+  static constexpr std::size_t kMaxEntries = 4;
+  TpMtpBatchGraphEntry entries[kMaxEntries];
+  std::uint64_t use_clock = 0;
+
+  TpMtpBatchGraphEntry& find_or_evict(const TpMtpBatchGraphKey& want, bool* hit) {
+    for (std::size_t i = 0; i < kMaxEntries; ++i) {
+      if (entries[i].valid && entries[i].key == want) {
+        entries[i].last_used = ++use_clock;
+        *hit = true;
+        return entries[i];
+      }
+    }
+    *hit = false;
+    std::size_t victim = 0;
+    for (std::size_t i = 0; i < kMaxEntries; ++i) {
+      if (!entries[i].valid) {
+        victim = i;
+        break;
+      }
+      if (entries[i].last_used < entries[victim].last_used) {
+        victim = i;
+      }
+    }
+    entries[victim].last_used = ++use_clock;
+    return entries[victim];
+  }
+};
+
+inline TpMtpBatchGraphCache& tp_mtp_batch_graph_cache() {
+  static TpMtpBatchGraphCache* c = new TpMtpBatchGraphCache();
+  return *c;
+}
+
 }  // namespace
 
 bool TpFastForward::try_run_decode_batch_graph(
@@ -9814,7 +10336,10 @@ bool TpFastForward::try_run_decode_batch_graph(
             const unsigned int kv_blocks = static_cast<unsigned int>((total_kv + 255u) / 256u);
 
             for (std::size_t b = 0; b < B; ++b) {
-              const TpStateLayerDev& slot = tp_state_cache_for(slot_ids[b]).layers[l];
+              const TpStateCache& sc_b = tp_state_cache_for(slot_ids[b]);
+              const TpStateLayerDev& slot = sc_b.layers[l];
+              const std::int32_t* bt_b = sc_b.kv_paged ? sc_b.d_block_table : nullptr;
+              const std::uint32_t bs_b = sc_b.kv_paged ? sc_b.page_block_size : 0u;
               const std::int32_t* d_pos_b = ge.d_positions + b;
               float* kb_row = k_b + b * static_cast<std::size_t>(kv_stride);
               float* vb_row = v_b + b * static_cast<std::size_t>(kv_stride);
@@ -9831,7 +10356,7 @@ bool TpFastForward::try_run_decode_batch_graph(
                     static_cast<unsigned int>((w.kv_local_dim + 255u) / 256u);
                 scatter_kv_f16_dpos_kernel<<<kf_blocks, 256, 0, stream_>>>(
                     kb_row, vb_row, slot.keys_f16, slot.values_f16, d_pos_b,
-                    static_cast<int>(w.kv_local_dim));
+                    static_cast<int>(w.kv_local_dim), bt_b, static_cast<int>(bs_b));
                 ck(cudaGetLastError(), "cb_g scatter_kv_f16_dpos");
               } else {
                 scatter_expand_kv_dpos_kernel<<<kv_blocks, 256, 0, stream_>>>(
@@ -9875,7 +10400,7 @@ bool TpFastForward::try_run_decode_batch_graph(
                 kernels::gpu_full_attn_kv_f16_dpos(qb_row, slot.keys_f16, slot.values_f16, d_pos_b,
                                                    heads, kv_heads, hd, w.attn_out, gb_row, yb_row,
                                                    dmask, stream_, w.gqa, w.q_head_base,
-                                                   w.kv_head_base);
+                                                   w.kv_head_base, bt_b, bs_b);
               } else {
                 kernels::gpu_full_attn_dpos(qb_row, slot.rep_keys, slot.rep_values, d_pos_b, heads,
                                             heads, hd, w.attn_out, gb_row, yb_row, dmask,
@@ -10189,7 +10714,12 @@ bool TpFastForward::run_decode_batch(const std::vector<int>& slot_ids,
     if (sid < 0 || sid >= kMaxTpSlots || static_cast<std::size_t>(sid) >= slot_states.size()) {
       return false;
     }
-    const TpStateCache& sc = tp_state_cache_for(sid);
+    TpStateCache& sc = tp_state_cache_for(sid);
+    if (sc.valid && sc.resident_owned && sc.resident_owner == &slot_states[sid] &&
+        sc.device == dev && sc.cached_position == positions[b] && sc.kv_paged &&
+        sc.cap_pos < positions[b] + 1u) {
+      if (!tp_paged_kv_ensure_blocks(sc, positions[b] + 1u, dev)) return false;
+    }
     if (!sc.valid || !sc.resident_owned || sc.resident_owner != &slot_states[sid] ||
         sc.device != dev || sc.cached_position != positions[b] ||
         sc.cap_pos < positions[b] + 1u || sc.layers.size() != g_.n_layers ||
@@ -10428,7 +10958,10 @@ bool TpFastForward::run_decode_batch(const std::vector<int>& slot_ids,
       }
 
       for (std::size_t b = 0; b < B; ++b) {
-        const TpStateLayerDev& slot = tp_state_cache_for(slot_ids[b]).layers[l];
+        const TpStateCache& sc_b = tp_state_cache_for(slot_ids[b]);
+        const TpStateLayerDev& slot = sc_b.layers[l];
+        const std::int32_t* bt_b = sc_b.kv_paged ? sc_b.d_block_table : nullptr;
+        const std::uint32_t bs_b = sc_b.kv_paged ? sc_b.page_block_size : 0u;
         const std::uint32_t pos = positions[b];
         const std::uint32_t n_pos = pos + 1u;
         const std::int64_t ipos = static_cast<std::int64_t>(pos);
@@ -10445,9 +10978,15 @@ bool TpFastForward::run_decode_batch(const std::vector<int>& slot_ids,
                                        ipos, nullptr);
         if (slot.keys_f16 != nullptr) {
           const unsigned int kf_blocks = static_cast<unsigned int>((w.kv_local_dim + 255u) / 256u);
-          copy_kv_f32_to_f16_kernel<<<kf_blocks, 256, 0, nullptr>>>(
-              kb_row, vb_row, slot.keys_f16 + static_cast<std::size_t>(pos) * w.kv_local_dim,
-              slot.values_f16 + static_cast<std::size_t>(pos) * w.kv_local_dim, w.kv_local_dim);
+          if (bt_b != nullptr) {
+            copy_kv_f32_to_f16_paged_kernel<<<kf_blocks, 256, 0, nullptr>>>(
+                kb_row, vb_row, slot.keys_f16, slot.values_f16, bt_b, static_cast<int>(bs_b), pos,
+                1u, w.kv_local_dim);
+          } else {
+            copy_kv_f32_to_f16_kernel<<<kf_blocks, 256, 0, nullptr>>>(
+                kb_row, vb_row, slot.keys_f16 + static_cast<std::size_t>(pos) * w.kv_local_dim,
+                slot.values_f16 + static_cast<std::size_t>(pos) * w.kv_local_dim, w.kv_local_dim);
+          }
           ck(cudaGetLastError(), "cb_batch kv f16 store");
         } else {
           ck(cudaMemcpyAsync(slot.keys + static_cast<std::size_t>(pos) * w.kv_local_dim, kb_row,
@@ -10498,7 +11037,7 @@ bool TpFastForward::run_decode_batch(const std::vector<int>& slot_ids,
         if (slot.keys_f16 != nullptr) {
           kernels::gpu_full_attn_kv_f16(qb_row, slot.keys_f16, slot.values_f16, n_pos, heads,
                                         kv_heads, hd, w.attn_out, gb_row, yb_row, dmask, nullptr,
-                                        w.gqa, w.q_head_base, w.kv_head_base);
+                                        w.gqa, w.q_head_base, w.kv_head_base, bt_b, bs_b);
         } else {
           kernels::gpu_full_attn(qb_row, slot.rep_keys, slot.rep_values, n_pos, heads, heads, hd,
                                  w.attn_out, gb_row, yb_row, dmask, nullptr);
@@ -10799,6 +11338,801 @@ void gpu_decode_batch_tp(const GpuModelGeom& g, const arch::Profile& p, const We
   }
 }
 
+bool TpFastForward::try_run_mtp_batch_graph(
+    const std::vector<int>& slot_ids, const std::vector<std::uint32_t>& positions,
+    std::uint32_t n_verify, const std::vector<std::uint32_t>& next_k_draft,
+    std::vector<GpuModelState>& slot_states, std::vector<std::unique_ptr<GpuPleRuntime>>& ples,
+    bool ple_env, std::vector<std::vector<int>>* out_tokens,
+    std::vector<std::vector<int>>* out_next_drafts, std::vector<std::uint32_t>* out_accepted) {
+  const std::size_t B = slot_ids.size();
+  const std::size_t M = tokens_.size();
+  if (!parse_cb_batch_mtp_graph_enabled() || !dev_route_ || B < 2 ||
+      B > static_cast<std::size_t>(kMaxTpSlots) || n_verify < 2 ||
+      M != B * static_cast<std::size_t>(n_verify) || M > 16 || M > kMaxMtpBatchGraphTokens) {
+    return false;
+  }
+  const int dev = tp_current_cuda_device();
+  if (dev < 0) return false;
+  const std::uint32_t k_in = n_verify - 1u;
+
+  const GpuTpWeightCacheInfo wci = gpu_tp_weight_cache_info();
+  const GpuTpExpertCacheInfo eci = gpu_tp_expert_cache_info();
+  const TpStateCache& sc0 = tp_state_cache_for(slot_ids[0]);
+  TpMtpBatchGraphKey want;
+  want.device = dev;
+  want.geom_hash = sc0.geom_hash;
+  want.weight_table = reinterpret_cast<std::uintptr_t>(&w_);
+  want.rt_ptr = reinterpret_cast<std::uintptr_t>(&rt_);
+  want.weight_evictions = wci.evictions;
+  want.expert_evictions = eci.evictions;
+  want.B = static_cast<std::uint32_t>(B);
+  want.n_verify = n_verify;
+  want.gdn_shard = gdn_shard_;
+  want.hc_q8_direct = hc_q8_direct_;
+  want.kv_fp16 = sc0.kv_fp16;
+
+  bool any_ple_active = false;
+  for (std::size_t b = 0; b < B; ++b) {
+    const int sid = slot_ids[b];
+    const TpStateCache& sc = tp_state_cache_for(sid);
+    if (sc.kv_fp16 != want.kv_fp16) return false;
+    want.slot_ids[b] = sid;
+    want.alloc_gen[b] = sc.alloc_gen;
+    want.cap_pos[b] = sc.cap_pos;
+    TpMtpRuntime& mtp_b = tp_mtp_runtime_for(sid);
+    std::uint64_t sig = 0;
+    for (std::uint32_t s = 0; s < k_in; ++s) {
+      if (s < mtp_b.snap_conv.size() && !mtp_b.snap_conv[s].empty()) {
+        sig ^= reinterpret_cast<std::uintptr_t>(mtp_b.snap_conv[s][0]) * 1099511628211ull + s;
+        sig ^= reinterpret_cast<std::uintptr_t>(mtp_b.snap_ssm[s][0]) * 1469598103934665603ull;
+      }
+    }
+    want.snap_ptr_sig[b] = sig;
+    for (std::uint32_t j = 0; j < n_verify; ++j) {
+      const std::size_t m = b * static_cast<std::size_t>(n_verify) + j;
+      const std::uint32_t n_pos = positions[b] + j + 1u;
+      if (n_pos > 8u) want.attn_fast_mask |= (1ull << m);
+      if (g_.indexer && g_.qsa_topk > 0 && n_pos > g_.qsa_topk) {
+        want.qsa_active_mask |= (1ull << m);
+      }
+    }
+    if (ple_env && b < ples.size() && ples[b]->active()) any_ple_active = true;
+  }
+  want.ple_on = any_ple_active;
+
+  bool graph_hit = false;
+  TpMtpBatchGraphEntry& ge = tp_mtp_batch_graph_cache().find_or_evict(want, &graph_hit);
+  ge.ensure_device(dev);
+
+  struct SavedState {
+    DevPool* ppool_ptr;
+    DevPool* lpool_ptr;
+    cudaStream_t stream;
+    float* mixed;
+    float* mixer_out;
+    float* ffn_out;
+    float* inject;
+    float* xn;
+    float* lo;
+    float* gate;
+    float* final_v;
+    std::vector<float*> stacks;
+    float** stacks_dev;
+    float* b_mixed;
+    float* b_mixer_out;
+    float* b_inject_a;
+    float* b_xb;
+    float* b_inject_f;
+    float* b_out;
+    float* b_xn;
+    float* b_lo;
+    bool batch_ready;
+    float* dr_prod;
+    std::int32_t* dr_err;
+  };
+  const SavedState saved{ppool_ptr_, lpool_ptr_, stream_,     mixed_,      mixer_out_,  ffn_out_,
+                         inject_,    xn_,        lo_,         gate_,       final_,      stacks_,
+                         stacks_dev_, b_mixed_,  b_mixer_out_, b_inject_a_, b_xb_,      b_inject_f_,
+                         b_out_,     b_xn_,      b_lo_,       batch_ready_, dr_prod_,   dr_err_};
+  auto restore = [&]() {
+    ppool_ptr_ = saved.ppool_ptr;
+    lpool_ptr_ = saved.lpool_ptr;
+    stream_ = saved.stream;
+    mixed_ = saved.mixed;
+    mixer_out_ = saved.mixer_out;
+    ffn_out_ = saved.ffn_out;
+    inject_ = saved.inject;
+    xn_ = saved.xn;
+    lo_ = saved.lo;
+    gate_ = saved.gate;
+    final_ = saved.final_v;
+    stacks_ = saved.stacks;
+    stacks_dev_ = saved.stacks_dev;
+    b_mixed_ = saved.b_mixed;
+    b_mixer_out_ = saved.b_mixer_out;
+    b_inject_a_ = saved.b_inject_a;
+    b_xb_ = saved.b_xb;
+    b_inject_f_ = saved.b_inject_f;
+    b_out_ = saved.b_out;
+    b_xn_ = saved.b_xn;
+    b_lo_ = saved.b_lo;
+    batch_ready_ = saved.batch_ready;
+    dr_prod_ = saved.dr_prod;
+    dr_err_ = saved.dr_err;
+  };
+
+  constexpr std::size_t kPairFloats = 4;
+  const std::size_t tp_sz = static_cast<std::size_t>(tp_.tp());
+  const std::size_t loc_pairs_n = M * kPairFloats;
+  const int rt_dev = rt_.options().topology.device_ids.empty()
+                         ? static_cast<int>(rt_.rank())
+                         : rt_.options().topology.device_ids[rt_.rank()];
+  bool lm_row_split = (tp_sz > 1);
+
+  {
+    stream_ = ge.stream;
+    ppool_ptr_ = &ge.ppool;
+    lpool_ptr_ = &ge.lpool;
+    CommStreamGuard cguard(stream_);
+
+    if (!graph_hit) {
+      ge.clear_execs();
+      ge.ppool.reset();
+      ge.lpool.reset();
+
+      const std::uint32_t hidden = g_.hidden;
+      const std::uint32_t hcw = g_.hc_width;
+      const std::uint32_t streams = g_.hc_streams;
+      const std::uint32_t lowrank = g_.hc_lowrank;
+      const std::uint32_t width = g_.hc_width;
+      const std::string tok_name = adapter_->tensor_name(p_, 0, arch::TensorRole::TokenEmbedding);
+      HostFull tok_hf;
+      if (!host_full(tok_name, tok_hf)) {
+        restore();
+        return false;
+      }
+      const std::size_t emb_rb = row_bytes_or_throw(tok_hf.dtype, hidden, "token_embd", tok_name);
+      const std::size_t kprod = M * static_cast<std::size_t>(p_.moe.experts_per_token) *
+                                static_cast<std::size_t>(p_.moe.intermediate);
+
+      const std::size_t pre_ppool_bytes =
+          (M * static_cast<std::size_t>(g_.vocab) + M * 12ull * hcw + kprod + 65536ull) *
+          sizeof(float);
+      (void)ge.ppool.alloc(pre_ppool_bytes, "cbm_g_pre_ppool");
+      ge.ppool.reset();
+      (void)ge.lpool.alloc(64ull << 20, "cbm_g_pre_lpool");
+      ge.lpool.reset();
+
+      mixed_ = palloc(hidden, "cbm_g_mixed");
+      mixer_out_ = palloc(hidden, "cbm_g_mixer_out");
+      ffn_out_ = palloc(hidden, "cbm_g_ffn_out");
+      inject_ = palloc(streams, "cbm_g_inject");
+      xn_ = palloc(hcw, "cbm_g_hc_xn");
+      lo_ = palloc(lowrank, "cbm_g_hc_lo");
+      gate_ = palloc(hcw, "cbm_g_hc_gate");
+      final_ = palloc(hidden, "cbm_g_final");
+      stacks_.resize(M);
+      for (std::size_t m = 0; m < M; ++m) {
+        stacks_[m] = palloc(hcw, "cbm_g_stack");
+        ge.d_stacks[m] = stacks_[m];
+      }
+      stacks_dev_ = static_cast<float**>(ge.ppool.alloc(M * sizeof(float*), "cbm_g_stacks_dev"));
+      ge.d_stacks_dev = stacks_dev_;
+      ck(cudaMemcpyAsync(stacks_dev_, stacks_.data(), M * sizeof(float*), cudaMemcpyHostToDevice,
+                         stream_),
+         "cbm_g stacks_dev H2D");
+      b_mixed_ = palloc(M * hidden, "cbm_g_b_mixed");
+      b_mixer_out_ = palloc(M * hidden, "cbm_g_b_mixer_out");
+      b_inject_a_ = palloc(M * streams, "cbm_g_b_inject_a");
+      b_xb_ = palloc(M * hidden, "cbm_g_b_xb");
+      b_inject_f_ = palloc(M * streams, "cbm_g_b_inject_f");
+      b_out_ = palloc(M * hidden, "cbm_g_b_out");
+      b_xn_ = palloc(M * width, "cbm_g_b_xn");
+      b_lo_ = palloc(M * lowrank, "cbm_g_b_lo");
+      batch_ready_ = true;
+
+      dr_prod_ = palloc(kprod, "cbm_g_dr_prod");
+      dr_err_ = static_cast<std::int32_t*>(ge.ppool.alloc(sizeof(std::int32_t), "cbm_g_dr_err"));
+      ge.d_dr_err = dr_err_;
+      ge.d_positions = static_cast<std::int32_t*>(
+          ge.ppool.alloc(kMaxMtpBatchGraphTokens * sizeof(std::int32_t), "cbm_g_pos"));
+      ge.d_emb_row_raw = ge.ppool.alloc(emb_rb, "cbm_g_emb_raw");
+      ge.d_emb_partial = palloc(hidden, "cbm_g_emb_partial");
+
+      ge.ensure_h_pairs(loc_pairs_n * tp_sz);
+
+      const std::size_t fb_before = gpu_tp_weight_cache_info().fallbacks;
+      preload_graph_weights();
+      const std::string final_norm_name = adapter_->tensor_name(p_, 0, arch::TensorRole::FinalNorm);
+      const float* nm_fin =
+          load_f32_vec(final_norm_name, width, *ppool_ptr_, "output_hc_norm.weight", true);
+      const std::string up_name = final_hc_name(final_norm_name, "up");
+      const std::string down_name = final_hc_name(final_norm_name, "down");
+      HostFull hu_fin;
+      const bool want_fin_q8 = hc_q8_direct_ && (lowrank % 32u == 0u) && (width % 32u == 0u) &&
+                               host_full(up_name, hu_fin) && hu_fin.dtype == DType::Q8_0;
+      DevWeight up_w =
+          load_full(up_name, width, lowrank, *ppool_ptr_, "output_hc_up.weight", !want_fin_q8);
+      DevWeight down_w =
+          load_full(down_name, lowrank, width, *ppool_ptr_, "output_hc_down.weight", !want_fin_q8);
+      const bool use_fin_q8 = want_fin_q8 && up_w.raw != nullptr && up_w.dtype == DType::Q8_0 &&
+                              down_w.raw != nullptr && down_w.dtype == DType::Q8_0;
+      const float* up_f32 =
+          use_fin_q8 ? nullptr : ensure_f32(up_w, *ppool_ptr_, "output_hc_up.weight");
+      const float* down_f32 =
+          use_fin_q8 ? nullptr : ensure_f32(down_w, *ppool_ptr_, "output_hc_down.weight");
+      const std::string lm_name = adapter_->tensor_name(p_, 0, arch::TensorRole::LmHead);
+      const WInfo lm = get_weight(lm_name, g_.vocab, hidden, *ppool_ptr_, "lm_head");
+      lm_row_split = (lm.mode == parallel::TpShardMode::RowSplit && tp_sz > 1);
+      const GpuTpWeightCacheInfo wci_after = gpu_tp_weight_cache_info();
+      if (wci_after.fallbacks > fb_before) {
+        restore();
+        return false;
+      }
+      want.weight_evictions = wci_after.evictions;
+
+      ck(cudaStreamSynchronize(0), "cbm_g pre-capture sync0");
+      ck(cudaStreamSynchronize(stream_), "cbm_g pre-capture sync");
+
+      ge.ple_layers.clear();
+      if (any_ple_active) {
+        for (std::uint32_t l = 0; l < g_.n_layers; ++l) {
+          bool has_l = false;
+          for (std::size_t b = 0; b < B; ++b) {
+            if (ples[b]->active() && ples[b]->has_layer(l)) {
+              has_l = true;
+              break;
+            }
+          }
+          if (has_l) ge.ple_layers.push_back(l);
+        }
+      }
+
+      std::vector<std::pair<std::uint32_t, std::uint32_t>> segs;
+      std::uint32_t cur_s = 0;
+      for (std::uint32_t pl : ge.ple_layers) {
+        segs.push_back({cur_s, pl});
+        cur_s = pl;
+      }
+      segs.push_back({cur_s, g_.n_layers});
+
+      const float hc_off = parse_hc_offset();
+      const long long mtok = static_cast<long long>(M);
+      bool capturing = false;
+      try {
+        for (std::size_t si = 0; si < segs.size(); ++si) {
+          const std::uint32_t l0 = segs[si].first;
+          const std::uint32_t l1 = segs[si].second;
+          const bool is_last = (si + 1 == segs.size());
+          if (l0 == l1 && !is_last) {
+            ge.seg_execs.push_back(nullptr);
+            continue;
+          }
+          ck(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed), "cbm_g begin capture");
+          capturing = true;
+          if (si == 0) {
+            ck(cudaMemsetAsync(dr_err_, 0, sizeof(std::int32_t), stream_), "cbm_g dr_err clear");
+          }
+          for (std::uint32_t l = l0; l < l1; ++l) {
+            cur_layer_ = l;
+            cur_full_ = g_.layer_full[l];
+            lpool_ptr_->reset();
+            sd_ = StateDev{};
+            gdn_ = GdnW{};
+            full_ = FullW{};
+            moe_ = MoeW{};
+
+            const std::string prefix = layer_prefix_of_layer(p_, *adapter_, l, cur_full_);
+            const float* nm_a = load_f32_vec(layer_hc_name(prefix, "attn", "norm"), width,
+                                             *lpool_ptr_, "hc_attn_norm.weight", true);
+            const float* nm_f = load_f32_vec(layer_hc_name(prefix, "ffn", "norm"), width,
+                                             *lpool_ptr_, "hc_ffn_norm.weight", true);
+            const std::string hc_up_names[2] = {layer_hc_name(prefix, "attn", "up"),
+                                                layer_hc_name(prefix, "ffn", "up")};
+            const std::string hc_di_names[2] = {layer_hc_name(prefix, "attn", "down_inject"),
+                                                layer_hc_name(prefix, "ffn", "down_inject")};
+            const char* const hc_up_what[2] = {"hc_attn_up.weight", "hc_ffn_up.weight"};
+            const char* const hc_di_what[2] = {"hc_attn_down_inject.weight",
+                                               "hc_ffn_down_inject.weight"};
+            const float* hc_up_f32[2] = {nullptr, nullptr};
+            const float* hc_di_f32[2] = {nullptr, nullptr};
+            const float* hc_inj_f32[2] = {nullptr, nullptr};
+            const void* hc_up_q8[2] = {nullptr, nullptr};
+            const void* hc_di_q8[2] = {nullptr, nullptr};
+            const void* hc_inj_q8[2] = {nullptr, nullptr};
+            for (int side = 0; side < 2; ++side) {
+              const bool q8_geom = hc_q8_direct_ && (lowrank % 32u == 0u) && (width % 32u == 0u);
+              HostFull hu;
+              const bool want_q8 =
+                  q8_geom && host_full(hc_up_names[side], hu) && hu.dtype == DType::Q8_0;
+              DevWeight upw = load_full(hc_up_names[side], width, lowrank, *lpool_ptr_,
+                                        hc_up_what[side], !want_q8);
+              DevWeight diw = load_full(hc_di_names[side], lowrank + streams, width, *lpool_ptr_,
+                                        hc_di_what[side], !want_q8);
+              if (want_q8 && upw.raw != nullptr && upw.dtype == DType::Q8_0 &&
+                  diw.raw != nullptr && diw.dtype == DType::Q8_0) {
+                hc_up_q8[side] = upw.raw;
+                hc_di_q8[side] = diw.raw;
+                hc_inj_q8[side] =
+                    static_cast<const unsigned char*>(diw.raw) +
+                    static_cast<std::size_t>(lowrank) *
+                        row_bytes_or_throw(DType::Q8_0, width, "hc_q8_row_bytes", hc_di_what[side]);
+              } else {
+                hc_up_f32[side] = ensure_f32(upw, *lpool_ptr_, hc_up_what[side]);
+                hc_di_f32[side] = ensure_f32(diw, *lpool_ptr_, hc_di_what[side]);
+                hc_inj_f32[side] = hc_di_f32[side] + static_cast<std::size_t>(lowrank) * width;
+              }
+            }
+
+            load_mixer(l, cur_full_, prefix);
+            load_moe(l);
+
+            if (hc_up_q8[0] != nullptr) {
+              kernels::gpu_hc_read_q8_batch(stacks_dev_, nm_a, hc_up_q8[0], hc_di_q8[0],
+                                            hc_inj_q8[0], streams, hidden, lowrank, hc_off, g_.eps,
+                                            mtok, b_mixed_, b_xn_, b_lo_, b_inject_a_, stream_);
+            } else {
+              prefill::hc_read_batch(stacks_dev_, nm_a, hc_up_f32[0], hc_di_f32[0], hc_inj_f32[0],
+                                     streams, hidden, lowrank, hc_off, g_.eps, mtok, b_mixed_,
+                                     b_xn_, b_lo_, b_inject_a_, stream_);
+            }
+
+            if (cur_full_) {
+              FullW& w = full_;
+              const std::uint32_t hd = g_.head_dim;
+              const std::uint32_t heads = w.heads_local;
+              const std::uint32_t kv_heads = w.kv_heads_local;
+              const long long qdim = static_cast<long long>(heads) * hd;
+              const long long kv_stride = static_cast<long long>(w.kv_local_dim);
+              const long long idx_heads = g_.idx_heads;
+              const long long idx_dim = g_.idx_dim;
+              const long long idx_stride = idx_heads * idx_dim;
+
+              float* qgate = lalloc(M * static_cast<std::size_t>(2 * qdim), "cbm_g_full_qgate");
+              float* q_buf = lalloc(M * static_cast<std::size_t>(qdim), "cbm_g_full_q_buf");
+              float* gate_buf = lalloc(M * static_cast<std::size_t>(qdim), "cbm_g_full_gate_buf");
+              float* k_b = lalloc(M * static_cast<std::size_t>(kv_stride), "cbm_g_full_k_b");
+              float* v_b = lalloc(M * static_cast<std::size_t>(kv_stride), "cbm_g_full_v_b");
+              float* y_b = lalloc(M * static_cast<std::size_t>(qdim), "cbm_g_full_y_b");
+              float* idx_q_b = nullptr;
+              float* idx_k_b = nullptr;
+
+              gemv_multi_dev(w.attn_q, b_mixed_, mtok, qgate, stream_);
+              gemv_multi_dev(w.attn_k, b_mixed_, mtok, k_b, stream_);
+              gemv_multi_dev(w.attn_v, b_mixed_, mtok, v_b, stream_);
+              prefill::rmsnorm_batch(k_b, kv_stride, w.k_norm, kv_heads, hd, g_.eps, mtok, k_b,
+                                     kv_stride, stream_);
+              prefill::deinterleave_qgate_batch(qgate, 2 * qdim, q_buf, gate_buf, qdim, heads, hd,
+                                                mtok, stream_);
+              prefill::rmsnorm_batch(q_buf, qdim, w.q_norm, heads, hd, g_.eps, mtok, q_buf, qdim,
+                                     stream_);
+
+              if (g_.indexer) {
+                idx_q_b = lalloc(M * static_cast<std::size_t>(idx_stride), "cbm_g_full_idx_q");
+                idx_k_b = lalloc(M * static_cast<std::size_t>(idx_dim), "cbm_g_full_idx_k");
+                gemv_multi_dev(w.idx_q, b_mixed_, mtok, idx_q_b, stream_);
+                gemv_multi_dev(w.idx_k, b_mixed_, mtok, idx_k_b, stream_);
+                prefill::rmsnorm_batch(idx_q_b, idx_stride, w.idx_q_norm, idx_heads, idx_dim,
+                                       g_.eps, mtok, idx_q_b, idx_stride, stream_);
+                prefill::rmsnorm_batch(idx_k_b, idx_dim, w.idx_k_norm, 1, idx_dim, g_.eps, mtok,
+                                       idx_k_b, idx_dim, stream_);
+              }
+
+              const std::uint64_t rep_dim = static_cast<std::uint64_t>(heads) * hd;
+              const std::uint64_t total_kv = std::max(rep_dim, w.kv_local_dim);
+              const unsigned int kv_blocks = static_cast<unsigned int>((total_kv + 255u) / 256u);
+
+              for (std::size_t b = 0; b < B; ++b) {
+                const TpStateCache& sc_b = tp_state_cache_for(slot_ids[b]);
+                const TpStateLayerDev& slot = sc_b.layers[l];
+                const std::int32_t* bt_b = sc_b.kv_paged ? sc_b.d_block_table : nullptr;
+                const std::uint32_t bs_b = sc_b.kv_paged ? sc_b.page_block_size : 0u;
+                for (std::uint32_t j = 0; j < n_verify; ++j) {
+                  const std::size_t m = b * static_cast<std::size_t>(n_verify) + j;
+                  const std::int32_t* d_pos_m = ge.d_positions + m;
+                  float* kb_row = k_b + m * static_cast<std::size_t>(kv_stride);
+                  float* vb_row = v_b + m * static_cast<std::size_t>(kv_stride);
+                  float* qb_row = q_buf + m * static_cast<std::size_t>(qdim);
+                  float* gb_row = gate_buf + m * static_cast<std::size_t>(qdim);
+                  float* yb_row = y_b + m * static_cast<std::size_t>(qdim);
+
+                  kernels::gpu_rope_partial_neox_dpos(nullptr, kb_row, 0, kv_heads, hd,
+                                                      g_.rotary_dim, g_.rope_theta, d_pos_m,
+                                                      stream_);
+                  kernels::gpu_rope_partial_neox_dpos(qb_row, nullptr, heads, 0, hd, g_.rotary_dim,
+                                                      g_.rope_theta, d_pos_m, stream_);
+                  if (slot.keys_f16 != nullptr) {
+                    const unsigned int kf_blocks =
+                        static_cast<unsigned int>((w.kv_local_dim + 255u) / 256u);
+                    scatter_kv_f16_dpos_kernel<<<kf_blocks, 256, 0, stream_>>>(
+                        kb_row, vb_row, slot.keys_f16, slot.values_f16, d_pos_m,
+                        static_cast<int>(w.kv_local_dim), bt_b, static_cast<int>(bs_b));
+                    ck(cudaGetLastError(), "cbm_g scatter_kv_f16_dpos");
+                  } else {
+                    scatter_expand_kv_dpos_kernel<<<kv_blocks, 256, 0, stream_>>>(
+                        kb_row, vb_row, slot.keys, slot.values, slot.rep_keys, slot.rep_values,
+                        d_pos_m, static_cast<int>(heads), static_cast<int>(hd),
+                        static_cast<int>(w.kv_local_dim), static_cast<int>(w.gqa),
+                        static_cast<int>(w.q_head_base), static_cast<int>(w.kv_head_base));
+                    ck(cudaGetLastError(), "cbm_g scatter_expand_kv_dpos");
+                  }
+
+                  const unsigned char* dmask = nullptr;
+                  if (g_.indexer) {
+                    float* iq_row = idx_q_b + m * static_cast<std::size_t>(idx_stride);
+                    float* ik_row = idx_k_b + m * static_cast<std::size_t>(idx_dim);
+                    kernels::gpu_rope_partial_neox_dpos(
+                        iq_row, nullptr, static_cast<std::uint32_t>(idx_heads), 0,
+                        static_cast<std::uint32_t>(idx_dim), static_cast<std::uint32_t>(idx_dim),
+                        g_.rope_theta, d_pos_m, stream_);
+                    kernels::gpu_rope_partial_neox_dpos(
+                        nullptr, ik_row, 0, 1, static_cast<std::uint32_t>(idx_dim),
+                        static_cast<std::uint32_t>(idx_dim), g_.rope_theta, d_pos_m, stream_);
+                    const unsigned int idx_blocks = static_cast<unsigned int>(
+                        (static_cast<std::uint64_t>(idx_dim) + 255u) / 256u);
+                    scatter_vec_dpos_kernel<<<idx_blocks, 256, 0, stream_>>>(
+                        ik_row, slot.indexer, d_pos_m, static_cast<int>(idx_dim));
+                    ck(cudaGetLastError(), "cbm_g scatter_vec_dpos");
+                    if ((want.qsa_active_mask & (1ull << m)) != 0ull) {
+                      const std::uint32_t compress = g_.idx_compress > 0 ? g_.idx_compress : 1;
+                      kernels::gpu_qsa_select_blocks_dpos(
+                          iq_row, slot.indexer, d_pos_m, w.qsa_nblocks_max, g_.idx_heads,
+                          g_.idx_dim, compress, g_.idx_budget_blocks, w.qsa_scores, w.qsa_picked,
+                          w.qsa_count, stream_);
+                      kernels::gpu_qsa_expand_mask_dpos(w.qsa_picked, compress, d_pos_m,
+                                                        want.cap_pos[b], w.pos_mask, stream_);
+                      dmask = w.pos_mask;
+                    }
+                  }
+
+                  const bool attn_fast_m = (want.attn_fast_mask & (1ull << m)) != 0ull;
+                  if (slot.keys_f16 != nullptr) {
+                    kernels::gpu_full_attn_kv_f16_dpos(qb_row, slot.keys_f16, slot.values_f16,
+                                                       d_pos_m, heads, kv_heads, hd, w.attn_out,
+                                                       gb_row, yb_row, dmask, stream_, w.gqa,
+                                                       w.q_head_base, w.kv_head_base, bt_b, bs_b);
+                  } else {
+                    kernels::gpu_full_attn_dpos(qb_row, slot.rep_keys, slot.rep_values, d_pos_m,
+                                                heads, heads, hd, w.attn_out, gb_row, yb_row, dmask,
+                                                attn_fast_m, stream_);
+                  }
+                }
+              }
+
+              if (w.attn_o_split) {
+                const long long offset = static_cast<long long>(w.attn_o_cols_begin - w.comb_base);
+                if (offset == 0 && w.attn_o.cols == static_cast<std::uint64_t>(qdim)) {
+                  gemv_multi_dev(w.attn_o, y_b, mtok, b_mixer_out_, stream_);
+                } else {
+                  for (std::size_t m = 0; m < M; ++m) {
+                    gemv_dev(w.attn_o, y_b + m * static_cast<std::size_t>(qdim) + offset,
+                             b_mixer_out_ + m * static_cast<std::size_t>(hidden), stream_);
+                  }
+                }
+                allreduce_batch(b_mixer_out_, M * static_cast<std::size_t>(hidden));
+              } else {
+                if (w.attn_o.cols == static_cast<std::uint64_t>(qdim)) {
+                  gemv_multi_dev(w.attn_o, y_b, mtok, b_mixer_out_, stream_);
+                } else {
+                  for (std::size_t m = 0; m < M; ++m) {
+                    gemv_dev(w.attn_o, y_b + m * static_cast<std::size_t>(qdim),
+                             b_mixer_out_ + m * static_cast<std::size_t>(hidden), stream_);
+                  }
+                }
+              }
+            } else {
+              GdnW& w = gdn_;
+              const std::uint32_t kd = gdn_kd_local_;
+              const std::uint32_t vd = gdn_vd_local_;
+              const std::uint32_t conv_ch = gdn_conv_ch_local_;
+              const std::uint32_t K = g_.conv_k;
+              const std::uint32_t v_heads = gdn_v_heads_local_;
+              const std::uint32_t k_heads = gdn_k_heads_local_;
+              const std::uint32_t hd_k = g_.gdn_hd_k;
+              const std::uint32_t hd_v = g_.gdn_hd_v;
+              const long long qkvz_rows = 2ll * kd + 2ll * vd;
+              const long long hv_stride = static_cast<long long>(v_heads) * hd_v;
+              float* qkvz = lalloc(M * static_cast<std::size_t>(qkvz_rows), "cbm_g_gdn_qkvz");
+              float* ba = lalloc(M * 2ull * v_heads, "cbm_g_gdn_ba");
+              float* alpha = lalloc(M * static_cast<std::size_t>(v_heads), "cbm_g_gdn_alpha");
+              float* beta = lalloc(M * static_cast<std::size_t>(v_heads), "cbm_g_gdn_beta");
+              float* conv_out = lalloc(M * static_cast<std::size_t>(conv_ch), "cbm_g_gdn_conv_out");
+              float* head_out =
+                  lalloc(M * static_cast<std::size_t>(hv_stride), "cbm_g_gdn_head_out");
+              float* gated = lalloc(M * static_cast<std::size_t>(vd), "cbm_g_gdn_gated");
+
+              gemv_multi_dev(w.qkvz, b_mixed_, mtok, qkvz, stream_);
+              gemv_multi_dev(w.beta_alpha, b_mixed_, mtok, ba, stream_);
+              prefill::gdn_gate_batch(ba, w.a_log, w.dt_bias, v_heads, mtok, alpha, beta, stream_);
+              const float qk_scale = 1.0f / std::sqrt(static_cast<float>(hd_k));
+
+              for (std::size_t b = 0; b < B; ++b) {
+                const int sid = slot_ids[b];
+                const TpStateCache& sc = tp_state_cache_for(sid);
+                const TpStateLayerDev& slot = sc.layers[l];
+                TpMtpRuntime& mtp_b = tp_mtp_runtime_for(sid);
+                const std::size_t conv_bytes = static_cast<std::size_t>(sc.conv_n) * sizeof(float);
+                const std::size_t ssm_bytes = static_cast<std::size_t>(sc.ssm_n) * sizeof(float);
+                for (std::uint32_t j = 0; j < n_verify; ++j) {
+                  const std::size_t m = b * static_cast<std::size_t>(n_verify) + j;
+                  const float* qkvz_m = qkvz + m * static_cast<std::size_t>(qkvz_rows);
+                  float* co_m = conv_out + m * static_cast<std::size_t>(conv_ch);
+                  glue::gdn_conv1d_silu(qkvz_m, slot.conv, w.conv_w, w.conv_b, conv_ch, K, co_m,
+                                        stream_);
+                  glue::gdn_hist_shift(slot.conv, qkvz_m, conv_ch, K, stream_);
+                  kernels::gpu_l2norm_scaled(co_m, k_heads, hd_k, 1.0e-6f, qk_scale, stream_);
+                  kernels::gpu_l2norm_scaled(co_m + kd, k_heads, hd_k, 1.0e-6f, 1.0f, stream_);
+                  kernels::gpu_gdn_state_step_grouped(
+                      co_m, co_m + kd, co_m + 2 * kd, alpha + m * static_cast<std::size_t>(v_heads),
+                      beta + m * static_cast<std::size_t>(v_heads), slot.ssm, v_heads, k_heads,
+                      hd_v, hd_k, head_out + m * static_cast<std::size_t>(hv_stride), stream_);
+                  if (j < k_in) {
+                    if (conv_bytes > 0) {
+                      ck(cudaMemcpyAsync(mtp_b.snap_conv[j][l], slot.conv, conv_bytes,
+                                         cudaMemcpyDeviceToDevice, stream_),
+                         "cbm_g snap conv");
+                    }
+                    if (ssm_bytes > 0) {
+                      ck(cudaMemcpyAsync(mtp_b.snap_ssm[j][l], slot.ssm, ssm_bytes,
+                                         cudaMemcpyDeviceToDevice, stream_),
+                         "cbm_g snap ssm");
+                    }
+                  }
+                }
+              }
+
+              prefill::gdn_out_norm_batch(head_out, hv_stride, qkvz, 2ll * kd + vd, qkvz_rows,
+                                          w.ssm_norm, v_heads, hd_v, g_.eps, mtok, gated, vd,
+                                          stream_);
+              gemv_multi_dev(w.ssm_out, gated, mtok, b_mixer_out_, stream_);
+              if (gdn_shard_) {
+                allreduce_batch(b_mixer_out_, M * static_cast<std::size_t>(hidden));
+              }
+            }
+
+            prefill::hc_write_batch(stacks_dev_, b_mixer_out_, b_inject_a_, streams, hidden, mtok,
+                                    stream_);
+            if (hc_up_q8[1] != nullptr) {
+              kernels::gpu_hc_read_q8_batch(stacks_dev_, nm_f, hc_up_q8[1], hc_di_q8[1],
+                                            hc_inj_q8[1], streams, hidden, lowrank, hc_off, g_.eps,
+                                            mtok, b_xb_, b_xn_, b_lo_, b_inject_f_, stream_);
+            } else {
+              prefill::hc_read_batch(stacks_dev_, nm_f, hc_up_f32[1], hc_di_f32[1], hc_inj_f32[1],
+                                     streams, hidden, lowrank, hc_off, g_.eps, mtok, b_xb_, b_xn_,
+                                     b_lo_, b_inject_f_, stream_);
+            }
+            moe_batch_step(b_xb_, b_out_);
+            prefill::hc_write_batch(stacks_dev_, b_out_, b_inject_f_, streams, hidden, mtok,
+                                    stream_);
+          }
+
+          if (is_last) {
+            lpool_ptr_->reset();
+            float* d_finals = lalloc(M * static_cast<std::size_t>(hidden), "cbm_g_finals");
+            for (std::size_t m = 0; m < M; ++m) {
+              float* dst = d_finals + m * static_cast<std::size_t>(hidden);
+              if (use_fin_q8) {
+                kernels::gpu_hc_read_q8_with_scratch(stacks_[m], nm_fin, up_w.raw, down_w.raw,
+                                                     nullptr, streams, hidden, lowrank, hc_off,
+                                                     g_.eps, dst, xn_, lo_, nullptr, stream_);
+              } else {
+                kernels::gpu_hc_read_with_scratch(stacks_[m], nm_fin, up_f32, down_f32, nullptr,
+                                                  streams, hidden, lowrank, hc_off, g_.eps, dst,
+                                                  xn_, lo_, gate_, nullptr, stream_);
+              }
+            }
+            const std::uint64_t nloc = lm.local_rows;
+            float* d_local_all = lalloc(M * static_cast<std::size_t>(nloc), "cbm_g_lm_local");
+            gemv_multi_dev(lm.w, d_finals, mtok, d_local_all, stream_);
+            float* d_pair_local = lalloc(loc_pairs_n, "cbm_g_pair_loc");
+            for (std::size_t m = 0; m < M; ++m) {
+              k_local_topk_f32<<<1, 256, 0, stream_>>>(
+                  d_local_all + m * static_cast<std::size_t>(nloc), static_cast<std::uint32_t>(nloc),
+                  static_cast<std::uint32_t>(lm.rows_begin), 1, static_cast<int>(kPairFloats),
+                  d_pair_local + m * kPairFloats);
+            }
+            ck(cudaGetLastError(), "cbm_g lm_head topk");
+            if (lm_row_split) {
+              float* d_pair_whole = lalloc(loc_pairs_n * tp_sz, "cbm_g_pair_all");
+              DeviceBuffer lb(d_pair_local, loc_pairs_n * sizeof(float), rt_dev);
+              DeviceBuffer wb(d_pair_whole, loc_pairs_n * tp_sz * sizeof(float), rt_dev);
+              parallel::tp_allgather_rows(rt_, lb, wb);
+              ck(cudaMemcpyAsync(ge.h_pairs, d_pair_whole, loc_pairs_n * tp_sz * sizeof(float),
+                                 cudaMemcpyDeviceToHost, stream_),
+                 "cbm_g pair D2H");
+            } else {
+              ck(cudaMemcpyAsync(ge.h_pairs, d_pair_local, loc_pairs_n * sizeof(float),
+                                 cudaMemcpyDeviceToHost, stream_),
+                 "cbm_g pair D2H single");
+            }
+            ck(cudaMemcpyAsync(ge.h_err, dr_err_, sizeof(std::int32_t), cudaMemcpyDeviceToHost,
+                               stream_),
+               "cbm_g dr_err D2H");
+          }
+
+          cudaGraph_t graph = nullptr;
+          ck(cudaStreamEndCapture(stream_, &graph), "cbm_g end capture");
+          capturing = false;
+          cudaGraphExec_t exec = nullptr;
+          cudaError_t ie = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+          cudaGraphDestroy(graph);
+          ck(ie, "cbm_g graph instantiate");
+          ge.seg_execs.push_back(exec);
+        }
+        ge.key = want;
+        ge.valid = true;
+        ++ge.captures;
+      } catch (...) {
+        if (capturing) {
+          cudaGraph_t g_drop = nullptr;
+          if (cudaStreamEndCapture(stream_, &g_drop) == cudaSuccess && g_drop != nullptr) {
+            cudaGraphDestroy(g_drop);
+          }
+        }
+        ge.clear_execs();
+        restore();
+        return false;
+      }
+    } else {
+      ++ge.hits;
+    }
+
+    // ---- Replay path（零 cudaMalloc、零权重锁、仅 1~2 次 cudaGraphLaunch）----
+    for (std::size_t b = 0; b < B; ++b) {
+      for (std::uint32_t j = 0; j < n_verify; ++j) {
+        ge.h_positions[b * static_cast<std::size_t>(n_verify) + j] =
+            static_cast<std::int32_t>(positions[b] + j);
+      }
+    }
+    ck(cudaMemcpyAsync(ge.d_positions, ge.h_positions, M * sizeof(std::int32_t),
+                       cudaMemcpyHostToDevice, stream_),
+       "cbm_g d_positions H2D");
+    for (std::size_t m = 0; m < M; ++m) {
+      init_embedding_decode(ge.d_emb_row_raw, ge.d_emb_partial, ge.d_stacks[m],
+                            static_cast<int>(m));
+    }
+
+    if (ge.ple_layers.empty()) {
+      ck(cudaGraphLaunch(ge.seg_execs[0], stream_), "cbm_g launch");
+    } else {
+      for (std::size_t si = 0; si < ge.seg_execs.size(); ++si) {
+        if (si > 0) {
+          const std::uint32_t pl = ge.ple_layers[si - 1];
+          ck(cudaEventRecord(ge.ev_to_ple, stream_), "cbm_g ev_to_ple");
+          ck(cudaStreamWaitEvent(0, ge.ev_to_ple, 0), "cbm_g wait_to_ple");
+          for (std::size_t b = 0; b < B; ++b) {
+            if (ple_env && ples[b]->active() && ples[b]->has_layer(pl)) {
+              ples[b]->prepare_layer_tokens(pl, &tokens_[b * n_verify], n_verify);
+              for (std::uint32_t j = 0; j < n_verify; ++j) {
+                ples[b]->inject_token_prepared(
+                    pl, j, ge.d_stacks[b * static_cast<std::size_t>(n_verify) + j]);
+              }
+            }
+          }
+          ck(cudaEventRecord(ge.ev_from_ple, 0), "cbm_g ev_from_ple");
+          ck(cudaStreamWaitEvent(stream_, ge.ev_from_ple, 0), "cbm_g wait_from_ple");
+        }
+        if (ge.seg_execs[si] != nullptr) {
+          ck(cudaGraphLaunch(ge.seg_execs[si], stream_), "cbm_g launch seg");
+        }
+      }
+    }
+    ck(cudaStreamSynchronize(stream_), "cbm_g replay sync");
+  }
+
+  restore();
+
+  if (*ge.h_err != 0) {
+    throw Error(Error::Code::InvalidArgument,
+                "gpu_model tp cb_mtp_batch_graph: devroute expert id out of range");
+  }
+
+  std::vector<int> y(M, 0);
+  if (lm_row_split) {
+    for (std::size_t m = 0; m < M; ++m) {
+      float best_v = -1.0e30f;
+      std::uint32_t best_id = 0xFFFFFFFFu;
+      for (std::size_t r = 0; r < tp_sz; ++r) {
+        const float* base = ge.h_pairs + (r * M + m) * kPairFloats;
+        const float v = base[0];
+        std::uint32_t gid = 0xFFFFFFFFu;
+        std::memcpy(&gid, &base[1], sizeof(std::uint32_t));
+        if (gid != 0xFFFFFFFFu && gid < g_.vocab && !std::isnan(v) &&
+            (best_id == 0xFFFFFFFFu || v > best_v || (v == best_v && gid < best_id))) {
+          best_v = v;
+          best_id = gid;
+        }
+      }
+      y[m] = static_cast<int>(best_id == 0xFFFFFFFFu ? 0u : best_id);
+    }
+  } else {
+    for (std::size_t m = 0; m < M; ++m) {
+      std::uint32_t gid = 0;
+      std::memcpy(&gid, &ge.h_pairs[m * kPairFloats + 1], sizeof(std::uint32_t));
+      y[m] = static_cast<int>(gid);
+    }
+  }
+
+  if (out_tokens != nullptr) out_tokens->resize(B);
+  if (out_next_drafts != nullptr) out_next_drafts->resize(B);
+  if (out_accepted != nullptr) out_accepted->assign(B, 0);
+
+  const int saved_slot = active_tp_slot_ref();
+  try {
+    for (std::size_t b = 0; b < B; ++b) {
+      const int sid = slot_ids[b];
+      const std::size_t base_m = b * static_cast<std::size_t>(n_verify);
+      std::uint32_t acc = 0;
+      while (acc < k_in && y[base_m + acc] == tokens_[base_m + acc + 1u]) {
+        ++acc;
+      }
+      if (out_tokens != nullptr) {
+        (*out_tokens)[b].assign(y.begin() + static_cast<std::ptrdiff_t>(base_m),
+                                y.begin() + static_cast<std::ptrdiff_t>(base_m + acc + 1u));
+      }
+      if (out_accepted != nullptr) (*out_accepted)[b] = acc;
+
+      const std::uint32_t new_pos = positions[b] + acc + 1u;
+      TpStateCache& sc = tp_state_cache_for(sid);
+      TpMtpRuntime& mtp_b = tp_mtp_runtime_for(sid);
+      if (acc < k_in) {
+        const std::size_t conv_bytes = static_cast<std::size_t>(sc.conv_n) * sizeof(float);
+        const std::size_t ssm_bytes = static_cast<std::size_t>(sc.ssm_n) * sizeof(float);
+        for (std::uint32_t l = 0; l < g_.n_layers; ++l) {
+          if (g_.layer_full[l]) continue;
+          if (conv_bytes > 0) {
+            ck(cudaMemcpyAsync(sc.layers[l].conv, mtp_b.snap_conv[acc][l], conv_bytes,
+                               cudaMemcpyDeviceToDevice, 0),
+               "cbm_g rollback conv");
+          }
+          if (ssm_bytes > 0) {
+            ck(cudaMemcpyAsync(sc.layers[l].ssm, mtp_b.snap_ssm[acc][l], ssm_bytes,
+                               cudaMemcpyDeviceToDevice, 0),
+               "cbm_g rollback ssm");
+          }
+        }
+        if (ple_env && ples[b]->active()) {
+          ples[b]->commit_snapshot_to_state(acc, slot_states[sid]);
+        }
+      } else if (ple_env && ples[b]->active()) {
+        ples[b]->commit_to_state(slot_states[sid]);
+      }
+      sc.cached_position = new_pos;
+      slot_states[sid].position = new_pos;
+
+      active_tp_slot_ref() = sid;
+      pos_base_ = positions[b];
+      bool loaded_blk40 = false;
+      for (std::uint32_t j = 0; j < acc; ++j) {
+        run_mtp_one(ge.d_stacks[base_m + j], y[base_m + j], positions[b] + j, /*kv_only=*/true,
+                    nullptr, nullptr, /*preload_weights=*/!loaded_blk40);
+        loaded_blk40 = true;
+      }
+      if (out_next_drafts != nullptr) (*out_next_drafts)[b].clear();
+      int prev_tok = y[base_m + acc];
+      const std::uint32_t kd_b = next_k_draft[b];
+      for (std::uint32_t i = 0; i < kd_b; ++i) {
+        int d_tok = 0;
+        const float* in_stack = (i == 0) ? ge.d_stacks[base_m + acc] : mtp_b.d_mtp_stack;
+        run_mtp_one(in_stack, prev_tok, positions[b] + acc + i, /*kv_only=*/false,
+                    mtp_b.d_mtp_stack, &d_tok, /*preload_weights=*/!loaded_blk40);
+        loaded_blk40 = true;
+        if (out_next_drafts != nullptr) (*out_next_drafts)[b].push_back(d_tok);
+        prev_tok = d_tok;
+      }
+      if (kd_b == 0 && tp_mtp_graph_cache().stream != nullptr) {
+        ck(cudaStreamSynchronize(tp_mtp_graph_cache().stream), "cbm_g mtp graph sync");
+      }
+    }
+    active_tp_slot_ref() = saved_slot;
+  } catch (...) {
+    active_tp_slot_ref() = saved_slot;
+    throw;
+  }
+  ck(cudaStreamSynchronize(0), "cbm_g final sync");
+  return true;
+}
+
 bool TpFastForward::run_mtp_batch_step(const std::vector<int>& slot_ids,
                                        const std::vector<std::uint32_t>& positions,
                                        std::uint32_t n_verify,
@@ -10869,7 +12203,12 @@ bool TpFastForward::run_mtp_batch_step(const std::vector<int>& slot_ids,
     if (sid < 0 || sid >= kMaxTpSlots || static_cast<std::size_t>(sid) >= slot_states.size()) {
       return false;
     }
-    const TpStateCache& sc = tp_state_cache_for(sid);
+    TpStateCache& sc = tp_state_cache_for(sid);
+    if (sc.valid && sc.resident_owned && sc.resident_owner == &slot_states[sid] &&
+        sc.device == dev && sc.cached_position == positions[b] && sc.kv_paged &&
+        sc.cap_pos < positions[b] + n_verify) {
+      if (!tp_paged_kv_ensure_blocks(sc, positions[b] + n_verify, dev)) return false;
+    }
     if (!sc.valid || !sc.resident_owned || sc.resident_owner != &slot_states[sid] ||
         sc.device != dev || sc.cached_position != positions[b] ||
         sc.cap_pos < positions[b] + n_verify || sc.layers.size() != g_.n_layers ||
@@ -10957,6 +12296,13 @@ bool TpFastForward::run_mtp_batch_step(const std::vector<int>& slot_ids,
       ples.back()->begin(g_, p_, w_, slot_states[slot_ids[b]], positions[b]);
       ples.back()->enable_snapshots(k_in);
     }
+  }
+
+  // M24-1: Batched MTP 分段 CUDA Graph 捕获/回放快路径
+  if (dev_route_ &&
+      try_run_mtp_batch_graph(slot_ids, positions, n_verify, next_k_draft, slot_states, ples,
+                              ple_env, out_tokens, out_next_drafts, out_accepted)) {
+    return true;
   }
 
   const std::uint32_t hidden = g_.hidden;
@@ -11108,7 +12454,10 @@ bool TpFastForward::run_mtp_batch_step(const std::vector<int>& slot_ids,
       }
 
       for (std::size_t b = 0; b < B; ++b) {
-        const TpStateLayerDev& slot = tp_state_cache_for(slot_ids[b]).layers[l];
+        const TpStateCache& sc_b = tp_state_cache_for(slot_ids[b]);
+        const TpStateLayerDev& slot = sc_b.layers[l];
+        const std::int32_t* bt_b = sc_b.kv_paged ? sc_b.d_block_table : nullptr;
+        const std::uint32_t bs_b = sc_b.kv_paged ? sc_b.page_block_size : 0u;
         for (std::uint32_t j = 0; j < n_verify; ++j) {
           const std::size_t m = b * static_cast<std::size_t>(n_verify) + j;
           const std::uint32_t pos = positions[b] + j;
@@ -11128,9 +12477,15 @@ bool TpFastForward::run_mtp_batch_step(const std::vector<int>& slot_ids,
           if (slot.keys_f16 != nullptr) {
             const unsigned int kf_blocks =
                 static_cast<unsigned int>((w.kv_local_dim + 255u) / 256u);
-            copy_kv_f32_to_f16_kernel<<<kf_blocks, 256, 0, nullptr>>>(
-                kb_row, vb_row, slot.keys_f16 + static_cast<std::size_t>(pos) * w.kv_local_dim,
-                slot.values_f16 + static_cast<std::size_t>(pos) * w.kv_local_dim, w.kv_local_dim);
+            if (bt_b != nullptr) {
+              copy_kv_f32_to_f16_paged_kernel<<<kf_blocks, 256, 0, nullptr>>>(
+                  kb_row, vb_row, slot.keys_f16, slot.values_f16, bt_b, static_cast<int>(bs_b), pos,
+                  1u, w.kv_local_dim);
+            } else {
+              copy_kv_f32_to_f16_kernel<<<kf_blocks, 256, 0, nullptr>>>(
+                  kb_row, vb_row, slot.keys_f16 + static_cast<std::size_t>(pos) * w.kv_local_dim,
+                  slot.values_f16 + static_cast<std::size_t>(pos) * w.kv_local_dim, w.kv_local_dim);
+            }
             ck(cudaGetLastError(), "cb_mtp_batch kv f16 store");
           } else {
             ck(cudaMemcpyAsync(slot.keys + static_cast<std::size_t>(pos) * w.kv_local_dim, kb_row,
@@ -11181,7 +12536,7 @@ bool TpFastForward::run_mtp_batch_step(const std::vector<int>& slot_ids,
           if (slot.keys_f16 != nullptr) {
             kernels::gpu_full_attn_kv_f16(qb_row, slot.keys_f16, slot.values_f16, n_pos, heads,
                                           kv_heads, hd, w.attn_out, gb_row, yb_row, dmask, nullptr,
-                                          w.gqa, w.q_head_base, w.kv_head_base);
+                                          w.gqa, w.q_head_base, w.kv_head_base, bt_b, bs_b);
           } else {
             kernels::gpu_full_attn(qb_row, slot.rep_keys, slot.rep_values, n_pos, heads, heads, hd,
                                    w.attn_out, gb_row, yb_row, dmask, nullptr);
@@ -11644,10 +12999,19 @@ void gpu_tp_prefix_save(int cache_id, const GpuModelState& st) {
         const std::size_t b16 = p * src.kv_local_dim * sizeof(__half);
         ck(cudaMalloc(reinterpret_cast<void**>(&dl.keys_f16), b16), "prefix_save k16");
         ck(cudaMalloc(reinterpret_cast<void**>(&dl.values_f16), b16), "prefix_save v16");
-        ck(cudaMemcpyAsync(dl.keys_f16, sl.keys_f16, b16, cudaMemcpyDeviceToDevice, 0),
-           "prefix_save copy k16");
-        ck(cudaMemcpyAsync(dl.values_f16, sl.values_f16, b16, cudaMemcpyDeviceToDevice, 0),
-           "prefix_save copy v16");
+        if (src.kv_paged && src.d_block_table != nullptr) {
+          const std::size_t tot = p * src.kv_local_dim;
+          const unsigned int blks = static_cast<unsigned int>((tot + 255u) / 256u);
+          copy_kv_f16_paged_to_contig_kernel<<<blks, 256, 0, nullptr>>>(
+              sl.keys_f16, sl.values_f16, dl.keys_f16, dl.values_f16, src.d_block_table,
+              static_cast<int>(src.page_block_size), p, src.kv_local_dim);
+          ck(cudaGetLastError(), "prefix_save paged->contig k16");
+        } else {
+          ck(cudaMemcpyAsync(dl.keys_f16, sl.keys_f16, b16, cudaMemcpyDeviceToDevice, 0),
+             "prefix_save copy k16");
+          ck(cudaMemcpyAsync(dl.values_f16, sl.values_f16, b16, cudaMemcpyDeviceToDevice, 0),
+             "prefix_save copy v16");
+        }
       } else {
         const std::size_t bkv = p * src.kv_local_dim * sizeof(float);
         const std::size_t brep = p * src.rep_dim * sizeof(float);
@@ -11694,11 +13058,18 @@ std::uint32_t gpu_tp_prefix_restore(int cache_id, GpuModelState& st) {
   const bool switched = (src.device >= 0 && cur_dev >= 0 && src.device != cur_dev);
   if (switched) ck(cudaSetDevice(src.device), "prefix_restore setDevice");
 
+  const std::uint32_t paged_blk_sz = parse_paged_kv_block_size();
+  const bool want_kv_paged = src.kv_fp16 && parse_paged_kv_enabled() && src.device >= 0 &&
+                             src.device < kMaxPagedDevices && !src.indexer &&
+                             tp_paged_kv_pool(src.device).ensure_init(
+                                 src.device, src.layer_full, src.kv_local_dim, paged_blk_sz,
+                                 parse_paged_kv_budget_mb());
   const bool layout_match =
       (sc.device == src.device && sc.geom_hash == src.geom_hash && sc.n_layers == src.n_layers &&
        sc.kv_local_dim == src.kv_local_dim && sc.rep_dim == src.rep_dim &&
        sc.idx_dim == src.idx_dim && sc.conv_n == src.conv_n && sc.ssm_n == src.ssm_n &&
-       sc.indexer == src.indexer && sc.kv_fp16 == src.kv_fp16 &&
+       sc.indexer == src.indexer && sc.kv_fp16 == src.kv_fp16 && sc.kv_paged == want_kv_paged &&
+       (!want_kv_paged || sc.page_block_size == paged_blk_sz) &&
        sc.layers.size() == src.n_layers);
   if (!layout_match) {
     tp_state_cache_free_buffers(sc, src.device);
@@ -11712,6 +13083,8 @@ std::uint32_t gpu_tp_prefix_restore(int cache_id, GpuModelState& st) {
     sc.ssm_n = src.ssm_n;
     sc.indexer = src.indexer;
     sc.kv_fp16 = src.kv_fp16;
+    sc.kv_paged = want_kv_paged;
+    sc.page_block_size = want_kv_paged ? paged_blk_sz : 0u;
     sc.plan_known = src.plan_known;
     sc.plan_heads_local = src.plan_heads_local;
     sc.plan_kv_heads_local = src.plan_kv_heads_local;
@@ -11724,7 +13097,32 @@ std::uint32_t gpu_tp_prefix_restore(int cache_id, GpuModelState& st) {
   }
 
   const std::uint32_t need_cap = src.pos + 256u;
-  if (sc.cap_pos < src.pos) {
+  if (sc.kv_paged) {
+    tp_paged_kv_release_blocks(sc);
+    TpPagedKvPool& pool = tp_paged_kv_pool(src.device);
+    for (std::uint32_t l = 0; l < src.n_layers; ++l) {
+      TpStateLayerDev& dl = sc.layers[l];
+      if (src.layer_full[l]) {
+        dl.keys_f16 = pool.k_layer(l);
+        dl.values_f16 = pool.v_layer(l);
+      } else {
+        if (dl.conv == nullptr) {
+          ck(cudaMalloc(reinterpret_cast<void**>(&dl.conv),
+                        static_cast<std::size_t>(src.conv_n) * sizeof(float)),
+             "prefix_restore conv");
+        }
+        if (dl.ssm == nullptr) {
+          ck(cudaMalloc(reinterpret_cast<void**>(&dl.ssm),
+                        static_cast<std::size_t>(src.ssm_n) * sizeof(float)),
+             "prefix_restore ssm");
+        }
+      }
+    }
+    if (!tp_paged_kv_ensure_blocks(sc, src.pos, src.device)) {
+      throw Error(Error::Code::InvalidArgument,
+                  "gpu_tp_prefix_restore: out of paged KV blocks");
+    }
+  } else if (sc.cap_pos < src.pos) {
     for (std::uint32_t l = 0; l < src.n_layers; ++l) {
       TpStateLayerDev& dl = sc.layers[l];
       if (src.layer_full[l]) {
@@ -11777,11 +13175,20 @@ std::uint32_t gpu_tp_prefix_restore(int cache_id, GpuModelState& st) {
     TpStateLayerDev& dl = sc.layers[l];
     if (src.layer_full[l]) {
       if (src.kv_fp16) {
-        const std::size_t b16 = p * src.kv_local_dim * sizeof(__half);
-        ck(cudaMemcpyAsync(dl.keys_f16, sl.keys_f16, b16, cudaMemcpyDeviceToDevice, 0),
-           "prefix_restore cp k16");
-        ck(cudaMemcpyAsync(dl.values_f16, sl.values_f16, b16, cudaMemcpyDeviceToDevice, 0),
-           "prefix_restore cp v16");
+        if (sc.kv_paged && sc.d_block_table != nullptr) {
+          const std::size_t tot = p * src.kv_local_dim;
+          const unsigned int blks = static_cast<unsigned int>((tot + 255u) / 256u);
+          copy_kv_f16_contig_to_paged_kernel<<<blks, 256, 0, nullptr>>>(
+              sl.keys_f16, sl.values_f16, dl.keys_f16, dl.values_f16, sc.d_block_table,
+              static_cast<int>(sc.page_block_size), p, src.kv_local_dim);
+          ck(cudaGetLastError(), "prefix_restore contig->paged k16");
+        } else {
+          const std::size_t b16 = p * src.kv_local_dim * sizeof(__half);
+          ck(cudaMemcpyAsync(dl.keys_f16, sl.keys_f16, b16, cudaMemcpyDeviceToDevice, 0),
+             "prefix_restore cp k16");
+          ck(cudaMemcpyAsync(dl.values_f16, sl.values_f16, b16, cudaMemcpyDeviceToDevice, 0),
+             "prefix_restore cp v16");
+        }
       } else {
         const std::size_t bkv = p * src.kv_local_dim * sizeof(float);
         const std::size_t brep = p * src.rep_dim * sizeof(float);

@@ -2363,7 +2363,8 @@ __global__ __launch_bounds__(kAttnThreads) void full_attn_fast_kv_f16_kernel(
     long long n_heads, long long n_kv_heads, long long head_dim,
     const unsigned char* __restrict__ pos_mask, float* __restrict__ out,
     const float* __restrict__ gate, float* __restrict__ y, long long gqa,
-    long long q_head_base, long long kv_head_base) {
+    long long q_head_base, long long kv_head_base, const std::int32_t* __restrict__ block_table,
+    long long block_size) {
   constexpr int kVecDim = 4 * VEC;
   const long long n_pos = (d_pos != nullptr) ? (static_cast<long long>(*d_pos) + 1LL) : n_pos_host;
   const long long h = (long long)blockIdx.x;
@@ -2412,7 +2413,12 @@ __global__ __launch_bounds__(kAttnThreads) void full_attn_fast_kv_f16_kernel(
     const bool use_mask = !dense_only;
     for (long long pos = warp; pos < n_pos; pos += kAttnWarps) {
       if (use_mask && !pos_mask[pos]) continue;
-      const __half* kk = kbase + pos * row_stride;
+      const long long phys_pos =
+          (block_table != nullptr)
+              ? (static_cast<long long>(block_table[pos / block_size]) * block_size +
+                 (pos % block_size))
+              : pos;
+      const __half* kk = kbase + phys_pos * row_stride;
       float dot = 0.0f;
       if (lane_full) {
 #pragma unroll
@@ -2439,7 +2445,7 @@ __global__ __launch_bounds__(kAttnThreads) void full_attn_fast_kv_f16_kernel(
       const float alpha = (m == -INFINITY) ? 0.0f : expf(m - m_new);
       const float p = expf(s - m_new);
       l = l * alpha + p;
-      const __half* vv = vbase + pos * row_stride;
+      const __half* vv = vbase + phys_pos * row_stride;
       if (lane_full) {
 #pragma unroll
         for (int j = 0; j < VEC; ++j) {
@@ -2507,9 +2513,11 @@ void gpu_full_attn_kv_f16(const float* q, const void* keys_f16, const void* valu
                           std::int64_t n_pos, std::int64_t n_heads, std::int64_t n_kv_heads,
                           std::int64_t head_dim, float* out, const float* gate, float* y,
                           const unsigned char* pos_mask, void* stream, std::int64_t gqa,
-                          std::int64_t q_head_base, std::int64_t kv_head_base) {
+                          std::int64_t q_head_base, std::int64_t kv_head_base,
+                          const std::int32_t* block_table, std::int64_t block_size) {
   if (n_pos <= 0 || n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 ||
-      (gqa <= 0 && n_heads % n_kv_heads != 0) || head_dim > kThreads) {
+      (gqa <= 0 && n_heads % n_kv_heads != 0) || head_dim > kThreads ||
+      (block_table != nullptr && block_size <= 0)) {
     throw Error(Error::Code::InvalidArgument, "gpu_full_attn_kv_f16: invalid geometry");
   }
   const long long eff_gqa = (gqa > 0) ? (long long)gqa : (long long)(n_heads / n_kv_heads);
@@ -2523,24 +2531,24 @@ void gpu_full_attn_kv_f16(const float* q, const void* keys_f16, const void* valu
       full_attn_fast_kv_f16_kernel<1, true><<<grid, block, 0, s>>>(
           q, kf, vf, (long long)n_pos, nullptr, (long long)n_heads, (long long)n_kv_heads,
           (long long)head_dim, pos_mask, out, gate, y, eff_gqa, (long long)q_head_base,
-          (long long)kv_head_base);
+          (long long)kv_head_base, block_table, (long long)block_size);
     } else {
       full_attn_fast_kv_f16_kernel<1, false><<<grid, block, 0, s>>>(
           q, kf, vf, (long long)n_pos, nullptr, (long long)n_heads, (long long)n_kv_heads,
           (long long)head_dim, pos_mask, out, gate, y, eff_gqa, (long long)q_head_base,
-          (long long)kv_head_base);
+          (long long)kv_head_base, block_table, (long long)block_size);
     }
   } else {
     if (head_dim == 256) {
       full_attn_fast_kv_f16_kernel<2, true><<<grid, block, 0, s>>>(
           q, kf, vf, (long long)n_pos, nullptr, (long long)n_heads, (long long)n_kv_heads,
           (long long)head_dim, pos_mask, out, gate, y, eff_gqa, (long long)q_head_base,
-          (long long)kv_head_base);
+          (long long)kv_head_base, block_table, (long long)block_size);
     } else {
       full_attn_fast_kv_f16_kernel<2, false><<<grid, block, 0, s>>>(
           q, kf, vf, (long long)n_pos, nullptr, (long long)n_heads, (long long)n_kv_heads,
           (long long)head_dim, pos_mask, out, gate, y, eff_gqa, (long long)q_head_base,
-          (long long)kv_head_base);
+          (long long)kv_head_base, block_table, (long long)block_size);
     }
   }
   ck(cudaGetLastError(), "gpu_full_attn_kv_f16 launch");
@@ -2551,9 +2559,11 @@ void gpu_full_attn_kv_f16_dpos(const float* q, const void* keys_f16, const void*
                                std::int64_t n_kv_heads, std::int64_t head_dim, float* out,
                                const float* gate, float* y, const unsigned char* pos_mask,
                                void* stream, std::int64_t gqa, std::int64_t q_head_base,
-                               std::int64_t kv_head_base) {
+                               std::int64_t kv_head_base, const std::int32_t* block_table,
+                               std::int64_t block_size) {
   if (d_pos == nullptr || n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 ||
-      (gqa <= 0 && n_heads % n_kv_heads != 0) || head_dim > kThreads) {
+      (gqa <= 0 && n_heads % n_kv_heads != 0) || head_dim > kThreads ||
+      (block_table != nullptr && block_size <= 0)) {
     throw Error(Error::Code::InvalidArgument, "gpu_full_attn_kv_f16_dpos: invalid geometry");
   }
   const long long eff_gqa = (gqa > 0) ? (long long)gqa : (long long)(n_heads / n_kv_heads);
@@ -2566,21 +2576,25 @@ void gpu_full_attn_kv_f16_dpos(const float* q, const void* keys_f16, const void*
     if (head_dim == 128) {
       full_attn_fast_kv_f16_kernel<1, true><<<grid, block, 0, s>>>(
           q, kf, vf, 0, d_pos, (long long)n_heads, (long long)n_kv_heads, (long long)head_dim,
-          pos_mask, out, gate, y, eff_gqa, (long long)q_head_base, (long long)kv_head_base);
+          pos_mask, out, gate, y, eff_gqa, (long long)q_head_base, (long long)kv_head_base,
+          block_table, (long long)block_size);
     } else {
       full_attn_fast_kv_f16_kernel<1, false><<<grid, block, 0, s>>>(
           q, kf, vf, 0, d_pos, (long long)n_heads, (long long)n_kv_heads, (long long)head_dim,
-          pos_mask, out, gate, y, eff_gqa, (long long)q_head_base, (long long)kv_head_base);
+          pos_mask, out, gate, y, eff_gqa, (long long)q_head_base, (long long)kv_head_base,
+          block_table, (long long)block_size);
     }
   } else {
     if (head_dim == 256) {
       full_attn_fast_kv_f16_kernel<2, true><<<grid, block, 0, s>>>(
           q, kf, vf, 0, d_pos, (long long)n_heads, (long long)n_kv_heads, (long long)head_dim,
-          pos_mask, out, gate, y, eff_gqa, (long long)q_head_base, (long long)kv_head_base);
+          pos_mask, out, gate, y, eff_gqa, (long long)q_head_base, (long long)kv_head_base,
+          block_table, (long long)block_size);
     } else {
       full_attn_fast_kv_f16_kernel<2, false><<<grid, block, 0, s>>>(
           q, kf, vf, 0, d_pos, (long long)n_heads, (long long)n_kv_heads, (long long)head_dim,
-          pos_mask, out, gate, y, eff_gqa, (long long)q_head_base, (long long)kv_head_base);
+          pos_mask, out, gate, y, eff_gqa, (long long)q_head_base, (long long)kv_head_base,
+          block_table, (long long)block_size);
     }
   }
   ck(cudaGetLastError(), "gpu_full_attn_kv_f16_dpos launch");

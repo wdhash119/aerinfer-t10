@@ -142,13 +142,17 @@ void gpu_full_attn_kv_f16(const float* q, const void* keys_f16, const void* valu
                           std::int64_t head_dim, float* out, const float* gate, float* y,
                           const unsigned char* pos_mask = nullptr, void* stream = nullptr,
                           std::int64_t gqa = 0, std::int64_t q_head_base = 0,
-                          std::int64_t kv_head_base = 0);
+                          std::int64_t kv_head_base = 0,
+                          const std::int32_t* block_table = nullptr,
+                          std::int64_t block_size = 0);
 void gpu_full_attn_kv_f16_dpos(const float* q, const void* keys_f16, const void* values_f16,
                                const std::int32_t* d_pos, std::int64_t n_heads,
                                std::int64_t n_kv_heads, std::int64_t head_dim, float* out,
                                const float* gate, float* y, const unsigned char* pos_mask = nullptr,
                                void* stream = nullptr, std::int64_t gqa = 0,
-                               std::int64_t q_head_base = 0, std::int64_t kv_head_base = 0);
+                               std::int64_t q_head_base = 0, std::int64_t kv_head_base = 0,
+                               const std::int32_t* block_table = nullptr,
+                               std::int64_t block_size = 0);
 
 /// MoE 路由：router_logits[n_experts] -> top-k (expert, weight)（按权重降序、同权按
 /// expert 升序），softmax 或 sigmoid 打分，可选 group 约束与 renormalize。

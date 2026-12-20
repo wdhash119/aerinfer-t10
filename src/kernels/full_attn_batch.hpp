@@ -89,7 +89,9 @@ void gpu_full_attn_batch_dense_kv_f16(const float* q_batch, std::int64_t q_strid
                                       std::int64_t y_stride, std::int64_t ntok,
                                       std::uint32_t pos_base, void* stream = nullptr,
                                       std::int64_t gqa = 0, std::int64_t q_head_base = 0,
-                                      std::int64_t kv_head_base = 0);
+                                      std::int64_t kv_head_base = 0,
+                                      const std::int32_t* block_table = nullptr,
+                                      std::int64_t block_size = 0);
 void gpu_full_attn_batch_dense_kv_f16_dpos(const float* q_batch, std::int64_t q_stride,
                                            const void* keys_f16, const void* values_f16,
                                            std::int64_t kv_stride, std::int64_t n_heads,
@@ -99,6 +101,8 @@ void gpu_full_attn_batch_dense_kv_f16_dpos(const float* q_batch, std::int64_t q_
                                            const std::int32_t* d_pos_base,
                                            void* stream = nullptr, std::int64_t gqa = 0,
                                            std::int64_t q_head_base = 0,
-                                           std::int64_t kv_head_base = 0);
+                                           std::int64_t kv_head_base = 0,
+                                           const std::int32_t* block_table = nullptr,
+                                           std::int64_t block_size = 0);
 
 }  // namespace pt10::kernels
