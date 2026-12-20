@@ -6,13 +6,13 @@
 
 | 脚本 | 作用 |
 |---|---|
-| `sync_remote.py` | 打包并上传 `prototype-t10/` 源码（排除 `build*`、`.git`、缓存/临时产物），SFTP 原子替换 tgz，同一条 SSH 会话解压到 `/public/src/pt10-<name>`（或 `--remote-dir`），支持 `--dry-run` |
+| `sync_remote.py` | 打包并上传 `aerinfer-t10/` 源码（排除 `build*`、`.git`、缓存/临时产物），SFTP 原子替换 tgz，同一条 SSH 会话解压到 `/public/src/pt10-<name>`（或 `--remote-dir`），支持 `--dry-run` |
 | `remote_build.py` | 单次 SSH 会话完成资源门槛 + (含 nvcc 时)构建锁 + configure + 限并行编译指定 target + 跑自己的 ctest |
 | `remote_probe.py` | （w-kernel）跑 `pt10-probe` 并把每内核 GB/s、设备标定、P2P 拓扑落成 JSON 报告 |
 
 ## 用法
 
-每个人的远程根目录是 `/public/src/pt10-<name>`（`name` 取 `w-infra` / `w-loader` / `w-kernel` / `w-api` / `w-tp` / `w-model` / `w-kvple` / `w-integrate`；`prototype-t10` 映射到 `/public/src/prototype-t10`）。
+每个人的远程根目录是 `/public/src/pt10-<name>`（`name` 取 `w-infra` / `w-loader` / `w-kernel` / `w-api` / `w-tp` / `w-model` / `w-kvple` / `w-integrate`；`aerinfer-t10` 映射到 `/public/src/aerinfer-t10`，旧名 `prototype-t10` 仍兼容映射到 `/public/src/prototype-t10`）。
 
 ```text
 # 1. 同步源码（先 --dry-run 看文件清单）

@@ -7,7 +7,7 @@ endif()
 
 if(NOT CMAKE_CUDA_ARCHITECTURES MATCHES "^75$")
   message(FATAL_ERROR
-    "prototype-t10 只支持 sm_75（4xTesla T10）。收到 CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES}。"
+    "aerinfer-t10 只支持 sm_75（4xTesla T10）。收到 CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES}。"
     " 要移植到别的代际请先改本文件与 docs/CONTRACTS.md 的架构假设。")
 endif()
 

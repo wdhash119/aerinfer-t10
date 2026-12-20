@@ -1,10 +1,10 @@
-# prototype-t10 — 顶层构建
+# aerinfer-t10 — 顶层构建
 #
 # 并行开发约定（见 docs/CONTRACTS.md）：每个域自己写 src/<area>/CMakeLists.txt，
 # 产出静态库 pt10_<area>；本文件只用 if(EXISTS) 挂载，避免多人同时改顶层。
 
 cmake_minimum_required(VERSION 3.24)
-project(prototype-t10 LANGUAGES CXX CUDA)
+project(aerinfer-t10 LANGUAGES CXX CUDA)
 
 include(cmake/Cuda75.cmake)
 

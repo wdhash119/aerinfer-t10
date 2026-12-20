@@ -1,4 +1,6 @@
-# prototype-t10 状态汇总（`docs/STATUS.md`）
+# aerinfer-t10 状态汇总（`docs/STATUS.md`）
+
+> 项目原名 `prototype-t10`，2026-12-20 更名为 `aerinfer-t10`（内部标识 `pt10`/`PT10_*` 保持兼容）。M11–M13 的最终性能、开关与验收见 [docs/OPTIMIZATION.md](OPTIMIZATION.md)。
 
 更新时间：2026-12-18 00:44（GMT+8）。owner：w-integrate2（看板 T-7；前版 w-integrate / T-8）。
 

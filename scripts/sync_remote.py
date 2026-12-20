@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""把 prototype-t10/ 源码树同步到远程主机（WS-DEVGUET）。
+"""把 aerinfer-t10/ 源码树同步到远程主机（WS-DEVGUET）。
 
 只上传源码（排除 build*、.git、缓存与临时产物），不上传构建目录。
 上传走 SFTP 同目录临时文件 + rename 原子替换，再用同一条 SSH 会话解压。
@@ -38,7 +38,8 @@ except ImportError:  # pragma: no cover
 EXCLUDE_DIRS = {"build", ".git", "__pycache__", ".cache", ".pytest_cache"}
 EXCLUDE_SUFFIXES = (".o", ".obj", ".exe", ".pdb", ".log", ".tmp", ".pyc")
 EXCLUDE_NAMES = {"compile_commands.json", "CMakeUserPresets.json"}
-TREE_NAME = "prototype-t10"
+TREE_NAME = "aerinfer-t10"
+LEGACY_TREE_NAME = "prototype-t10"
 
 
 def default_config_path() -> Path:
@@ -168,7 +169,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", type=Path, default=default_config_path())
     parser.add_argument("--host", default=None, help="别名（默认用配置里的 default.host）")
-    parser.add_argument("--name", default="prototype-t10", help="远程目录名 /public/src/pt10-<name>（或直接 prototype-t10）")
+    parser.add_argument("--name", default=TREE_NAME, help="远程目录名：aerinfer-t10 → /public/src/aerinfer-t10，其它 → /public/src/pt10-<name>")
     parser.add_argument("--remote-dir", default=None, help="远程目标目录（覆盖 --name 推导）")
     parser.add_argument("--local-tree", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--dry-run", action="store_true")
@@ -176,8 +177,8 @@ def main() -> int:
 
     src_root = args.local_tree.resolve()
     if not (src_root / "CMakeLists.txt").is_file():
-        raise SystemExit(f"本地源码树不像是 prototype-t10: {src_root}")
-    remote_dir = args.remote_dir or (f"/public/src/{args.name}" if args.name == TREE_NAME else f"/public/src/pt10-{args.name}")
+        raise SystemExit(f"本地源码树不像是 aerinfer-t10: {src_root}")
+    remote_dir = args.remote_dir or (f"/public/src/{args.name}" if args.name in (TREE_NAME, LEGACY_TREE_NAME) else f"/public/src/pt10-{args.name}")
     remote_tgz = f"/public/src/{TREE_NAME}-sync-{args.name}.tgz"
 
     payload, files = build_tarball(src_root)

@@ -282,7 +282,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", type=Path, default=default_config_path())
     parser.add_argument("--host", default=None)
-    parser.add_argument("--name", default="prototype-t10")
+    parser.add_argument("--name", default="aerinfer-t10")
     parser.add_argument("--remote-dir", default=None)
     parser.add_argument("--build-dir", default=None)
     parser.add_argument("--target", action="append", default=[], help="cmake --target（可重复）")
@@ -301,7 +301,7 @@ def main() -> int:
     args = parser.parse_args()
 
     remote_dir = args.remote_dir or (
-        f"/public/src/{args.name}" if args.name == "prototype-t10" else f"/public/src/pt10-{args.name}"
+        f"/public/src/{args.name}" if args.name in ("aerinfer-t10", "prototype-t10") else f"/public/src/pt10-{args.name}"
     )
     build_dir = args.build_dir or f"{remote_dir}/build"
     cuda = needs_cuda(args.cuda, args.target)

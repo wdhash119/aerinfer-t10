@@ -1,4 +1,4 @@
-# prototype-t10 架构说明（v0）
+# aerinfer-t10 架构说明（v0）
 
 本文描述引擎的分层、各域职责、`arch::Profile` 扩展点、qwen4exp 的 GGUF 键/张量映射，
 以及构建与远程资源纪律。接口的约束性定义见 [CONTRACTS.md](CONTRACTS.md)（不可改，冲突以它为准）。
