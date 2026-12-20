@@ -48,8 +48,17 @@ namespace pt10::model {
 /// M20-3: 多请求 Continuous Batching 每卡常驻状态槽上限。
 constexpr int kMaxTpSlots = 8;
 
+/// M23-2: Exact Block-Aligned Prefix KV + GDN + PLE 混合状态缓存条目上限。
+constexpr int kMaxTpPrefixEntries = 8;
+
 /// M20-3: 切换当前进程的 TP 设备驻留状态槽（state/decode_graph/verify_graph/mtp_runtime/mtp_graph）。
 void gpu_tp_select_slot(int slot_id);
+
+/// M23-2: 将当前活跃槽位的设备驻留 KV + indexer + GDN + PLE 状态以 D2D 快照存入 prefix cache[cache_id]。
+void gpu_tp_prefix_save(int cache_id, const GpuModelState& st);
+
+/// M23-2: 从 prefix cache[cache_id] 以 D2D 恢复状态到当前活跃槽位，返回恢复后的 position。
+std::uint32_t gpu_tp_prefix_restore(int cache_id, GpuModelState& st);
 
 /// M21-2: Continuous Batching Phase 2 — 多槽位共享权重批解码（B=1..kMaxTpSlots）。
 void gpu_decode_batch_tp(const GpuModelGeom& g, const arch::Profile& p, const WeightTable& w,
@@ -89,6 +98,20 @@ void gpu_mtp_step_tp(const GpuModelGeom& g, const arch::Profile& p, const Weight
                      std::vector<int>* next_drafts, std::uint32_t* accepted_out,
                      const parallel::TpWeightProvider& tp, const parallel::RankRuntime& rt,
                      GpuTpMtpStats* stats = nullptr);
+
+/// M23-3：Continuous Batching 多槽位 Batched Decode + MTP 联合批处理。
+/// 将 B 个同阶（相同 n_verify = 1 + k_in）活跃 MTP 槽位合并为 M = B * n_verify 的单次共享权重
+/// 校验前向（读权重 1 次、合并 AllReduce/AllGather），再逐槽独立验证、回滚并走 blk.40 Graph 草稿。
+void gpu_mtp_batch_step_tp(const GpuModelGeom& g, const arch::Profile& p, const WeightTable& w,
+                           const std::vector<int>& slot_ids,
+                           const std::vector<int>& flat_verify_tokens,
+                           const std::vector<std::uint32_t>& positions, std::uint32_t n_verify,
+                           const std::vector<std::uint32_t>& next_k_draft,
+                           std::vector<GpuModelState>& slot_states,
+                           std::vector<std::vector<int>>* out_tokens,
+                           std::vector<std::vector<int>>* out_next_drafts,
+                           std::vector<std::uint32_t>* out_accepted,
+                           const parallel::TpWeightProvider& tp, const parallel::RankRuntime& rt);
 
 /// M7-3（T-30）进程级 TP 权重缓存只读计数/容量快照（非专家层权重 + replicated indexer +
 /// 输出 HC/lm_head 等走 TP 上传路径的权重；预算由 PT10_GPU_TP_CACHE_MB 控制）。

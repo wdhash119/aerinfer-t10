@@ -135,6 +135,21 @@ void gpu_full_attn_dpos(const float* q, const float* keys, const float* values,
                         const unsigned char* pos_mask = nullptr, bool use_fast = true,
                         void* stream = nullptr);
 
+/// M23-1: FP16 KV Cache 版 FullAttention（keys_f16/values_f16 为 __half [n_pos, n_kv_heads, head_dim]），
+/// 支持直接 GQA 索引（无需 rep_keys/rep_values），在线 softmax 与输出保持 FP32。
+void gpu_full_attn_kv_f16(const float* q, const void* keys_f16, const void* values_f16,
+                          std::int64_t n_pos, std::int64_t n_heads, std::int64_t n_kv_heads,
+                          std::int64_t head_dim, float* out, const float* gate, float* y,
+                          const unsigned char* pos_mask = nullptr, void* stream = nullptr,
+                          std::int64_t gqa = 0, std::int64_t q_head_base = 0,
+                          std::int64_t kv_head_base = 0);
+void gpu_full_attn_kv_f16_dpos(const float* q, const void* keys_f16, const void* values_f16,
+                               const std::int32_t* d_pos, std::int64_t n_heads,
+                               std::int64_t n_kv_heads, std::int64_t head_dim, float* out,
+                               const float* gate, float* y, const unsigned char* pos_mask = nullptr,
+                               void* stream = nullptr, std::int64_t gqa = 0,
+                               std::int64_t q_head_base = 0, std::int64_t kv_head_base = 0);
+
 /// MoE 路由：router_logits[n_experts] -> top-k (expert, weight)（按权重降序、同权按
 /// expert 升序），softmax 或 sigmoid 打分，可选 group 约束与 renormalize。
 /// 结果写入 sel_expert[k] / sel_weight[k]。

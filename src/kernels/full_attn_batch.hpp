@@ -79,4 +79,26 @@ void gpu_full_attn_batch_dense_dpos(const float* q_batch, std::int64_t q_stride,
                                     std::int64_t ntok, const std::int32_t* d_pos_base,
                                     void* stream = nullptr);
 
+/// M23-1: FP16 KV Cache 批量稠密 FullAttention（keys_f16/values_f16 为 __half），
+/// 自动走 FlashAttention TC（ntok>=64）或向量化在线 Softmax，支持直接 GQA 索引。
+void gpu_full_attn_batch_dense_kv_f16(const float* q_batch, std::int64_t q_stride,
+                                      const void* keys_f16, const void* values_f16,
+                                      std::int64_t kv_stride, std::int64_t n_heads,
+                                      std::int64_t n_kv_heads, std::int64_t head_dim,
+                                      const float* gates, std::int64_t gate_stride, float* ys,
+                                      std::int64_t y_stride, std::int64_t ntok,
+                                      std::uint32_t pos_base, void* stream = nullptr,
+                                      std::int64_t gqa = 0, std::int64_t q_head_base = 0,
+                                      std::int64_t kv_head_base = 0);
+void gpu_full_attn_batch_dense_kv_f16_dpos(const float* q_batch, std::int64_t q_stride,
+                                           const void* keys_f16, const void* values_f16,
+                                           std::int64_t kv_stride, std::int64_t n_heads,
+                                           std::int64_t n_kv_heads, std::int64_t head_dim,
+                                           const float* gates, std::int64_t gate_stride, float* ys,
+                                           std::int64_t y_stride, std::int64_t ntok,
+                                           const std::int32_t* d_pos_base,
+                                           void* stream = nullptr, std::int64_t gqa = 0,
+                                           std::int64_t q_head_base = 0,
+                                           std::int64_t kv_head_base = 0);
+
 }  // namespace pt10::kernels

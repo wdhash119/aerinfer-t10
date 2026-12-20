@@ -40,6 +40,9 @@ enum class FrameType : std::uint8_t {
   kMtpStep = 8,
   kSelectSlot = 9,
   kDecodeBatch = 10,
+  kPrefixSave = 11,
+  kPrefixRestore = 12,
+  kMtpBatchStep = 13,
 };
 
 constexpr std::uint32_t kFrameMagic = 0x50543130u;
@@ -87,6 +90,9 @@ Frame make_mtp_prefill_frame(std::uint32_t start_pos, const std::vector<int>& to
 Frame make_mtp_step_frame(std::uint32_t start_pos, const std::vector<int>& tokens);
 Frame make_select_slot_frame(std::uint32_t slot_id);
 Frame make_decode_batch_frame(std::uint32_t flags, const std::vector<int>& packed_triplets);
+Frame make_prefix_save_frame(std::uint32_t cache_id);
+Frame make_prefix_restore_frame(std::uint32_t cache_id);
+Frame make_mtp_batch_step_frame(std::uint32_t k_draft, const std::vector<int>& packed);
 Frame make_ok_frame(std::uint32_t position, std::uint64_t peak_device_bytes = 0);
 Frame make_err_frame(Error::Code code, const std::string& message);
 Frame make_ready_frame(std::uint32_t rank, std::uint32_t position);

@@ -34,6 +34,12 @@ struct WorkerOps {
   std::function<std::uint32_t(std::uint32_t slot_id)> select_slot;
   /// M21-2：多槽位共享权重批解码（flags bit0=greedy_only；packed=[slot,tok,pos,...]）。
   std::function<std::uint32_t(std::uint32_t flags, const std::vector<int>& packed)> decode_batch;
+  /// M23-2：保存当前槽位状态到 prefix cache[cache_id]，返回当前 position。
+  std::function<std::uint32_t(std::uint32_t cache_id)> prefix_save;
+  /// M23-2：从 prefix cache[cache_id] 恢复状态到当前槽位，返回恢复后 position。
+  std::function<std::uint32_t(std::uint32_t cache_id)> prefix_restore;
+  /// M23-3：多槽位共享权重 MTP 联合校验与草稿。
+  std::function<std::uint32_t(std::uint32_t k_draft, const std::vector<int>& packed)> mtp_batch_step;
   /// 可选：返回 worker 本地设备自上次 reset 以来的显存采样峰值（字节）；空/抛错时上报 0。
   std::function<std::uint64_t()> peak_device_bytes;
 };
@@ -82,6 +88,13 @@ class TpWorkerGroup {
 
   /// M21-2：广播 DECODE_BATCH 帧（用 wait_step_replies 收 OK）。
   void send_decode_batch(const std::vector<int>& packed_triplets, std::uint32_t flags);
+
+  /// M23-2：广播 PREFIX_SAVE / PREFIX_RESTORE 并等全部 OK。
+  std::vector<std::uint32_t> prefix_save_all(std::uint32_t cache_id);
+  std::vector<std::uint32_t> prefix_restore_all(std::uint32_t cache_id);
+
+  /// M23-3：广播 MTP_BATCH_STEP 帧（用 wait_step_replies 收 OK）。
+  void send_mtp_batch_step(const std::vector<int>& packed, std::uint32_t k_draft);
 
   /// 收集 STEP 的 OK 回复；失败终止组并抛 Error{Parallel}。
   std::vector<std::uint32_t> wait_step_replies();

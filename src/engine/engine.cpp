@@ -203,6 +203,17 @@ class ForwardRunner {
   virtual void select_slot(std::uint32_t slot_id) { (void)slot_id; }
   /// M21-2: 多槽位共享权重批解码（B>=1）。
   virtual bool supports_decode_batch() const { return false; }
+  /// M23-2: Exact Block-Aligned Prefix KV + GDN + PLE 混合状态缓存。
+  virtual bool supports_prefix_cache() const { return false; }
+  virtual std::uint32_t max_prefix_entries() const { return 0; }
+  virtual void prefix_save(std::uint32_t cache_id) {
+    (void)cache_id;
+    throw Error(Error::Code::Unsupported, "engine: prefix_save unsupported");
+  }
+  virtual std::uint32_t prefix_restore(std::uint32_t cache_id) {
+    (void)cache_id;
+    throw Error(Error::Code::Unsupported, "engine: prefix_restore unsupported");
+  }
   virtual void decode_batch(const std::vector<int>& slot_ids, const std::vector<int>& tokens,
                             const std::vector<std::uint32_t>& positions,
                             std::vector<int>* out_tokens,
@@ -236,6 +247,23 @@ class ForwardRunner {
     (void)rollback_ms_out;
     (void)draft_ms_out;
     throw Error(Error::Code::Unsupported, "engine: mtp_step unsupported");
+  }
+  virtual void mtp_batch_step(const std::vector<int>& slot_ids,
+                              const std::vector<int>& flat_verify_tokens,
+                              const std::vector<std::uint32_t>& positions, std::uint32_t n_verify,
+                              const std::vector<std::uint32_t>& next_k_draft,
+                              std::vector<std::vector<int>>* out_tokens,
+                              std::vector<std::vector<int>>* out_next_drafts,
+                              std::vector<std::uint32_t>* out_accepted) {
+    (void)slot_ids;
+    (void)flat_verify_tokens;
+    (void)positions;
+    (void)n_verify;
+    (void)next_k_draft;
+    (void)out_tokens;
+    (void)out_next_drafts;
+    (void)out_accepted;
+    throw Error(Error::Code::Unsupported, "engine: mtp_batch_step unsupported");
   }
 };
 
@@ -450,6 +478,28 @@ class TpGpuRunner final : public ForwardRunner {
   bool supports_mtp() const override { return group_ != nullptr; }
   bool supports_slots() const override { return group_ != nullptr; }
   bool supports_decode_batch() const override { return group_ != nullptr; }
+  bool supports_prefix_cache() const override { return group_ != nullptr; }
+  std::uint32_t max_prefix_entries() const override {
+    return static_cast<std::uint32_t>(model::kMaxTpPrefixEntries);
+  }
+  void prefix_save(std::uint32_t cache_id) override {
+    if (!group_) throw Error(Error::Code::Contract, "engine: tp worker group is not available");
+    model::gpu_tp_prefix_save(static_cast<int>(cache_id), state_ref());
+    (void)group_->prefix_save_all(cache_id);
+  }
+  std::uint32_t prefix_restore(std::uint32_t cache_id) override {
+    if (!group_) throw Error(Error::Code::Contract, "engine: tp worker group is not available");
+    const std::uint32_t pos = model::gpu_tp_prefix_restore(static_cast<int>(cache_id), state_ref());
+    const std::vector<std::uint32_t> wpos = group_->prefix_restore_all(cache_id);
+    for (std::uint32_t p : wpos) {
+      if (p != pos) {
+        (void)group_->terminate(nullptr);
+        throw Error(Error::Code::Contract, "engine: tp worker prefix_restore position mismatch",
+                    std::to_string(p) + " vs " + std::to_string(pos));
+      }
+    }
+    return pos;
+  }
   std::uint32_t max_slots() const override {
     return static_cast<std::uint32_t>(model::kMaxTpSlots);
   }
@@ -485,6 +535,38 @@ class TpGpuRunner final : public ForwardRunner {
     try {
       model::gpu_decode_batch_tp(geom_, profile_, *weights_, slot_ids, tokens, positions, states_,
                                  out_tokens, out_logits, *pv_, *rt_);
+    } catch (...) {
+      (void)group_->terminate(nullptr);
+      throw;
+    }
+    (void)group_->wait_step_replies();
+  }
+
+  void mtp_batch_step(const std::vector<int>& slot_ids, const std::vector<int>& flat_verify_tokens,
+                      const std::vector<std::uint32_t>& positions, std::uint32_t n_verify,
+                      const std::vector<std::uint32_t>& next_k_draft,
+                      std::vector<std::vector<int>>* out_tokens,
+                      std::vector<std::vector<int>>* out_next_drafts,
+                      std::vector<std::uint32_t>* out_accepted) override {
+    if (!group_) {
+      throw Error(Error::Code::Contract, "engine: tp worker group is not available");
+    }
+    const std::size_t B = slot_ids.size();
+    std::vector<int> packed;
+    packed.reserve(B * (3u + n_verify));
+    for (std::size_t i = 0; i < B; ++i) {
+      packed.push_back(slot_ids[i]);
+      packed.push_back(static_cast<int>(positions[i]));
+      packed.push_back(static_cast<int>(next_k_draft[i]));
+      for (std::uint32_t j = 0; j < n_verify; ++j) {
+        packed.push_back(flat_verify_tokens[i * n_verify + j]);
+      }
+    }
+    group_->send_mtp_batch_step(packed, n_verify);
+    try {
+      model::gpu_mtp_batch_step_tp(geom_, profile_, *weights_, slot_ids, flat_verify_tokens,
+                                   positions, n_verify, next_k_draft, states_, out_tokens,
+                                   out_next_drafts, out_accepted, *pv_, *rt_);
     } catch (...) {
       (void)group_->terminate(nullptr);
       throw;
@@ -617,6 +699,13 @@ int gpu_worker_main(std::uint32_t rank, int ctrl_fd, const RealEngineOptions& op
       model::gpu_tp_select_slot(static_cast<int>(slot_id));
       return states[cur_slot].position;
     };
+    ops.prefix_save = [&](std::uint32_t cache_id) -> std::uint32_t {
+      model::gpu_tp_prefix_save(static_cast<int>(cache_id), states[cur_slot]);
+      return states[cur_slot].position;
+    };
+    ops.prefix_restore = [&](std::uint32_t cache_id) -> std::uint32_t {
+      return model::gpu_tp_prefix_restore(static_cast<int>(cache_id), states[cur_slot]);
+    };
     ops.decode_batch = [&](std::uint32_t flags, const std::vector<int>& packed) -> std::uint32_t {
       if ((packed.size() % 3u) != 0u || packed.empty()) {
         throw Error(Error::Code::InvalidArgument, "engine: tp worker bad decode_batch payload");
@@ -635,6 +724,31 @@ int gpu_worker_main(std::uint32_t rank, int ctrl_fd, const RealEngineOptions& op
       model::gpu_decode_batch_tp(geom, profile, *table, sids, toks, poss, states,
                                  greedy_only ? &dummy_toks : nullptr,
                                  greedy_only ? nullptr : &dummy_logits, pv, *rt);
+      return static_cast<std::uint32_t>(B);
+    };
+    ops.mtp_batch_step = [&](std::uint32_t n_verify, const std::vector<int>& packed) -> std::uint32_t {
+      const std::size_t stride = 3u + static_cast<std::size_t>(n_verify);
+      if (n_verify == 0 || packed.empty() || (packed.size() % stride) != 0u) {
+        throw Error(Error::Code::InvalidArgument, "engine: tp worker bad mtp_batch_step payload");
+      }
+      const std::size_t B = packed.size() / stride;
+      std::vector<int> sids(B);
+      std::vector<std::uint32_t> poss(B), next_k(B);
+      std::vector<int> flat_vtoks;
+      flat_vtoks.reserve(B * static_cast<std::size_t>(n_verify));
+      for (std::size_t i = 0; i < B; ++i) {
+        const std::size_t off = i * stride;
+        sids[i] = packed[off + 0];
+        poss[i] = static_cast<std::uint32_t>(packed[off + 1]);
+        next_k[i] = static_cast<std::uint32_t>(packed[off + 2]);
+        for (std::uint32_t j = 0; j < n_verify; ++j) {
+          flat_vtoks.push_back(packed[off + 3u + j]);
+        }
+      }
+      std::vector<std::vector<int>> dummy_ot, dummy_nd;
+      std::vector<std::uint32_t> dummy_acc;
+      model::gpu_mtp_batch_step_tp(geom, profile, *table, sids, flat_vtoks, poss, n_verify, next_k,
+                                   states, &dummy_ot, &dummy_nd, &dummy_acc, pv, *rt);
       return static_cast<std::uint32_t>(B);
     };
     ops.reset = [&]() -> std::uint32_t {
@@ -1380,6 +1494,24 @@ class ReferenceEngine final : public Engine {
       const long v = std::strtol(e, nullptr, 10);
       return v >= 32 ? static_cast<std::uint32_t>(v) : 0u;
     }();
+    const bool prefix_cache_on = []() {
+      const char* e = std::getenv("PT10_PREFIX_CACHE");
+      return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }() && backend_->supports_prefix_cache();
+    const std::uint32_t prefix_block = []() -> std::uint32_t {
+      const char* e = std::getenv("PT10_PREFIX_BLOCK");
+      if (e == nullptr || e[0] == '\0') return 256u;
+      const long v = std::strtol(e, nullptr, 10);
+      return v >= 64 ? static_cast<std::uint32_t>(v) : 256u;
+    }();
+    struct PrefixMeta {
+      bool valid = false;
+      std::vector<int> tokens;
+      std::uint64_t lru = 0;
+    };
+    std::vector<PrefixMeta> prefix_index(
+        prefix_cache_on ? backend_->max_prefix_entries() : 0u);
+    std::uint64_t prefix_lru_tick = 0;
     std::vector<bool> slot_busy(max_slots, false);
     std::vector<CbActive> active;
     active.reserve(max_slots);
@@ -1472,16 +1604,65 @@ class ReferenceEngine final : public Engine {
                 a.sampler_buf.observe(static_cast<std::uint32_t>(id));
               }
             }
-            if (prefill_chunk > 0 && prompt_len > prefill_chunk) {
-              // M22-2 Chunked Prefill：先预填首块 [0, prefill_chunk)；
+            std::uint32_t prefix_hit_len = 0;
+            if (prefix_cache_on && !prefix_index.empty() && prompt_len > prefix_block) {
+              int best_id = -1;
+              std::size_t best_len = 0;
+              for (std::size_t ci = 0; ci < prefix_index.size(); ++ci) {
+                const auto& pm = prefix_index[ci];
+                if (!pm.valid || pm.tokens.size() >= prompt_len || pm.tokens.size() <= best_len) {
+                  continue;
+                }
+                if (std::equal(pm.tokens.begin(), pm.tokens.end(), prompt.begin())) {
+                  best_id = static_cast<int>(ci);
+                  best_len = pm.tokens.size();
+                }
+              }
+              if (best_id >= 0) {
+                prefix_hit_len = backend_->prefix_restore(static_cast<std::uint32_t>(best_id));
+                prefix_index[static_cast<std::size_t>(best_id)].lru = ++prefix_lru_tick;
+                a.pos = prefix_hit_len;
+                a.prefill_done = prefix_hit_len;
+              }
+            }
+            const std::uint32_t rem_prompt = prompt_len - prefix_hit_len;
+            if (prefill_chunk > 0 && rem_prompt > prefill_chunk) {
+              // M22-2 Chunked Prefill：先预填首块 [prefix_hit_len, prefix_hit_len + prefill_chunk)；
               // 传 &a.logits 保持 TP rank0 与 worker 集合通信协议严格对齐（仅末 token 算 lm_head，开销 <0.5ms）。
-              std::vector<int> chunk(prompt.begin(), prompt.begin() + prefill_chunk);
-              backend_->step(chunk, 0, nullptr, &a.logits);
+              std::vector<int> chunk(prompt.begin() + prefix_hit_len,
+                                     prompt.begin() + prefix_hit_len + prefill_chunk);
+              backend_->step(chunk, prefix_hit_len, nullptr, &a.logits);
               a.pos = backend_->position();
-              a.prefill_done = prefill_chunk;
+              a.prefill_done = prefix_hit_len + prefill_chunk;
               a.prefilling = true;
             } else {
-              backend_->step(prompt, 0, nullptr, &a.logits);
+              const std::uint32_t aligned_cache_len =
+                  (prefix_cache_on && !prefix_index.empty() && prompt_len > prefix_block)
+                      ? (((prompt_len - 1u) / prefix_block) * prefix_block)
+                      : 0u;
+              if (aligned_cache_len > prefix_hit_len) {
+                std::vector<int> pfx_chunk(prompt.begin() + prefix_hit_len,
+                                           prompt.begin() + aligned_cache_len);
+                backend_->step(pfx_chunk, prefix_hit_len, nullptr, &a.logits);
+                a.pos = backend_->position();
+                // 选 LRU 槽保存 Exact Block-Aligned Prefix（KV + indexer + GDN + PLE）
+                std::size_t victim = 0;
+                for (std::size_t ci = 0; ci < prefix_index.size(); ++ci) {
+                  if (!prefix_index[ci].valid) {
+                    victim = ci;
+                    break;
+                  }
+                  if (prefix_index[ci].lru < prefix_index[victim].lru) victim = ci;
+                }
+                backend_->prefix_save(static_cast<std::uint32_t>(victim));
+                prefix_index[victim].valid = true;
+                prefix_index[victim].tokens.assign(prompt.begin(),
+                                                   prompt.begin() + aligned_cache_len);
+                prefix_index[victim].lru = ++prefix_lru_tick;
+                prefix_hit_len = aligned_cache_len;
+              }
+              std::vector<int> suffix(prompt.begin() + prefix_hit_len, prompt.end());
+              backend_->step(suffix, prefix_hit_len, nullptr, &a.logits);
               a.t_prefill = Clock::now();
               a.usage.prefill_ms =
                   std::max(std::chrono::duration<double, std::milli>(a.t_prefill - next_job->t_start)
@@ -1591,9 +1772,87 @@ class ReferenceEngine final : public Engine {
           }
         }
       }
+      // 2b. M23-3：当启用 PT10_CB_BATCH_MTP=1 且有 >=2 个同阶活跃 MTP 槽位时，
+      // 合并为单次 M = B * (1 + K) 共享权重验证前向 + 逐槽独立回滚与 blk.40 Graph 草稿。
+      const bool want_batch_mtp = []() {
+        const char* e = std::getenv("PT10_CB_BATCH_MTP");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+      }();
+      std::vector<bool> mtp_batched(active.size(), false);
+      if (want_batch_mtp && backend_->supports_mtp() && backend_->supports_decode_batch()) {
+        std::vector<std::size_t> mtp_idx;
+        std::uint32_t target_nv = 0;
+        for (std::size_t i = 0; i < active.size(); ++i) {
+          if (active[i].use_mtp && !active[i].prefilling && !active[i].drafts.empty()) {
+            const std::uint32_t nv = 1u + static_cast<std::uint32_t>(active[i].drafts.size());
+            if (target_nv == 0) target_nv = nv;
+            if (nv == target_nv) mtp_idx.push_back(i);
+          }
+        }
+        if (mtp_idx.size() >= 2 && target_nv >= 2) {
+          std::vector<int> sids, flat_vtoks;
+          std::vector<std::uint32_t> poss, next_ks;
+          sids.reserve(mtp_idx.size());
+          poss.reserve(mtp_idx.size());
+          next_ks.reserve(mtp_idx.size());
+          flat_vtoks.reserve(mtp_idx.size() * target_nv);
+          for (std::size_t idx : mtp_idx) {
+            const auto& a = active[idx];
+            sids.push_back(static_cast<int>(a.slot_id));
+            poss.push_back(a.pos);
+            const std::uint32_t rem = a.max_new > a.completion ? (a.max_new - a.completion) : 0u;
+            const std::uint32_t nk = rem > 1 ? std::min<std::uint32_t>(a.mtp_k, rem - 1) : 0u;
+            next_ks.push_back(nk);
+            flat_vtoks.push_back(a.cur_token);
+            for (int d : a.drafts) flat_vtoks.push_back(d);
+            mtp_batched[idx] = true;
+          }
+          std::vector<std::vector<int>> out_toks, out_drafts;
+          std::vector<std::uint32_t> out_acc;
+          try {
+            backend_->mtp_batch_step(sids, flat_vtoks, poss, target_nv, next_ks, &out_toks,
+                                     &out_drafts, &out_acc);
+            for (std::size_t b = 0; b < mtp_idx.size(); ++b) {
+              auto& a = active[mtp_idx[b]];
+              a.pos += out_acc[b] + 1u;
+              for (int ot : out_toks[b]) {
+                a.cur_token = ot;
+                if (!cb_emit_token(a, static_cast<std::uint32_t>(ot))) break;
+              }
+              a.drafts = std::move(out_drafts[b]);
+            }
+          } catch (...) {
+            auto ex = std::current_exception();
+            for (std::size_t idx : mtp_idx) {
+              auto& a = active[idx];
+              slot_busy[a.slot_id] = false;
+              {
+                std::lock_guard<std::mutex> jlk(a.job->mu);
+                a.job->ex = ex;
+                a.job->done = true;
+              }
+              a.job->cv.notify_one();
+              a.finished = true;
+            }
+          }
+          for (std::size_t i = 0; i < active.size();) {
+            if (active[i].finished) {
+              const std::uint32_t freed = active[i].slot_id;
+              if (slot_busy[freed]) {
+                cb_finish_active(active[i]);
+                slot_busy[freed] = false;
+              }
+              active.erase(active.begin() + static_cast<std::ptrdiff_t>(i));
+              mtp_batched.erase(mtp_batched.begin() + static_cast<std::ptrdiff_t>(i));
+            } else {
+              ++i;
+            }
+          }
+        }
+      }
       for (std::size_t i = 0; i < active.size();) {
         auto& a = active[i];
-        if (a.prefilling || (ran_batch_decode && !a.use_mtp)) {
+        if (a.prefilling || (ran_batch_decode && !a.use_mtp) || mtp_batched[i]) {
           ++i;
           continue;
         }

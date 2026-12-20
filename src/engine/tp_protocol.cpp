@@ -45,7 +45,7 @@ std::uint64_t get_u64(const std::uint8_t* p) {
 
 bool valid_frame_type(std::uint8_t t) {
   return t >= static_cast<std::uint8_t>(FrameType::kReset) &&
-         t <= static_cast<std::uint8_t>(FrameType::kDecodeBatch);
+         t <= static_cast<std::uint8_t>(FrameType::kMtpBatchStep);
 }
 
 void set_error(std::string* error, const std::string& msg) {
@@ -89,6 +89,9 @@ const char* frame_type_name(FrameType type) noexcept {
     case FrameType::kMtpStep: return "MTP_STEP";
     case FrameType::kSelectSlot: return "SELECT_SLOT";
     case FrameType::kDecodeBatch: return "DECODE_BATCH";
+    case FrameType::kPrefixSave: return "PREFIX_SAVE";
+    case FrameType::kPrefixRestore: return "PREFIX_RESTORE";
+    case FrameType::kMtpBatchStep: return "MTP_BATCH_STEP";
   }
   return "UNKNOWN";
 }
@@ -227,6 +230,24 @@ Frame make_select_slot_frame(std::uint32_t slot_id) {
 Frame make_decode_batch_frame(std::uint32_t flags, const std::vector<int>& packed_triplets) {
   Frame f = make_step_frame(flags, packed_triplets);
   f.type = FrameType::kDecodeBatch;
+  return f;
+}
+
+Frame make_prefix_save_frame(std::uint32_t cache_id) {
+  Frame f = make_step_frame(cache_id, {});
+  f.type = FrameType::kPrefixSave;
+  return f;
+}
+
+Frame make_prefix_restore_frame(std::uint32_t cache_id) {
+  Frame f = make_step_frame(cache_id, {});
+  f.type = FrameType::kPrefixRestore;
+  return f;
+}
+
+Frame make_mtp_batch_step_frame(std::uint32_t k_draft, const std::vector<int>& packed) {
+  Frame f = make_step_frame(k_draft, packed);
+  f.type = FrameType::kMtpBatchStep;
   return f;
 }
 

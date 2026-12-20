@@ -70,7 +70,8 @@ int run_worker_loop(int ctrl_fd, WorkerOps& ops) {
       case FrameType::kStep:
       case FrameType::kMtpPrefill:
       case FrameType::kMtpStep:
-      case FrameType::kDecodeBatch: {
+      case FrameType::kDecodeBatch:
+      case FrameType::kMtpBatchStep: {
         StepPayload sp;
         std::string perr;
         if (!parse_step_payload(frame.payload, &sp, &perr)) {
@@ -81,8 +82,11 @@ int run_worker_loop(int ctrl_fd, WorkerOps& ops) {
                          ? ops.mtp_prefill
                          : (frame.type == FrameType::kMtpStep
                                 ? ops.mtp_step
-                                : (frame.type == FrameType::kDecodeBatch ? ops.decode_batch
-                                                                         : ops.step));
+                                : (frame.type == FrameType::kDecodeBatch
+                                       ? ops.decode_batch
+                                       : (frame.type == FrameType::kMtpBatchStep
+                                              ? ops.mtp_batch_step
+                                              : ops.step)));
           if (!fn) {
             throw Error(Error::Code::Internal,
                         std::string("tp worker: no handler installed for ") +
@@ -100,15 +104,21 @@ int run_worker_loop(int ctrl_fd, WorkerOps& ops) {
         }
         break;
       }
-      case FrameType::kSelectSlot: {
+      case FrameType::kSelectSlot:
+      case FrameType::kPrefixSave:
+      case FrameType::kPrefixRestore: {
         StepPayload sp;
         std::string perr;
         if (!parse_step_payload(frame.payload, &sp, &perr)) {
           return send_err(ctrl_fd, Error::Code::InvalidArgument,
-                          "bad SELECT_SLOT frame: " + perr);
+                          "bad slot/prefix frame: " + perr);
         }
         try {
-          const std::uint32_t pos = ops.select_slot ? ops.select_slot(sp.start_pos) : last_pos;
+          auto& fn = frame.type == FrameType::kSelectSlot
+                         ? ops.select_slot
+                         : (frame.type == FrameType::kPrefixSave ? ops.prefix_save
+                                                                 : ops.prefix_restore);
+          const std::uint32_t pos = fn ? fn(sp.start_pos) : last_pos;
           last_pos = pos;
           if (send_ok(ctrl_fd, pos, current_peak()) != 0) return 1;
         } catch (const Error& e) {
@@ -517,6 +527,41 @@ void TpWorkerGroup::send_decode_batch(const std::vector<int>& packed_triplets,
     std::string err;
     if (write_frame_fd(c.fd, frame, &err) != FrameIo::kOk) {
       fail("tp: failed to send DECODE_BATCH to worker rank " + std::to_string(c.rank), err);
+    }
+  }
+}
+
+std::vector<std::uint32_t> TpWorkerGroup::prefix_save_all(std::uint32_t cache_id) {
+  check_workers_alive("before PREFIX_SAVE");
+  const Frame frame = make_prefix_save_frame(cache_id);
+  for (auto& c : channels_) {
+    std::string err;
+    if (write_frame_fd(c.fd, frame, &err) != FrameIo::kOk) {
+      fail("tp: failed to send PREFIX_SAVE to worker rank " + std::to_string(c.rank), err);
+    }
+  }
+  return wait_step_replies();
+}
+
+std::vector<std::uint32_t> TpWorkerGroup::prefix_restore_all(std::uint32_t cache_id) {
+  check_workers_alive("before PREFIX_RESTORE");
+  const Frame frame = make_prefix_restore_frame(cache_id);
+  for (auto& c : channels_) {
+    std::string err;
+    if (write_frame_fd(c.fd, frame, &err) != FrameIo::kOk) {
+      fail("tp: failed to send PREFIX_RESTORE to worker rank " + std::to_string(c.rank), err);
+    }
+  }
+  return wait_step_replies();
+}
+
+void TpWorkerGroup::send_mtp_batch_step(const std::vector<int>& packed, std::uint32_t k_draft) {
+  check_workers_alive("before MTP_BATCH_STEP");
+  const Frame frame = make_mtp_batch_step_frame(k_draft, packed);
+  for (auto& c : channels_) {
+    std::string err;
+    if (write_frame_fd(c.fd, frame, &err) != FrameIo::kOk) {
+      fail("tp: failed to send MTP_BATCH_STEP to worker rank " + std::to_string(c.rank), err);
     }
   }
 }

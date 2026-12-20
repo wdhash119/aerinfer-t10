@@ -312,12 +312,25 @@ __device__ __forceinline__ void mma_m16n8k8_f32_f16(
 #endif
 }
 
-template <int HD>
+__device__ __forceinline__ void load_kv4_to_h2(const float* src, __half2* dst) {
+  const float4 fv = *reinterpret_cast<const float4*>(src);
+  dst[0] = __floats2half2_rn(fv.x, fv.y);
+  dst[1] = __floats2half2_rn(fv.z, fv.w);
+}
+
+__device__ __forceinline__ void load_kv4_to_h2(const __half* src, __half2* dst) {
+  const __half2* s = reinterpret_cast<const __half2*>(src);
+  dst[0] = s[0];
+  dst[1] = s[1];
+}
+
+template <int HD, typename KvT = float>
 __global__ __launch_bounds__(128) void full_attn_flash_tc_kernel(
-    const float* __restrict__ q_batch, long long q_stride, const float* __restrict__ keys,
-    const float* __restrict__ values, long long kv_stride, long long n_heads,
+    const float* __restrict__ q_batch, long long q_stride, const KvT* __restrict__ keys,
+    const KvT* __restrict__ values, long long kv_stride, long long n_heads,
     long long n_kv_heads, const float* __restrict__ gates, long long gate_stride,
-    float* __restrict__ ys, long long y_stride, long long ntok, long long pos_base) {
+    float* __restrict__ ys, long long y_stride, long long ntok, long long pos_base,
+    long long gqa, long long q_head_base, long long kv_head_base) {
   constexpr int kBr = 64;
   constexpr int kBc = 32;
   constexpr int kPad = 8;
@@ -338,9 +351,9 @@ __global__ __launch_bounds__(128) void full_attn_flash_tc_kernel(
   const int gid = lane >> 2;    // 0..7
   const int tid_g = lane & 3;   // 0..3
 
-  const long long kh = h / (n_heads / n_kv_heads);
-  const float* __restrict__ kbase = keys + kh * HD;
-  const float* __restrict__ vbase = values + kh * HD;
+  const long long kh = (q_head_base + h) / gqa - kv_head_base;
+  const KvT* __restrict__ kbase = keys + kh * HD;
+  const KvT* __restrict__ vbase = values + kh * HD;
 
   const long long row0 = q_start + warp * 16 + gid;
   const long long row1 = row0 + 8;
@@ -399,9 +412,7 @@ __global__ __launch_bounds__(128) void full_attn_flash_tc_kernel(
       const long long kv_pos = kv_start + r;
       __half2* dst = reinterpret_cast<__half2*>(sh_kv + r * kLdm + c4 * 4);
       if (kv_pos < max_kv) {
-        const float4 fv = *reinterpret_cast<const float4*>(kbase + kv_pos * kv_stride + c4 * 4);
-        dst[0] = __floats2half2_rn(fv.x, fv.y);
-        dst[1] = __floats2half2_rn(fv.z, fv.w);
+        load_kv4_to_h2(kbase + kv_pos * kv_stride + c4 * 4, dst);
       } else {
         dst[0] = __floats2half2_rn(0.0f, 0.0f);
         dst[1] = __floats2half2_rn(0.0f, 0.0f);
@@ -508,9 +519,7 @@ __global__ __launch_bounds__(128) void full_attn_flash_tc_kernel(
       const long long kv_pos = kv_start + r;
       __half2* dst = reinterpret_cast<__half2*>(sh_kv + r * kLdm + c4 * 4);
       if (kv_pos < max_kv) {
-        const float4 fv = *reinterpret_cast<const float4*>(vbase + kv_pos * kv_stride + c4 * 4);
-        dst[0] = __floats2half2_rn(fv.x, fv.y);
-        dst[1] = __floats2half2_rn(fv.z, fv.w);
+        load_kv4_to_h2(vbase + kv_pos * kv_stride + c4 * 4, dst);
       } else {
         dst[0] = __floats2half2_rn(0.0f, 0.0f);
         dst[1] = __floats2half2_rn(0.0f, 0.0f);
@@ -614,12 +623,12 @@ void gpu_full_attn_batch_dense(const float* q_batch, std::int64_t q_stride, cons
       full_attn_flash_tc_kernel<128><<<fgrid, fblock, 0, s>>>(
           q_batch, (long long)q_stride, keys, values, (long long)kv_stride, (long long)n_heads,
           (long long)n_kv_heads, gates, (long long)gate_stride, ys, (long long)y_stride,
-          (long long)ntok, pos_base_ll);
+          (long long)ntok, pos_base_ll, (long long)(n_heads / n_kv_heads), 0LL, 0LL);
     } else {
       full_attn_flash_tc_kernel<256><<<fgrid, fblock, 0, s>>>(
           q_batch, (long long)q_stride, keys, values, (long long)kv_stride, (long long)n_heads,
           (long long)n_kv_heads, gates, (long long)gate_stride, ys, (long long)y_stride,
-          (long long)ntok, pos_base_ll);
+          (long long)ntok, pos_base_ll, (long long)(n_heads / n_kv_heads), 0LL, 0LL);
     }
     ck(cudaGetLastError(), "gpu_full_attn_batch_dense flash_tc launch");
     return;
@@ -695,6 +704,270 @@ void gpu_full_attn_batch_dense_dpos(const float* q_batch, std::int64_t q_stride,
     }
   }
   ck(cudaGetLastError(), "gpu_full_attn_batch_dense_dpos launch");
+}
+
+// M23-1: FP16 KV Cache 批量稠密在线 Softmax（用于 ntok < 64 或 MTP Verify d_pos）
+template <int VEC, bool FULL>
+__global__ __launch_bounds__(kAttnThreads) void full_attn_batch_fast_kv_f16_kernel(
+    const float* __restrict__ q_batch, long long q_stride, const __half* __restrict__ keys,
+    const __half* __restrict__ values, long long kv_stride, long long n_heads,
+    long long n_kv_heads, long long head_dim, const float* __restrict__ gates,
+    long long gate_stride, float* __restrict__ ys, long long y_stride, long long pos_base,
+    const std::int32_t* __restrict__ d_pos_base, long long gqa, long long q_head_base,
+    long long kv_head_base) {
+  constexpr int kVecDim = 4 * VEC;
+  __shared__ float sh_m[kAttnWarps];
+  __shared__ float sh_l[kAttnWarps];
+  __shared__ float sh_acc[kAttnWarps * kAttnShStride];
+
+  const long long blk = (long long)blockIdx.x;
+  const long long t = blk / n_heads;
+  const long long h = blk - t * n_heads;
+  const long long pb = (d_pos_base != nullptr) ? static_cast<long long>(*d_pos_base) : pos_base;
+  const long long n_pos = pb + t + 1;
+  const float* q = q_batch + t * q_stride;
+  const float* gate = gates + t * gate_stride;
+  float* y = ys + t * y_stride;
+
+  const int tid = (int)threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const long long kh = (q_head_base + h) / gqa - kv_head_base;
+  const float* qh = q + h * head_dim;
+  const __half* kbase = keys + kh * head_dim;
+  const __half* vbase = values + kh * head_dim;
+  const int dim_base = lane * kVecDim;
+  const bool lane_full = FULL || (dim_base + kVecDim <= (int)head_dim);
+
+  float qreg[kVecDim];
+  if (lane_full) {
+#pragma unroll
+    for (int j = 0; j < VEC; ++j) {
+      const float4 qv = *reinterpret_cast<const float4*>(qh + dim_base + 4 * j);
+      qreg[4 * j + 0] = qv.x;
+      qreg[4 * j + 1] = qv.y;
+      qreg[4 * j + 2] = qv.z;
+      qreg[4 * j + 3] = qv.w;
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < kVecDim; ++i) {
+      const int d = dim_base + i;
+      qreg[i] = (d < (int)head_dim) ? qh[d] : 0.0f;
+    }
+  }
+
+  const float scale = rsqrtf((float)head_dim);
+  float m = -INFINITY;
+  float l = 0.0f;
+  float acc[kVecDim];
+#pragma unroll
+  for (int i = 0; i < kVecDim; ++i) acc[i] = 0.0f;
+
+  for (long long pos = warp; pos < n_pos; pos += kAttnWarps) {
+    const __half* kk = kbase + pos * kv_stride;
+    float dot = 0.0f;
+    if (lane_full) {
+#pragma unroll
+      for (int j = 0; j < VEC; ++j) {
+        const __half2* kh2 = reinterpret_cast<const __half2*>(kk + dim_base + 4 * j);
+        const float2 f0 = __half22float2(kh2[0]);
+        const float2 f1 = __half22float2(kh2[1]);
+        dot += qreg[4 * j + 0] * f0.x + qreg[4 * j + 1] * f0.y +
+               qreg[4 * j + 2] * f1.x + qreg[4 * j + 3] * f1.y;
+      }
+    } else {
+#pragma unroll
+      for (int i = 0; i < kVecDim; ++i) {
+        const int d = dim_base + i;
+        if (d < (int)head_dim) dot += qreg[i] * __half2float(kk[d]);
+      }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
+    const float s = dot * scale;
+    const float m_new = fmaxf(m, s);
+    const float alpha = (m == -INFINITY) ? 0.0f : expf(m - m_new);
+    const float p = expf(s - m_new);
+    l = l * alpha + p;
+    const __half* vv = vbase + pos * kv_stride;
+    if (lane_full) {
+#pragma unroll
+      for (int j = 0; j < VEC; ++j) {
+        const __half2* vh2 = reinterpret_cast<const __half2*>(vv + dim_base + 4 * j);
+        const float2 f0 = __half22float2(vh2[0]);
+        const float2 f1 = __half22float2(vh2[1]);
+        acc[4 * j + 0] = acc[4 * j + 0] * alpha + p * f0.x;
+        acc[4 * j + 1] = acc[4 * j + 1] * alpha + p * f0.y;
+        acc[4 * j + 2] = acc[4 * j + 2] * alpha + p * f1.x;
+        acc[4 * j + 3] = acc[4 * j + 3] * alpha + p * f1.y;
+      }
+    } else {
+#pragma unroll
+      for (int i = 0; i < kVecDim; ++i) {
+        const int d = dim_base + i;
+        if (d < (int)head_dim) acc[i] = acc[i] * alpha + p * __half2float(vv[d]);
+      }
+    }
+    m = m_new;
+  }
+
+  if (lane == 0) {
+    sh_m[warp] = m;
+    sh_l[warp] = l;
+  }
+#pragma unroll
+  for (int i = 0; i < kVecDim; ++i) {
+    const int d = dim_base + i;
+    if (d < (int)head_dim) sh_acc[warp * kAttnShStride + d] = acc[i];
+  }
+  __syncthreads();
+  float gmax = -INFINITY;
+#pragma unroll
+  for (int w = 0; w < kAttnWarps; ++w) gmax = fmaxf(gmax, sh_m[w]);
+  if (tid < (int)head_dim) {
+    const int d = tid;
+    float denom = 0.0f;
+    float numer = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kAttnWarps; ++w) {
+      const float mw = sh_m[w];
+      if (mw == -INFINITY) continue;
+      const float f = expf(mw - gmax);
+      denom += sh_l[w] * f;
+      numer += sh_acc[w * kAttnShStride + d] * f;
+    }
+    const float res = numer / denom;
+    const long long off = h * head_dim + d;
+    y[off] = res / (1.0f + expf(-gate[off]));
+  }
+}
+
+void gpu_full_attn_batch_dense_kv_f16(const float* q_batch, std::int64_t q_stride,
+                                      const void* keys_f16, const void* values_f16,
+                                      std::int64_t kv_stride, std::int64_t n_heads,
+                                      std::int64_t n_kv_heads, std::int64_t head_dim,
+                                      const float* gates, std::int64_t gate_stride, float* ys,
+                                      std::int64_t y_stride, std::int64_t ntok,
+                                      std::uint32_t pos_base, void* stream, std::int64_t gqa,
+                                      std::int64_t q_head_base, std::int64_t kv_head_base) {
+  if (n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 ||
+      (gqa <= 0 && n_heads % n_kv_heads != 0) || head_dim > 256 || ntok < 0) {
+    throw Error(Error::Code::InvalidArgument, "gpu_full_attn_batch_dense_kv_f16: invalid args");
+  }
+  if (ntok == 0) return;
+  const long long eff_gqa = (gqa > 0) ? (long long)gqa : (long long)(n_heads / n_kv_heads);
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const __half* kf = static_cast<const __half*>(keys_f16);
+  const __half* vf = static_cast<const __half*>(values_f16);
+  const long long pos_base_ll = (long long)pos_base;
+  if (prefill_flash_attn_enabled() && ntok >= 64 && (head_dim == 128 || head_dim == 256) &&
+      (q_stride % 4 == 0) && (kv_stride % 4 == 0) &&
+      ((reinterpret_cast<std::uintptr_t>(q_batch) & 15u) == 0) &&
+      ((reinterpret_cast<std::uintptr_t>(kf) & 7u) == 0) &&
+      ((reinterpret_cast<std::uintptr_t>(vf) & 7u) == 0)) {
+    const dim3 fgrid((unsigned)((ntok + 63) / 64), (unsigned)n_heads);
+    const dim3 fblock(128);
+    if (head_dim == 128) {
+      full_attn_flash_tc_kernel<128, __half><<<fgrid, fblock, 0, s>>>(
+          q_batch, (long long)q_stride, kf, vf, (long long)kv_stride, (long long)n_heads,
+          (long long)n_kv_heads, gates, (long long)gate_stride, ys, (long long)y_stride,
+          (long long)ntok, pos_base_ll, eff_gqa, (long long)q_head_base, (long long)kv_head_base);
+    } else {
+      full_attn_flash_tc_kernel<256, __half><<<fgrid, fblock, 0, s>>>(
+          q_batch, (long long)q_stride, kf, vf, (long long)kv_stride, (long long)n_heads,
+          (long long)n_kv_heads, gates, (long long)gate_stride, ys, (long long)y_stride,
+          (long long)ntok, pos_base_ll, eff_gqa, (long long)q_head_base, (long long)kv_head_base);
+    }
+    ck(cudaGetLastError(), "gpu_full_attn_batch_dense_kv_f16 flash_tc launch");
+    return;
+  }
+  const dim3 grid((unsigned)(ntok * n_heads));
+  const dim3 block(kAttnThreads);
+  if (head_dim <= 128) {
+    if (head_dim == 128) {
+      full_attn_batch_fast_kv_f16_kernel<1, true><<<grid, block, 0, s>>>(
+          q_batch, (long long)q_stride, kf, vf, (long long)kv_stride, (long long)n_heads,
+          (long long)n_kv_heads, (long long)head_dim, gates, (long long)gate_stride, ys,
+          (long long)y_stride, pos_base_ll, nullptr, eff_gqa, (long long)q_head_base,
+          (long long)kv_head_base);
+    } else {
+      full_attn_batch_fast_kv_f16_kernel<1, false><<<grid, block, 0, s>>>(
+          q_batch, (long long)q_stride, kf, vf, (long long)kv_stride, (long long)n_heads,
+          (long long)n_kv_heads, (long long)head_dim, gates, (long long)gate_stride, ys,
+          (long long)y_stride, pos_base_ll, nullptr, eff_gqa, (long long)q_head_base,
+          (long long)kv_head_base);
+    }
+  } else {
+    if (head_dim == 256) {
+      full_attn_batch_fast_kv_f16_kernel<2, true><<<grid, block, 0, s>>>(
+          q_batch, (long long)q_stride, kf, vf, (long long)kv_stride, (long long)n_heads,
+          (long long)n_kv_heads, (long long)head_dim, gates, (long long)gate_stride, ys,
+          (long long)y_stride, pos_base_ll, nullptr, eff_gqa, (long long)q_head_base,
+          (long long)kv_head_base);
+    } else {
+      full_attn_batch_fast_kv_f16_kernel<2, false><<<grid, block, 0, s>>>(
+          q_batch, (long long)q_stride, kf, vf, (long long)kv_stride, (long long)n_heads,
+          (long long)n_kv_heads, (long long)head_dim, gates, (long long)gate_stride, ys,
+          (long long)y_stride, pos_base_ll, nullptr, eff_gqa, (long long)q_head_base,
+          (long long)kv_head_base);
+    }
+  }
+  ck(cudaGetLastError(), "gpu_full_attn_batch_dense_kv_f16 launch");
+}
+
+void gpu_full_attn_batch_dense_kv_f16_dpos(const float* q_batch, std::int64_t q_stride,
+                                           const void* keys_f16, const void* values_f16,
+                                           std::int64_t kv_stride, std::int64_t n_heads,
+                                           std::int64_t n_kv_heads, std::int64_t head_dim,
+                                           const float* gates, std::int64_t gate_stride, float* ys,
+                                           std::int64_t y_stride, std::int64_t ntok,
+                                           const std::int32_t* d_pos_base, void* stream,
+                                           std::int64_t gqa, std::int64_t q_head_base,
+                                           std::int64_t kv_head_base) {
+  if (n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 ||
+      (gqa <= 0 && n_heads % n_kv_heads != 0) || head_dim > 256 || ntok < 0 ||
+      d_pos_base == nullptr) {
+    throw Error(Error::Code::InvalidArgument,
+                "gpu_full_attn_batch_dense_kv_f16_dpos: invalid args");
+  }
+  if (ntok == 0) return;
+  const long long eff_gqa = (gqa > 0) ? (long long)gqa : (long long)(n_heads / n_kv_heads);
+  const dim3 grid((unsigned)(ntok * n_heads));
+  const dim3 block(kAttnThreads);
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const __half* kf = static_cast<const __half*>(keys_f16);
+  const __half* vf = static_cast<const __half*>(values_f16);
+  if (head_dim <= 128) {
+    if (head_dim == 128) {
+      full_attn_batch_fast_kv_f16_kernel<1, true><<<grid, block, 0, s>>>(
+          q_batch, (long long)q_stride, kf, vf, (long long)kv_stride, (long long)n_heads,
+          (long long)n_kv_heads, (long long)head_dim, gates, (long long)gate_stride, ys,
+          (long long)y_stride, 0, d_pos_base, eff_gqa, (long long)q_head_base,
+          (long long)kv_head_base);
+    } else {
+      full_attn_batch_fast_kv_f16_kernel<1, false><<<grid, block, 0, s>>>(
+          q_batch, (long long)q_stride, kf, vf, (long long)kv_stride, (long long)n_heads,
+          (long long)n_kv_heads, (long long)head_dim, gates, (long long)gate_stride, ys,
+          (long long)y_stride, 0, d_pos_base, eff_gqa, (long long)q_head_base,
+          (long long)kv_head_base);
+    }
+  } else {
+    if (head_dim == 256) {
+      full_attn_batch_fast_kv_f16_kernel<2, true><<<grid, block, 0, s>>>(
+          q_batch, (long long)q_stride, kf, vf, (long long)kv_stride, (long long)n_heads,
+          (long long)n_kv_heads, (long long)head_dim, gates, (long long)gate_stride, ys,
+          (long long)y_stride, 0, d_pos_base, eff_gqa, (long long)q_head_base,
+          (long long)kv_head_base);
+    } else {
+      full_attn_batch_fast_kv_f16_kernel<2, false><<<grid, block, 0, s>>>(
+          q_batch, (long long)q_stride, kf, vf, (long long)kv_stride, (long long)n_heads,
+          (long long)n_kv_heads, (long long)head_dim, gates, (long long)gate_stride, ys,
+          (long long)y_stride, 0, d_pos_base, eff_gqa, (long long)q_head_base,
+          (long long)kv_head_base);
+    }
+  }
+  ck(cudaGetLastError(), "gpu_full_attn_batch_dense_kv_f16_dpos launch");
 }
 
 }  // namespace pt10::kernels
