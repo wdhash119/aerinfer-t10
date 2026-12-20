@@ -178,6 +178,42 @@ inline bool parse_tp_graph_enabled() {
   return e != nullptr && e[0] == '1' && e[1] == '\0';
 }
 
+inline bool parse_prefill_comm_overlap() {
+  const char* e = std::getenv("PT10_PREFILL_COMM_OVERLAP");
+  return e != nullptr && e[0] == '1' && e[1] == '\0';
+}
+
+struct TpPrefillOverlapCtx {
+  cudaStream_t comm_stream = nullptr;
+  cudaEvent_t ev_comp[8] = {};
+  cudaEvent_t ev_done = nullptr;
+  void ensure() {
+    if (comm_stream != nullptr) return;
+    if (cudaError_t e = cudaStreamCreateWithFlags(&comm_stream, cudaStreamNonBlocking);
+        e != cudaSuccess) {
+      throw Error(Error::Code::Internal, "tp prefill overlap comm_stream create",
+                  cudaGetErrorString(e));
+    }
+    for (int i = 0; i < 8; ++i) {
+      if (cudaError_t e = cudaEventCreateWithFlags(&ev_comp[i], cudaEventDisableTiming);
+          e != cudaSuccess) {
+        throw Error(Error::Code::Internal, "tp prefill overlap ev_comp create",
+                    cudaGetErrorString(e));
+      }
+    }
+    if (cudaError_t e = cudaEventCreateWithFlags(&ev_done, cudaEventDisableTiming);
+        e != cudaSuccess) {
+      throw Error(Error::Code::Internal, "tp prefill overlap ev_done create",
+                  cudaGetErrorString(e));
+    }
+  }
+};
+
+inline TpPrefillOverlapCtx& tp_prefill_overlap_ctx() {
+  static TpPrefillOverlapCtx* ctx = new TpPrefillOverlapCtx();
+  return *ctx;
+}
+
 struct CommStreamGuard {
   void* prev = nullptr;
   explicit CommStreamGuard(cudaStream_t s) : prev(parallel::detail::get_comm_stream()) {
@@ -1289,11 +1325,18 @@ inline int& active_tp_slot_ref() {
   return slot;
 }
 
-inline TpStateCache& tp_state_cache() {
+inline TpStateCache& tp_state_cache_for(int slot_id) {
   static TpStateCache* slots[kMaxTpSlots] = {};
-  const int s = active_tp_slot_ref();
-  if (slots[s] == nullptr) slots[s] = new TpStateCache();
-  return *slots[s];
+  if (slot_id < 0 || slot_id >= kMaxTpSlots) {
+    throw Error(Error::Code::InvalidArgument, "tp_state_cache_for: slot_id out of range",
+                std::to_string(slot_id));
+  }
+  if (slots[slot_id] == nullptr) slots[slot_id] = new TpStateCache();
+  return *slots[slot_id];
+}
+
+inline TpStateCache& tp_state_cache() {
+  return tp_state_cache_for(active_tp_slot_ref());
 }
 
 inline void tp_state_cache_free_buffers(TpStateCache& c, int cur_dev) {
@@ -2382,6 +2425,13 @@ class TpFastForward {
   RawExps make_exps(const std::string& name, std::uint64_t n_experts,
                     std::uint64_t rows_per_exp, std::uint64_t cols, const char* what);
 
+ public:
+  bool run_decode_batch(const std::vector<int>& slot_ids,
+                        const std::vector<std::uint32_t>& positions,
+                        std::vector<GpuModelState>& slot_states, std::vector<int>* out_tokens,
+                        std::vector<std::vector<float>>* out_logits);
+
+ private:
   void init_embedding();
   void init_embedding_decode(void* row_raw, float* partial, float* dst_stack, int token_idx = 0);
   void run_layer(std::uint32_t l);
@@ -2430,6 +2480,8 @@ class TpFastForward {
   bool dev_route_prepare();
   void ensure_batch_buffers();
   void allreduce_batch(float* buf, std::size_t n_floats);
+  void gemv_multi_allreduce_overlap(const DevWeight& w, const float* in_b, std::size_t in_stride,
+                                    float* out_b, std::size_t ntok);
   void slice_gemv_multi(const RawExps& r, const void* dslice, const float* x, std::int64_t m,
                         float* y) const;
   void slice_gemv(const RawExps& r, const void* dslice, const float* x, float* y) const;
@@ -4928,9 +4980,10 @@ void TpFastForward::gdn_batch_step(const float* Xb, float* out_b) {
   }
   prefill::gdn_out_norm_batch(head_out, hv_stride, qkvz, 2ll * kd + vd, qkvz_rows, w.ssm_norm,
                               v_heads, hd_v, g_.eps, ntok, gated, vd, stream_);
-  gemv_multi_dev(w.ssm_out, gated, ntok, out_b, stream_);
   if (gdn_shard_) {
-    allreduce_batch(out_b, ntok_ * g_.hidden);
+    gemv_multi_allreduce_overlap(w.ssm_out, gated, static_cast<std::size_t>(vd), out_b, ntok_);
+  } else {
+    gemv_multi_dev(w.ssm_out, gated, ntok, out_b, stream_);
   }
 }
 
@@ -5319,15 +5372,14 @@ void TpFastForward::full_attn_batch_step(const float* Xb, float* out_b) {
     const long long offset = static_cast<long long>(w.attn_o_cols_begin - w.comb_base);
     const bool full_cols = (offset == 0 && w.attn_o.cols == static_cast<std::uint64_t>(qdim));
     if (full_cols) {
-      gemv_multi_dev(w.attn_o, y_b, ntok, out_b);
+      gemv_multi_allreduce_overlap(w.attn_o, y_b, static_cast<std::size_t>(qdim), out_b, ntok_);
     } else {
       for (long long t = 0; t < ntok; ++t) {
         gemv_dev(w.attn_o, y_b + static_cast<std::size_t>(t) * qdim + offset,
                  out_b + static_cast<std::size_t>(t) * hidden);
       }
+      allreduce_batch(out_b, ntok_ * hidden);
     }
-    // M12-1：整层 [ntok,hidden] 一次（或按交换池分块）allreduce，替代逐 token。
-    allreduce_batch(out_b, ntok_ * hidden);
   } else {
     if (w.attn_o.cols != static_cast<std::uint64_t>(qdim)) {
       for (long long t = 0; t < ntok; ++t) {
@@ -5481,6 +5533,39 @@ void TpFastForward::allreduce_batch(float* buf, std::size_t n_floats) {
     parallel::tp_allreduce_sum(rt_, buf + off, n);
     off += n;
   }
+}
+
+void TpFastForward::gemv_multi_allreduce_overlap(const DevWeight& w, const float* in_b,
+                                                 std::size_t in_stride, float* out_b,
+                                                 std::size_t ntok) {
+  const std::size_t hidden = g_.hidden;
+  if (!parse_prefill_comm_overlap() || stream_ != nullptr || tp_.tp() <= 1 || ntok < 256) {
+    gemv_multi_dev(w, in_b, static_cast<std::int64_t>(ntok), out_b, stream_);
+    allreduce_batch(out_b, ntok * hidden);
+    return;
+  }
+  TpPrefillOverlapCtx& ov = tp_prefill_overlap_ctx();
+  ov.ensure();
+  const std::size_t max_floats = parallel::tp_allreduce_max_floats(rt_);
+  const std::size_t max_toks = std::max<std::size_t>(64, (max_floats / hidden) & ~std::size_t(7));
+  const std::size_t target_toks = std::max<std::size_t>(64, ((ntok + 3u) / 4u + 7u) & ~std::size_t(7));
+  const std::size_t chunk_toks = std::min<std::size_t>(max_toks, target_toks);
+  int ci = 0;
+  for (std::size_t t0 = 0; t0 < ntok; t0 += chunk_toks) {
+    const std::size_t ct = std::min<std::size_t>(chunk_toks, ntok - t0);
+    gemv_multi_dev(w, in_b + t0 * in_stride, static_cast<std::int64_t>(ct),
+                   out_b + t0 * hidden, nullptr);
+    const int ev_idx = ci & 7;
+    ck(cudaEventRecord(ov.ev_comp[ev_idx], nullptr), "tp overlap ev_comp record");
+    ck(cudaStreamWaitEvent(ov.comm_stream, ov.ev_comp[ev_idx], 0), "tp overlap wait ev_comp");
+    {
+      CommStreamGuard guard(ov.comm_stream);
+      allreduce_batch(out_b + t0 * hidden, ct * hidden);
+    }
+    ++ci;
+  }
+  ck(cudaEventRecord(ov.ev_done, ov.comm_stream), "tp overlap ev_done record");
+  ck(cudaStreamWaitEvent(nullptr, ov.ev_done, 0), "tp overlap wait ev_done");
 }
 
 // M8-3（T-38）+ M9-3（T-50）：TP 路径 MoE 预填批处理（逐位对齐版）。
@@ -5691,9 +5776,83 @@ void TpFastForward::moe_batch_step(const float* Xb, float* out_b) {
   }
 
   // 4) 共享专家批量（与旧 TP 语义一致：shared_split 在 allreduce 前加入本地 partial，
-  //    Replicated shared 在 allreduce 后加入；均用 FFMA 口径 add_scaled_rows_dev）。
+  //    Replicated shared 在 allreduce 后加入；M21-1 在 PT10_PREFILL_COMM_OVERLAP=1 时与
+  //    allreduce_batch 跨流重叠）。
+  const bool want_ov = parse_prefill_comm_overlap() && stream_ == nullptr && tp_.tp() > 1 &&
+                       ntok_ >= 256;
   float* sh_b = nullptr;
   float* sgate_b = nullptr;
+  if (m.has_shared && !m.shared_split && want_ov) {
+    TpPrefillOverlapCtx& ov = tp_prefill_overlap_ctx();
+    ov.ensure();
+    ck(cudaEventRecord(ov.ev_comp[0], nullptr), "tp moe ov ev_comp");
+    ck(cudaStreamWaitEvent(ov.comm_stream, ov.ev_comp[0], 0), "tp moe ov wait");
+    {
+      CommStreamGuard guard(ov.comm_stream);
+      allreduce_batch(out_b, ntok_ * static_cast<std::size_t>(hidden));
+    }
+    float* sc = lalloc(ntok_, "tp_moe_batch_sscore");
+    sgate_b = lalloc(ntok_, "tp_moe_batch_sgate");
+    float* sg_b = lalloc(ntok_ * m.sw_local, "tp_moe_batch_sg");
+    float* su_b = lalloc(ntok_ * m.sw_local, "tp_moe_batch_su");
+    float* sp_b = lalloc(ntok_ * m.sw_local, "tp_moe_batch_sp");
+    sh_b = lalloc(ntok_ * hidden, "tp_moe_batch_sh");
+    gemv_multi_dev(m.shared_router, Xb, mtok, sc);
+    kernels::gpu_sigmoid(sc, sgate_b, mtok, nullptr);
+    gemv_multi_dev(m.s_gate, Xb, mtok, sg_b);
+    gemv_multi_dev(m.s_up, Xb, mtok, su_b);
+    glue::silu_mul(sg_b, su_b, sp_b,
+                   static_cast<std::int64_t>(ntok_) * static_cast<std::int64_t>(m.sw_local),
+                   nullptr);
+    gemv_multi_dev(m.s_down, sp_b, mtok, sh_b);
+    ck(cudaEventRecord(ov.ev_done, ov.comm_stream), "tp moe ov ev_done");
+    ck(cudaStreamWaitEvent(nullptr, ov.ev_done, 0), "tp moe ov wait_done");
+    glue::add_scaled_rows_dev(out_b, sh_b, sgate_b, static_cast<std::int64_t>(ntok_),
+                              static_cast<std::int64_t>(hidden), nullptr);
+    return;
+  }
+  if (m.has_shared && m.shared_split && want_ov) {
+    TpPrefillOverlapCtx& ov = tp_prefill_overlap_ctx();
+    ov.ensure();
+    float* sc = lalloc(ntok_, "tp_moe_batch_sscore");
+    sgate_b = lalloc(ntok_, "tp_moe_batch_sgate");
+    float* sg_b = lalloc(ntok_ * m.sw_local, "tp_moe_batch_sg");
+    float* su_b = lalloc(ntok_ * m.sw_local, "tp_moe_batch_su");
+    float* sp_b = lalloc(ntok_ * m.sw_local, "tp_moe_batch_sp");
+    sh_b = lalloc(ntok_ * hidden, "tp_moe_batch_sh");
+    gemv_multi_dev(m.shared_router, Xb, mtok, sc);
+    kernels::gpu_sigmoid(sc, sgate_b, mtok, nullptr);
+    gemv_multi_dev(m.s_gate, Xb, mtok, sg_b);
+    gemv_multi_dev(m.s_up, Xb, mtok, su_b);
+    glue::silu_mul(sg_b, su_b, sp_b,
+                   static_cast<std::int64_t>(ntok_) * static_cast<std::int64_t>(m.sw_local),
+                   nullptr);
+    const std::size_t max_floats = parallel::tp_allreduce_max_floats(rt_);
+    const std::size_t max_toks = std::max<std::size_t>(64, (max_floats / hidden) & ~std::size_t(7));
+    const std::size_t target_toks =
+        std::max<std::size_t>(64, ((ntok_ + 3u) / 4u + 7u) & ~std::size_t(7));
+    const std::size_t chunk_toks = std::min<std::size_t>(max_toks, target_toks);
+    int ci = 0;
+    for (std::size_t t0 = 0; t0 < ntok_; t0 += chunk_toks) {
+      const std::size_t ct = std::min<std::size_t>(chunk_toks, ntok_ - t0);
+      gemv_multi_dev(m.s_down, sp_b + t0 * m.sw_local, static_cast<std::int64_t>(ct),
+                     sh_b + t0 * hidden);
+      glue::add_scaled_rows_dev(out_b + t0 * hidden, sh_b + t0 * hidden, sgate_b + t0,
+                                static_cast<std::int64_t>(ct), static_cast<std::int64_t>(hidden),
+                                nullptr);
+      const int ev_idx = ci & 7;
+      ck(cudaEventRecord(ov.ev_comp[ev_idx], nullptr), "tp moe split ov ev_comp");
+      ck(cudaStreamWaitEvent(ov.comm_stream, ov.ev_comp[ev_idx], 0), "tp moe split ov wait");
+      {
+        CommStreamGuard guard(ov.comm_stream);
+        allreduce_batch(out_b + t0 * hidden, ct * hidden);
+      }
+      ++ci;
+    }
+    ck(cudaEventRecord(ov.ev_done, ov.comm_stream), "tp moe split ov ev_done");
+    ck(cudaStreamWaitEvent(nullptr, ov.ev_done, 0), "tp moe split ov wait_done");
+    return;
+  }
   if (m.has_shared) {
     float* sc = lalloc(ntok_, "tp_moe_batch_sscore");
     sgate_b = lalloc(ntok_, "tp_moe_batch_sgate");
@@ -8922,6 +9081,659 @@ void gpu_mtp_step_tp(const GpuModelGeom& g, const arch::Profile& p, const Weight
     ff.run_mtp_step(k_draft, out_tokens, next_drafts, accepted_out, stats);
   } catch (...) {
     cudaStreamSynchronize(0);
+    throw;
+  }
+}
+
+bool TpFastForward::run_decode_batch(const std::vector<int>& slot_ids,
+                                     const std::vector<std::uint32_t>& positions,
+                                     std::vector<GpuModelState>& slot_states,
+                                     std::vector<int>* out_tokens,
+                                     std::vector<std::vector<float>>* out_logits) {
+  const std::size_t B = tokens_.size();
+  if (!g_.hc || B < 2 || B > static_cast<std::size_t>(kMaxTpSlots) ||
+      slot_ids.size() != B || positions.size() != B) {
+    return false;
+  }
+  const int dev = tp_current_cuda_device();
+  if (dev < 0) return false;
+
+  // 1) 初始化公共元数据（与 run() 保持一致）
+  ntok_ = B;
+  pos_base_ = 0;
+  max_pos_ = 0;
+  for (std::size_t b = 0; b < B; ++b) {
+    max_pos_ = std::max(max_pos_, positions[b] + 1u);
+  }
+  progress_ = false;
+  stats_ = std::getenv("PT10_GPU_STATS") != nullptr;
+  moe_batch_enabled_ = true;
+  {
+    const char* e = std::getenv("PT10_TC_GEMM");
+    g_tp_tc_on = (e != nullptr && e[0] == '1' && e[1] == '\0');
+    const char* md = std::getenv("PT10_TC_GEMM_MODE");
+    g_tp_tc_dual = !(md != nullptr && std::strcmp(md, "single") == 0);
+  }
+  {
+    TpWeightCache& wc = tp_weight_cache();
+    std::lock_guard<std::recursive_mutex> lk(wc.mu);
+    epoch_ = ++wc.epoch;
+  }
+  {
+    expert_budget_ = tp_expert_cache_budget_bytes();
+    expert_dev_ = dev;
+    TpExpertCache& ec = tp_expert_cache();
+    std::lock_guard<std::recursive_mutex> lk(ec.mu);
+    expert_epoch_ = ++ec.epoch;
+  }
+  full_layout_ = FullLayout{};
+  bool plan_conflict = false;
+  bool layout_seen = false;
+  for (std::uint32_t l = 0; l < g_.n_layers; ++l) {
+    if (!g_.layer_full[l]) continue;
+    FullLayout pl = compute_full_layout(l);
+    if (!layout_seen) {
+      full_layout_ = pl;
+      layout_seen = true;
+    } else if (pl.heads_local != full_layout_.heads_local ||
+               pl.kv_heads_local != full_layout_.kv_heads_local ||
+               pl.q_head_base != full_layout_.q_head_base ||
+               pl.kv_head_base != full_layout_.kv_head_base ||
+               pl.kv_local_dim != full_layout_.kv_local_dim || pl.gqa != full_layout_.gqa) {
+      plan_conflict = true;
+    }
+  }
+  if (plan_conflict || !layout_seen) return false;
+
+  // 2) 检查所有槽位是否已处于 resident 命中态且容量足够（任一不满足则返回 false 回退逐槽）
+  for (std::size_t b = 0; b < B; ++b) {
+    const int sid = slot_ids[b];
+    if (sid < 0 || sid >= kMaxTpSlots || static_cast<std::size_t>(sid) >= slot_states.size()) {
+      return false;
+    }
+    const TpStateCache& sc = tp_state_cache_for(sid);
+    if (!sc.valid || !sc.resident_owned || sc.resident_owner != &slot_states[sid] ||
+        sc.device != dev || sc.cached_position != positions[b] ||
+        sc.cap_pos < positions[b] + 1u || sc.layers.size() != g_.n_layers ||
+        sc.kv_local_dim != full_layout_.kv_local_dim ||
+        sc.rep_dim != static_cast<std::uint32_t>(full_layout_.heads_local * g_.head_dim)) {
+      return false;
+    }
+  }
+
+  // 3) 配置 HC Q8 / GDN shard / dev_route / 批缓冲 / 每槽 PLE
+  const std::uint32_t hidden = g_.hidden;
+  const std::uint32_t hcw = g_.hc_width;
+  const std::uint32_t streams = g_.hc_streams;
+  const std::uint32_t lowrank = g_.hc_lowrank;
+  const std::uint32_t width = g_.hc_width;
+  mixed_ = palloc(hidden, "cb_mixed");
+  mixer_out_ = palloc(hidden, "cb_mixer_out");
+  ffn_out_ = palloc(hidden, "cb_ffn_out");
+  inject_ = palloc(streams, "cb_inject");
+  xn_ = palloc(hcw, "cb_hc_xn");
+  lo_ = palloc(lowrank, "cb_hc_lo");
+  gate_ = palloc(hcw, "cb_hc_gate");
+  final_ = palloc(hidden, "cb_final");
+  stacks_.resize(B);
+  for (std::size_t b = 0; b < B; ++b) {
+    stacks_[b] = palloc(hcw, "cb_stack");
+  }
+  {
+    const char* hq = std::getenv("PT10_HC_Q8_DIRECT");
+    hc_q8_direct_ = !(hq != nullptr && hq[0] == '0' && hq[1] == '\0');
+  }
+  gdn_shard_ = false;
+  gdn_k_heads_local_ = g_.gdn_k_heads;
+  gdn_k_head_base_ = 0;
+  gdn_v_heads_local_ = g_.gdn_v_heads;
+  gdn_v_head_base_ = 0;
+  gdn_kd_local_ = g_.kd;
+  gdn_vd_local_ = g_.vd;
+  gdn_conv_ch_local_ = g_.conv_ch;
+  {
+    const char* gs = std::getenv("PT10_GPU_TP_GDN_SHARD");
+    const std::uint32_t tp_n = tp_.tp();
+    const std::uint32_t rank = tp_.tp_rank();
+    if (gs != nullptr && std::strcmp(gs, "1") == 0 && tp_n > 1 && g_.gdn_k_heads > 0 &&
+        g_.gdn_v_heads > 0 && (g_.gdn_k_heads % tp_n) == 0 && (g_.gdn_v_heads % tp_n) == 0 &&
+        g_.gdn_v_heads >= g_.gdn_k_heads && (g_.gdn_v_heads % g_.gdn_k_heads) == 0) {
+      const std::uint32_t kh_l = g_.gdn_k_heads / tp_n;
+      const std::uint32_t vh_l = g_.gdn_v_heads / tp_n;
+      const std::uint32_t vd_l = vh_l * g_.gdn_hd_v;
+      const std::uint64_t v_off = static_cast<std::uint64_t>(rank * vh_l) * g_.gdn_hd_v;
+      bool block_ok = true;
+      for (std::uint32_t l = 0; l < g_.n_layers; ++l) {
+        if (g_.layer_full[l]) continue;
+        HostFull hf;
+        if (host_full(adapter_->tensor_name(p_, l, arch::TensorRole::GdnOut), hf)) {
+          if (is_quant_gemv_dtype(hf.dtype)) {
+            const std::int64_t be = kernels::gemv_block_elements(hf.dtype);
+            if (be <= 0 || (vd_l % static_cast<std::uint32_t>(be)) != 0 ||
+                (v_off % static_cast<std::uint64_t>(be)) != 0) {
+              block_ok = false;
+            }
+          }
+        }
+        break;
+      }
+      if (block_ok) {
+        gdn_shard_ = true;
+        gdn_k_heads_local_ = kh_l;
+        gdn_k_head_base_ = rank * kh_l;
+        gdn_v_heads_local_ = vh_l;
+        gdn_v_head_base_ = rank * vh_l;
+        gdn_kd_local_ = kh_l * g_.gdn_hd_k;
+        gdn_vd_local_ = vd_l;
+        gdn_conv_ch_local_ = 2 * gdn_kd_local_ + gdn_vd_local_;
+      }
+    }
+  }
+
+  dev_route_ = false;
+  dr_prod_ = nullptr;
+  dr_err_ = nullptr;
+  {
+    const char* dr = std::getenv("PT10_GPU_DEVICE_ROUTE");
+    if (dr != nullptr && std::strcmp(dr, "1") == 0 && dev_route_prepare()) {
+      dev_route_ = true;
+      const std::size_t kprod = B * static_cast<std::size_t>(p_.moe.experts_per_token) *
+                                static_cast<std::size_t>(p_.moe.intermediate);
+      dr_prod_ = palloc(kprod, "cb_devroute_prod");
+      dr_err_ = static_cast<std::int32_t*>(ppool_.alloc(sizeof(std::int32_t), "cb_devroute_err"));
+      ck(cudaMemsetAsync(dr_err_, 0, sizeof(std::int32_t), 0), "cb devroute err clear");
+    }
+  }
+
+  std::vector<std::unique_ptr<GpuPleRuntime>> ples;
+  const bool ple_env = gpu_ple_env_enabled();
+  if (ple_env) {
+    ples.reserve(B);
+    for (std::size_t b = 0; b < B; ++b) {
+      ples.push_back(std::make_unique<GpuPleRuntime>());
+      ples.back()->begin(g_, p_, w_, slot_states[slot_ids[b]], positions[b]);
+    }
+  }
+
+  // 4) 批量 Embedding + 批量缓冲初始化
+  init_embedding();
+  ensure_batch_buffers();
+  const float hc_off = parse_hc_offset();
+  const long long mtok = static_cast<long long>(B);
+
+  // 5) 逐层共享权重前向（每层权重仅读 1 次，所有 B 个槽位共享计算与通信）
+  for (std::uint32_t l = 0; l < g_.n_layers; ++l) {
+    cur_layer_ = l;
+    cur_full_ = g_.layer_full[l];
+    lpool_.reset();
+    sd_ = StateDev{};
+    gdn_ = GdnW{};
+    full_ = FullW{};
+    moe_ = MoeW{};
+
+    const std::string prefix = layer_prefix_of_layer(p_, *adapter_, l, cur_full_);
+    const float* nm_a = load_f32_vec(layer_hc_name(prefix, "attn", "norm"), width, lpool_,
+                                     "hc_attn_norm.weight", true);
+    const float* nm_f = load_f32_vec(layer_hc_name(prefix, "ffn", "norm"), width, lpool_,
+                                     "hc_ffn_norm.weight", true);
+    const std::string hc_up_names[2] = {layer_hc_name(prefix, "attn", "up"),
+                                        layer_hc_name(prefix, "ffn", "up")};
+    const std::string hc_di_names[2] = {layer_hc_name(prefix, "attn", "down_inject"),
+                                        layer_hc_name(prefix, "ffn", "down_inject")};
+    const char* const hc_up_what[2] = {"hc_attn_up.weight", "hc_ffn_up.weight"};
+    const char* const hc_di_what[2] = {"hc_attn_down_inject.weight", "hc_ffn_down_inject.weight"};
+    const float* hc_up_f32[2] = {nullptr, nullptr};
+    const float* hc_di_f32[2] = {nullptr, nullptr};
+    const float* hc_inj_f32[2] = {nullptr, nullptr};
+    const void* hc_up_q8[2] = {nullptr, nullptr};
+    const void* hc_di_q8[2] = {nullptr, nullptr};
+    const void* hc_inj_q8[2] = {nullptr, nullptr};
+    for (int side = 0; side < 2; ++side) {
+      const bool q8_geom = hc_q8_direct_ && (lowrank % 32u == 0u) && (width % 32u == 0u);
+      HostFull hu;
+      const bool want_q8 = q8_geom && host_full(hc_up_names[side], hu) && hu.dtype == DType::Q8_0;
+      DevWeight upw = load_full(hc_up_names[side], width, lowrank, lpool_, hc_up_what[side],
+                                !want_q8);
+      DevWeight diw = load_full(hc_di_names[side], lowrank + streams, width, lpool_,
+                                hc_di_what[side], !want_q8);
+      if (want_q8 && upw.raw != nullptr && upw.dtype == DType::Q8_0 && diw.raw != nullptr &&
+          diw.dtype == DType::Q8_0) {
+        hc_up_q8[side] = upw.raw;
+        hc_di_q8[side] = diw.raw;
+        hc_inj_q8[side] =
+            static_cast<const unsigned char*>(diw.raw) +
+            static_cast<std::size_t>(lowrank) *
+                row_bytes_or_throw(DType::Q8_0, width, "hc_q8_row_bytes", hc_di_what[side]);
+      } else {
+        hc_up_f32[side] = ensure_f32(upw, lpool_, hc_up_what[side]);
+        hc_di_f32[side] = ensure_f32(diw, lpool_, hc_di_what[side]);
+        hc_inj_f32[side] = hc_di_f32[side] + static_cast<std::size_t>(lowrank) * width;
+      }
+    }
+
+    load_mixer(l, cur_full_, prefix);
+    if (!g_.layer_moe[l]) {
+      throw Error(Error::Code::Contract, "gpu_model tp cb_batch: dense FFN not wired",
+                  "layer=" + std::to_string(l));
+    }
+    load_moe(l);
+
+    // 逐槽 PLE 注入（各自独立的 N-gram 上下文）
+    if (ple_env) {
+      for (std::size_t b = 0; b < B; ++b) {
+        if (ples[b]->active() && ples[b]->has_layer(l)) {
+          ples[b]->prepare_layer_tokens(l, &tokens_[b], 1);
+          ples[b]->inject_token_prepared(l, 0, stacks_[b]);
+        }
+      }
+    }
+
+    // 批量 HC read (attn)
+    if (hc_up_q8[0] != nullptr) {
+      kernels::gpu_hc_read_q8_batch(stacks_dev_, nm_a, hc_up_q8[0], hc_di_q8[0], hc_inj_q8[0],
+                                    streams, hidden, lowrank, hc_off, g_.eps, mtok, b_mixed_,
+                                    b_xn_, b_lo_, b_inject_a_, nullptr);
+    } else {
+      prefill::hc_read_batch(stacks_dev_, nm_a, hc_up_f32[0], hc_di_f32[0], hc_inj_f32[0], streams,
+                             hidden, lowrank, hc_off, g_.eps, mtok, b_mixed_, b_xn_, b_lo_,
+                             b_inject_a_, nullptr);
+    }
+
+    // Mixer：投影批量化 + 状态逐槽隔离 + 通信合并为单次 allreduce_batch
+    if (cur_full_) {
+      FullW& w = full_;
+      const std::uint32_t hd = g_.head_dim;
+      const std::uint32_t heads = w.heads_local;
+      const std::uint32_t kv_heads = w.kv_heads_local;
+      const long long qdim = static_cast<long long>(heads) * hd;
+      const long long kv_stride = static_cast<long long>(w.kv_local_dim);
+      const long long idx_heads = g_.idx_heads;
+      const long long idx_dim = g_.idx_dim;
+      const long long idx_stride = idx_heads * idx_dim;
+
+      float* qgate = lalloc(B * static_cast<std::size_t>(2 * qdim), "cb_full_qgate");
+      float* q_buf = lalloc(B * static_cast<std::size_t>(qdim), "cb_full_q_buf");
+      float* gate_buf = lalloc(B * static_cast<std::size_t>(qdim), "cb_full_gate_buf");
+      float* k_b = lalloc(B * static_cast<std::size_t>(kv_stride), "cb_full_k_b");
+      float* v_b = lalloc(B * static_cast<std::size_t>(kv_stride), "cb_full_v_b");
+      float* y_b = lalloc(B * static_cast<std::size_t>(qdim), "cb_full_y_b");
+      float* idx_q_b = nullptr;
+      float* idx_k_b = nullptr;
+
+      gemv_multi_dev(w.attn_q, b_mixed_, mtok, qgate);
+      gemv_multi_dev(w.attn_k, b_mixed_, mtok, k_b);
+      gemv_multi_dev(w.attn_v, b_mixed_, mtok, v_b);
+      prefill::rmsnorm_batch(k_b, kv_stride, w.k_norm, kv_heads, hd, g_.eps, mtok, k_b, kv_stride,
+                             nullptr);
+      prefill::deinterleave_qgate_batch(qgate, 2 * qdim, q_buf, gate_buf, qdim, heads, hd, mtok,
+                                        nullptr);
+      prefill::rmsnorm_batch(q_buf, qdim, w.q_norm, heads, hd, g_.eps, mtok, q_buf, qdim, nullptr);
+
+      if (g_.indexer) {
+        idx_q_b = lalloc(B * static_cast<std::size_t>(idx_stride), "cb_full_idx_q");
+        idx_k_b = lalloc(B * static_cast<std::size_t>(idx_dim), "cb_full_idx_k");
+        gemv_multi_dev(w.idx_q, b_mixed_, mtok, idx_q_b);
+        gemv_multi_dev(w.idx_k, b_mixed_, mtok, idx_k_b);
+        prefill::rmsnorm_batch(idx_q_b, idx_stride, w.idx_q_norm, idx_heads, idx_dim, g_.eps, mtok,
+                               idx_q_b, idx_stride, nullptr);
+        prefill::rmsnorm_batch(idx_k_b, idx_dim, w.idx_k_norm, 1, idx_dim, g_.eps, mtok, idx_k_b,
+                               idx_dim, nullptr);
+      }
+
+      for (std::size_t b = 0; b < B; ++b) {
+        const TpStateLayerDev& slot = tp_state_cache_for(slot_ids[b]).layers[l];
+        const std::uint32_t pos = positions[b];
+        const std::uint32_t n_pos = pos + 1u;
+        const std::int64_t ipos = static_cast<std::int64_t>(pos);
+
+        float* kb_row = k_b + b * static_cast<std::size_t>(kv_stride);
+        float* vb_row = v_b + b * static_cast<std::size_t>(kv_stride);
+        float* qb_row = q_buf + b * static_cast<std::size_t>(qdim);
+        float* gb_row = gate_buf + b * static_cast<std::size_t>(qdim);
+        float* yb_row = y_b + b * static_cast<std::size_t>(qdim);
+
+        kernels::gpu_rope_partial_neox(nullptr, kb_row, 0, kv_heads, hd, g_.rotary_dim,
+                                       g_.rope_theta, ipos, nullptr);
+        kernels::gpu_rope_partial_neox(qb_row, nullptr, heads, 0, hd, g_.rotary_dim, g_.rope_theta,
+                                       ipos, nullptr);
+        ck(cudaMemcpyAsync(slot.keys + static_cast<std::size_t>(pos) * w.kv_local_dim, kb_row,
+                           w.kv_local_dim * sizeof(float), cudaMemcpyDeviceToDevice, 0),
+           "cb_batch k store");
+        ck(cudaMemcpyAsync(slot.values + static_cast<std::size_t>(pos) * w.kv_local_dim, vb_row,
+                           w.kv_local_dim * sizeof(float), cudaMemcpyDeviceToDevice, 0),
+           "cb_batch v store");
+
+        w.kv_keys = slot.keys;
+        w.kv_values = slot.values;
+        w.rep_keys = slot.rep_keys;
+        w.rep_values = slot.rep_values;
+        launch_expand_kv(w, pos, 1);
+
+        const unsigned char* dmask = nullptr;
+        if (g_.indexer) {
+          float* iq_row = idx_q_b + b * static_cast<std::size_t>(idx_stride);
+          float* ik_row = idx_k_b + b * static_cast<std::size_t>(idx_dim);
+          kernels::gpu_rope_partial_neox(iq_row, nullptr, static_cast<std::uint32_t>(idx_heads), 0,
+                                         static_cast<std::uint32_t>(idx_dim),
+                                         static_cast<std::uint32_t>(idx_dim), g_.rope_theta, ipos,
+                                         nullptr);
+          kernels::gpu_rope_partial_neox(nullptr, ik_row, 0, 1,
+                                         static_cast<std::uint32_t>(idx_dim),
+                                         static_cast<std::uint32_t>(idx_dim), g_.rope_theta, ipos,
+                                         nullptr);
+          ck(cudaMemcpyAsync(slot.indexer + static_cast<std::size_t>(pos) * idx_dim, ik_row,
+                             static_cast<std::size_t>(idx_dim) * sizeof(float),
+                             cudaMemcpyDeviceToDevice, 0),
+             "cb_batch idx_k store");
+          if (g_.qsa_topk > 0 && n_pos > g_.qsa_topk) {
+            const std::uint32_t compress = g_.idx_compress > 0 ? g_.idx_compress : 1;
+            const std::uint32_t n_blocks = pos / compress + 1;
+            if (n_blocks > w.qsa_nblocks_max) {
+              throw Error(Error::Code::Internal, "gpu_model tp cb_batch: qsa n_blocks overflow");
+            }
+            kernels::gpu_qsa_select_blocks(iq_row, slot.indexer, n_pos, pos, g_.idx_heads,
+                                           g_.idx_dim, compress, g_.idx_budget_blocks, w.qsa_scores,
+                                           w.qsa_picked, w.qsa_count, nullptr);
+            kernels::gpu_qsa_expand_mask(w.qsa_picked, n_blocks, compress, n_pos, w.pos_mask,
+                                         nullptr);
+            dmask = w.pos_mask;
+          }
+        }
+
+        kernels::gpu_full_attn(qb_row, slot.rep_keys, slot.rep_values, n_pos, heads, heads, hd,
+                               w.attn_out, gb_row, yb_row, dmask, nullptr);
+      }
+
+      if (w.attn_o_split) {
+        const long long offset = static_cast<long long>(w.attn_o_cols_begin - w.comb_base);
+        if (offset == 0 && w.attn_o.cols == static_cast<std::uint64_t>(qdim)) {
+          gemv_multi_dev(w.attn_o, y_b, mtok, b_mixer_out_);
+        } else {
+          for (std::size_t b = 0; b < B; ++b) {
+            gemv_dev(w.attn_o, y_b + b * static_cast<std::size_t>(qdim) + offset,
+                     b_mixer_out_ + b * static_cast<std::size_t>(hidden));
+          }
+        }
+        allreduce_batch(b_mixer_out_, B * static_cast<std::size_t>(hidden));
+      } else {
+        if (w.attn_o.cols == static_cast<std::uint64_t>(qdim)) {
+          gemv_multi_dev(w.attn_o, y_b, mtok, b_mixer_out_);
+        } else {
+          for (std::size_t b = 0; b < B; ++b) {
+            gemv_dev(w.attn_o, y_b + b * static_cast<std::size_t>(qdim),
+                     b_mixer_out_ + b * static_cast<std::size_t>(hidden));
+          }
+        }
+      }
+    } else {
+      GdnW& w = gdn_;
+      const std::uint32_t kd = gdn_kd_local_;
+      const std::uint32_t vd = gdn_vd_local_;
+      const std::uint32_t conv_ch = gdn_conv_ch_local_;
+      const std::uint32_t K = g_.conv_k;
+      const std::uint32_t v_heads = gdn_v_heads_local_;
+      const std::uint32_t k_heads = gdn_k_heads_local_;
+      const std::uint32_t hd_k = g_.gdn_hd_k;
+      const std::uint32_t hd_v = g_.gdn_hd_v;
+      const long long qkvz_rows = 2ll * kd + 2ll * vd;
+      const long long hv_stride = static_cast<long long>(v_heads) * hd_v;
+      float* qkvz = lalloc(B * static_cast<std::size_t>(qkvz_rows), "cb_gdn_qkvz");
+      float* ba = lalloc(B * 2ull * v_heads, "cb_gdn_ba");
+      float* alpha = lalloc(B * static_cast<std::size_t>(v_heads), "cb_gdn_alpha");
+      float* beta = lalloc(B * static_cast<std::size_t>(v_heads), "cb_gdn_beta");
+      float* conv_out = lalloc(B * static_cast<std::size_t>(conv_ch), "cb_gdn_conv_out");
+      float* head_out = lalloc(B * static_cast<std::size_t>(hv_stride), "cb_gdn_head_out");
+      float* gated = lalloc(B * static_cast<std::size_t>(vd), "cb_gdn_gated");
+
+      gemv_multi_dev(w.qkvz, b_mixed_, mtok, qkvz);
+      gemv_multi_dev(w.beta_alpha, b_mixed_, mtok, ba);
+      prefill::gdn_gate_batch(ba, w.a_log, w.dt_bias, v_heads, mtok, alpha, beta, nullptr);
+      const float qk_scale = 1.0f / std::sqrt(static_cast<float>(hd_k));
+
+      for (std::size_t b = 0; b < B; ++b) {
+        const TpStateLayerDev& slot = tp_state_cache_for(slot_ids[b]).layers[l];
+        const float* qkvz_b = qkvz + b * static_cast<std::size_t>(qkvz_rows);
+        float* co_b = conv_out + b * static_cast<std::size_t>(conv_ch);
+        glue::gdn_conv1d_silu(qkvz_b, slot.conv, w.conv_w, w.conv_b, conv_ch, K, co_b, nullptr);
+        glue::gdn_hist_shift(slot.conv, qkvz_b, conv_ch, K, nullptr);
+        kernels::gpu_l2norm_scaled(co_b, k_heads, hd_k, 1.0e-6f, qk_scale, nullptr);
+        kernels::gpu_l2norm_scaled(co_b + kd, k_heads, hd_k, 1.0e-6f, 1.0f, nullptr);
+        kernels::gpu_gdn_state_step_grouped(
+            co_b, co_b + kd, co_b + 2 * kd, alpha + b * static_cast<std::size_t>(v_heads),
+            beta + b * static_cast<std::size_t>(v_heads), slot.ssm, v_heads, k_heads, hd_v, hd_k,
+            head_out + b * static_cast<std::size_t>(hv_stride), nullptr);
+      }
+
+      prefill::gdn_out_norm_batch(head_out, hv_stride, qkvz, 2ll * kd + vd, qkvz_rows, w.ssm_norm,
+                                  v_heads, hd_v, g_.eps, mtok, gated, vd, nullptr);
+      gemv_multi_dev(w.ssm_out, gated, mtok, b_mixer_out_);
+      if (gdn_shard_) {
+        allreduce_batch(b_mixer_out_, B * static_cast<std::size_t>(hidden));
+      }
+    }
+
+    // 批量 HC write (attn) + HC read (ffn) + 批量 MoE (零同步设备路由) + HC write (ffn)
+    prefill::hc_write_batch(stacks_dev_, b_mixer_out_, b_inject_a_, streams, hidden, mtok, nullptr);
+    if (hc_up_q8[1] != nullptr) {
+      kernels::gpu_hc_read_q8_batch(stacks_dev_, nm_f, hc_up_q8[1], hc_di_q8[1], hc_inj_q8[1],
+                                    streams, hidden, lowrank, hc_off, g_.eps, mtok, b_xb_, b_xn_,
+                                    b_lo_, b_inject_f_, nullptr);
+    } else {
+      prefill::hc_read_batch(stacks_dev_, nm_f, hc_up_f32[1], hc_di_f32[1], hc_inj_f32[1], streams,
+                             hidden, lowrank, hc_off, g_.eps, mtok, b_xb_, b_xn_, b_lo_,
+                             b_inject_f_, nullptr);
+    }
+    moe_batch_step(b_xb_, b_out_);
+    prefill::hc_write_batch(stacks_dev_, b_out_, b_inject_f_, streams, hidden, mtok, nullptr);
+  }
+
+  // 6) Final HC + 共享权重 lm_head（1 次权重读取服务全部 B 个槽位）
+  const std::string final_norm_name = adapter_->tensor_name(p_, 0, arch::TensorRole::FinalNorm);
+  const float* nm = load_f32_vec(final_norm_name, width, ppool_, "output_hc_norm.weight", true);
+  const std::string up_name = final_hc_name(final_norm_name, "up");
+  const std::string down_name = final_hc_name(final_norm_name, "down");
+  HostFull hu_fin;
+  const bool want_fin_q8 = hc_q8_direct_ && (lowrank % 32u == 0u) && (width % 32u == 0u) &&
+                           host_full(up_name, hu_fin) && hu_fin.dtype == DType::Q8_0;
+  DevWeight up_w = load_full(up_name, width, lowrank, ppool_, "output_hc_up.weight", !want_fin_q8);
+  DevWeight down_w =
+      load_full(down_name, lowrank, width, ppool_, "output_hc_down.weight", !want_fin_q8);
+  const bool use_fin_q8 = want_fin_q8 && up_w.raw != nullptr && up_w.dtype == DType::Q8_0 &&
+                          down_w.raw != nullptr && down_w.dtype == DType::Q8_0;
+  const float* up_f32 = use_fin_q8 ? nullptr : ensure_f32(up_w, ppool_, "output_hc_up.weight");
+  const float* down_f32 = use_fin_q8 ? nullptr : ensure_f32(down_w, ppool_, "output_hc_down.weight");
+
+  lpool_.reset();
+  float* d_finals = lalloc(B * static_cast<std::size_t>(hidden), "cb_finals");
+  for (std::size_t b = 0; b < B; ++b) {
+    float* dst = d_finals + b * static_cast<std::size_t>(hidden);
+    if (use_fin_q8) {
+      kernels::gpu_hc_read_q8_with_scratch(stacks_[b], nm, up_w.raw, down_w.raw, nullptr, streams,
+                                           hidden, lowrank, hc_off, g_.eps, dst, xn_, lo_, nullptr,
+                                           nullptr);
+    } else {
+      kernels::gpu_hc_read_with_scratch(stacks_[b], nm, up_f32, down_f32, nullptr, streams, hidden,
+                                        lowrank, hc_off, g_.eps, dst, xn_, lo_, gate_, nullptr,
+                                        nullptr);
+    }
+  }
+
+  const std::string lm_name = adapter_->tensor_name(p_, 0, arch::TensorRole::LmHead);
+  const WInfo lm = get_weight(lm_name, g_.vocab, hidden, ppool_, "lm_head");
+  const std::uint64_t nloc = lm.local_rows;
+  float* d_local_all = lalloc(B * static_cast<std::size_t>(nloc), "cb_lm_local");
+  gemv_multi_dev(lm.w, d_finals, mtok, d_local_all);
+
+  const std::size_t tp_sz = static_cast<std::size_t>(tp_.tp());
+  const int rt_dev = rt_.options().topology.device_ids.empty()
+                         ? static_cast<int>(rt_.rank())
+                         : rt_.options().topology.device_ids[rt_.rank()];
+
+  if (out_logits == nullptr) {
+    // 贪心快路径：每槽本地 Top-1 + 单次 tp_allgather_rows(4*B)
+    constexpr std::size_t kPairFloats = 4;
+    const std::size_t loc_pairs_n = B * kPairFloats;
+    float* d_pair_local = lalloc(loc_pairs_n, "cb_pair_loc");
+    for (std::size_t b = 0; b < B; ++b) {
+      k_local_topk_f32<<<1, 256, 0, 0>>>(
+          d_local_all + b * static_cast<std::size_t>(nloc), static_cast<std::uint32_t>(nloc),
+          static_cast<std::uint32_t>(lm.rows_begin), 1, static_cast<int>(kPairFloats),
+          d_pair_local + b * kPairFloats);
+    }
+    ck(cudaGetLastError(), "cb_batch lm_head topk");
+    if (out_tokens != nullptr) out_tokens->assign(B, 0);
+    if (lm.mode == parallel::TpShardMode::RowSplit && tp_sz > 1) {
+      float* d_pair_whole = lalloc(loc_pairs_n * tp_sz, "cb_pair_all");
+      DeviceBuffer lb(d_pair_local, loc_pairs_n * sizeof(float), rt_dev);
+      DeviceBuffer wb(d_pair_whole, loc_pairs_n * tp_sz * sizeof(float), rt_dev);
+      parallel::tp_allgather_rows(rt_, lb, wb);
+      std::vector<float> h_pairs(loc_pairs_n * tp_sz, 0.0f);
+      ck(cudaMemcpyAsync(h_pairs.data(), d_pair_whole, h_pairs.size() * sizeof(float),
+                         cudaMemcpyDeviceToHost, 0),
+         "cb_batch pair D2H");
+      ck(cudaStreamSynchronize(0), "cb_batch pair sync");
+      if (out_tokens != nullptr) {
+        for (std::size_t b = 0; b < B; ++b) {
+          float best_v = -1.0e30f;
+          std::uint32_t best_id = 0xFFFFFFFFu;
+          for (std::size_t r = 0; r < tp_sz; ++r) {
+            const float* base = h_pairs.data() + (r * B + b) * kPairFloats;
+            const float v = base[0];
+            std::uint32_t gid = 0xFFFFFFFFu;
+            std::memcpy(&gid, &base[1], sizeof(std::uint32_t));
+            if (gid != 0xFFFFFFFFu && gid < g_.vocab && !std::isnan(v) &&
+                (best_id == 0xFFFFFFFFu || v > best_v || (v == best_v && gid < best_id))) {
+              best_v = v;
+              best_id = gid;
+            }
+          }
+          (*out_tokens)[b] = static_cast<int>(best_id == 0xFFFFFFFFu ? 0u : best_id);
+        }
+      }
+    } else {
+      std::vector<float> h_pairs(loc_pairs_n, 0.0f);
+      ck(cudaMemcpyAsync(h_pairs.data(), d_pair_local, h_pairs.size() * sizeof(float),
+                         cudaMemcpyDeviceToHost, 0),
+         "cb_batch pair D2H single");
+      ck(cudaStreamSynchronize(0), "cb_batch pair sync single");
+      if (out_tokens != nullptr) {
+        for (std::size_t b = 0; b < B; ++b) {
+          std::uint32_t gid = 0;
+          std::memcpy(&gid, &h_pairs[b * kPairFloats + 1], sizeof(std::uint32_t));
+          (*out_tokens)[b] = static_cast<int>(gid);
+        }
+      }
+    }
+  } else {
+    // 完整 logits 路径（采样请求）
+    out_logits->resize(B);
+    if (out_tokens != nullptr) out_tokens->assign(B, 0);
+    if (lm.mode == parallel::TpShardMode::RowSplit && tp_sz > 1) {
+      float* d_whole = lalloc(static_cast<std::size_t>(g_.vocab), "cb_whole_logits");
+      for (std::size_t b = 0; b < B; ++b) {
+        DeviceBuffer lb(d_local_all + b * static_cast<std::size_t>(nloc),
+                        static_cast<std::size_t>(nloc) * sizeof(float), rt_dev);
+        DeviceBuffer wb(d_whole, static_cast<std::size_t>(g_.vocab) * sizeof(float), rt_dev);
+        parallel::tp_allgather_rows(rt_, lb, wb);
+        (*out_logits)[b].resize(g_.vocab);
+        ck(cudaMemcpyAsync((*out_logits)[b].data(), d_whole,
+                           static_cast<std::size_t>(g_.vocab) * sizeof(float),
+                           cudaMemcpyDeviceToHost, 0),
+           "cb_batch logits D2H");
+        ck(cudaStreamSynchronize(0), "cb_batch logits sync");
+      }
+    } else {
+      for (std::size_t b = 0; b < B; ++b) {
+        (*out_logits)[b].resize(g_.vocab);
+        ck(cudaMemcpyAsync((*out_logits)[b].data(),
+                           d_local_all + b * static_cast<std::size_t>(nloc),
+                           static_cast<std::size_t>(g_.vocab) * sizeof(float),
+                           cudaMemcpyDeviceToHost, 0),
+           "cb_batch logits D2H single");
+      }
+      ck(cudaStreamSynchronize(0), "cb_batch logits sync single");
+    }
+    if (out_tokens != nullptr) {
+      for (std::size_t b = 0; b < B; ++b) {
+        const auto& lv = (*out_logits)[b];
+        int best = 0;
+        for (std::size_t i = 1; i < lv.size(); ++i) {
+          if (lv[i] > lv[best]) best = static_cast<int>(i);
+        }
+        (*out_tokens)[b] = best;
+      }
+    }
+  }
+
+  if (dev_route_ && dr_err_ != nullptr) {
+    std::int32_t h_err = 0;
+    ck(cudaMemcpy(&h_err, dr_err_, sizeof(std::int32_t), cudaMemcpyDeviceToHost),
+       "cb_batch dr_err D2H");
+    if (h_err != 0) {
+      throw Error(Error::Code::InvalidArgument,
+                  "gpu_model tp cb_batch: devroute expert id out of range");
+    }
+  }
+
+  // 7) 原子提交全部 B 个槽位位置与 PLE 状态
+  for (std::size_t b = 0; b < B; ++b) {
+    const int sid = slot_ids[b];
+    TpStateCache& sc = tp_state_cache_for(sid);
+    sc.cached_position = positions[b] + 1u;
+    if (ple_env && ples[b]->active()) {
+      ples[b]->commit_to_state(slot_states[sid]);
+    }
+    slot_states[sid].position = positions[b] + 1u;
+  }
+  return true;
+}
+
+void gpu_decode_batch_tp(const GpuModelGeom& g, const arch::Profile& p, const WeightTable& w,
+                         const std::vector<int>& slot_ids, const std::vector<int>& tokens,
+                         const std::vector<std::uint32_t>& positions,
+                         std::vector<GpuModelState>& slot_states, std::vector<int>* out_tokens,
+                         std::vector<std::vector<float>>* out_logits,
+                         const parallel::TpWeightProvider& tp, const parallel::RankRuntime& rt) {
+  const std::size_t B = tokens.size();
+  if (B == 0) return;
+  if (slot_ids.size() != B || positions.size() != B) {
+    throw Error(Error::Code::InvalidArgument, "gpu_decode_batch_tp: mismatched vector sizes");
+  }
+  if (B >= 2 && B <= static_cast<std::size_t>(kMaxTpSlots) && slot_ids[0] >= 0 &&
+      static_cast<std::size_t>(slot_ids[0]) < slot_states.size()) {
+    TpFastForward ff(g, p, w, tp, rt, tokens, slot_states[slot_ids[0]], nullptr, nullptr);
+    bool ran = false;
+    try {
+      ran = ff.run_decode_batch(slot_ids, positions, slot_states, out_tokens, out_logits);
+    } catch (...) {
+      cudaStreamSynchronize(0);
+      throw;
+    }
+    if (ran) return;
+  }
+  // 回退路径：逐槽位调用 gpu_forward_hc_tp_fast（处理单槽、首步未驻留或 KV 容量自动扩容）
+  const int saved_slot = active_tp_slot_ref();
+  if (out_tokens != nullptr) out_tokens->assign(B, 0);
+  if (out_logits != nullptr) out_logits->resize(B);
+  try {
+    for (std::size_t b = 0; b < B; ++b) {
+      const int sid = slot_ids[b];
+      gpu_tp_select_slot(sid);
+      std::vector<int> one_tok = {tokens[b]};
+      std::vector<float> tmp_logits;
+      std::vector<float>* lp = (out_logits != nullptr) ? &(*out_logits)[b] : &tmp_logits;
+      gpu_forward_hc_tp_fast(g, p, w, one_tok, slot_states[sid], nullptr, lp, tp, rt);
+      if (out_tokens != nullptr && !lp->empty()) {
+        int best = 0;
+        for (std::size_t i = 1; i < lp->size(); ++i) {
+          if ((*lp)[i] > (*lp)[best]) best = static_cast<int>(i);
+        }
+        (*out_tokens)[b] = best;
+      }
+    }
+    active_tp_slot_ref() = saved_slot;
+  } catch (...) {
+    active_tp_slot_ref() = saved_slot;
     throw;
   }
 }

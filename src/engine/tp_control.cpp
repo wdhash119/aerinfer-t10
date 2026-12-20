@@ -69,7 +69,8 @@ int run_worker_loop(int ctrl_fd, WorkerOps& ops) {
       }
       case FrameType::kStep:
       case FrameType::kMtpPrefill:
-      case FrameType::kMtpStep: {
+      case FrameType::kMtpStep:
+      case FrameType::kDecodeBatch: {
         StepPayload sp;
         std::string perr;
         if (!parse_step_payload(frame.payload, &sp, &perr)) {
@@ -78,7 +79,10 @@ int run_worker_loop(int ctrl_fd, WorkerOps& ops) {
         try {
           auto& fn = frame.type == FrameType::kMtpPrefill
                          ? ops.mtp_prefill
-                         : (frame.type == FrameType::kMtpStep ? ops.mtp_step : ops.step);
+                         : (frame.type == FrameType::kMtpStep
+                                ? ops.mtp_step
+                                : (frame.type == FrameType::kDecodeBatch ? ops.decode_batch
+                                                                         : ops.step));
           if (!fn) {
             throw Error(Error::Code::Internal,
                         std::string("tp worker: no handler installed for ") +
@@ -503,6 +507,18 @@ std::vector<std::uint32_t> TpWorkerGroup::select_slot_all(std::uint32_t slot_id)
     }
   }
   return wait_step_replies();
+}
+
+void TpWorkerGroup::send_decode_batch(const std::vector<int>& packed_triplets,
+                                      std::uint32_t flags) {
+  check_workers_alive("before DECODE_BATCH");
+  const Frame frame = make_decode_batch_frame(flags, packed_triplets);
+  for (auto& c : channels_) {
+    std::string err;
+    if (write_frame_fd(c.fd, frame, &err) != FrameIo::kOk) {
+      fail("tp: failed to send DECODE_BATCH to worker rank " + std::to_string(c.rank), err);
+    }
+  }
 }
 
 std::vector<std::uint32_t> TpWorkerGroup::wait_step_replies() {

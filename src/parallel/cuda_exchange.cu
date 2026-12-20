@@ -404,6 +404,12 @@ __device__ __forceinline__ float4 unpack_h4_to_f4(uint2 u) {
   return make_float4(f01.x, f01.y, f23.x, f23.y);
 }
 
+__device__ __forceinline__ uint4 pack_f8_to_h8(float4 a, float4 b) {
+  const uint2 lo = pack_f4_to_h4(a);
+  const uint2 hi = pack_f4_to_h4(b);
+  return make_uint4(lo.x, lo.y, hi.x, hi.y);
+}
+
 __global__ void pushreduce_f16_kernel(CommArgs a) {
   const int R = a.group_size;
   const int me = a.my_group_index;
@@ -430,17 +436,28 @@ __global__ void pushreduce_f16_kernel(CommArgs a) {
   const std::size_t pbase = static_cast<std::size_t>(ar_seq & 1ULL) * region;
   __half* self_h = reinterpret_cast<__half*>(a.group[me].data + pbase);
 
-  // pass 1：FP32 -> FP16(uint2) 推送到各 owner 的 inbox[me]（PCIe 写流量减半）
-  for (int s = 0; s < R; ++s) {
+  // M21-1 pass 1：环形错峰 (me+step)%R 消除 4-to-1 PCIe incast；跳过 s==me（pass 2 直读本地）；
+  // 对齐满足时用 16B(uint4=8 half) 合并写满 PCIe TLP。
+  for (int step = 1; step < R; ++step) {
+    const int s = (me + step) % R;
     const int begin = s * c;
     const int len = begin < n ? ((n - begin) < c ? (n - begin) : c) : 0;
     if (len <= 0) continue;
-    const int len4 = len >> 2;
     const float4* src4 = reinterpret_cast<const float4*>(a.local + begin);
-    uint2* dst4 = reinterpret_cast<uint2*>(
-        reinterpret_cast<__half*>(a.group[s].data + pbase) + static_cast<std::size_t>(me) * c);
-    for (int q = tid; q < len4; q += stride) {
-      dst4[q] = pack_f4_to_h4(src4[q]);
+    __half* dst_h = reinterpret_cast<__half*>(a.group[s].data + pbase) +
+                    static_cast<std::size_t>(me) * c;
+    if (((c & 7) == 0) && ((len & 7) == 0)) {
+      const int len8 = len >> 3;
+      uint4* dst8 = reinterpret_cast<uint4*>(dst_h);
+      for (int q = tid; q < len8; q += stride) {
+        dst8[q] = pack_f8_to_h8(src4[2 * q], src4[2 * q + 1]);
+      }
+    } else {
+      const int len4 = len >> 2;
+      uint2* dst4 = reinterpret_cast<uint2*>(dst_h);
+      for (int q = tid; q < len4; q += stride) {
+        dst4[q] = pack_f4_to_h4(src4[q]);
+      }
     }
   }
   __threadfence_system();
@@ -457,30 +474,76 @@ __global__ void pushreduce_f16_kernel(CommArgs a) {
   __syncthreads();
   __threadfence_system();
 
-  // pass 2：FP32 升序归约本 rank 的 slice，直写 a.local[me]，并 FP16 推送到各 peer 的 result[me]
+  // M21-1 pass 2a：FP32 升序归约本 rank 的 slice（src==me 直读 a.local 并按 FP16 舍入保持逐位一致），
+  // 写入 a.local[me] 与本地 self_res[me]；pass 2b 再按环形错峰逐 peer 连续 16B(uint4) 流式推送。
   {
     const int begin = me * c;
     const int len = begin < n ? ((n - begin) < c ? (n - begin) : c) : 0;
-    const int len4 = len >> 2;
     float4* local4 = reinterpret_cast<float4*>(a.local + begin);
-    for (int q = tid; q < len4; q += stride) {
-      float sx = 0.0f, sy = 0.0f, sz = 0.0f, sw = 0.0f;
-      for (int src = 0; src < R; ++src) {
-        const uint2 u = reinterpret_cast<const uint2*>(
-            self_h + static_cast<std::size_t>(src) * c)[q];
-        const float4 v = unpack_h4_to_f4(u);
-        sx += v.x;
-        sy += v.y;
-        sz += v.z;
-        sw += v.w;
+    __half* self_res_h = self_h + static_cast<std::size_t>(R + me) * c;
+    if (((c & 7) == 0) && ((len & 7) == 0)) {
+      const int len8 = len >> 3;
+      uint4* self_res8 = reinterpret_cast<uint4*>(self_res_h);
+      for (int q = tid; q < len8; q += stride) {
+        float sx0 = 0.0f, sy0 = 0.0f, sz0 = 0.0f, sw0 = 0.0f;
+        float sx1 = 0.0f, sy1 = 0.0f, sz1 = 0.0f, sw1 = 0.0f;
+        for (int src = 0; src < R; ++src) {
+          uint4 u8;
+          if (src == me) {
+            u8 = pack_f8_to_h8(local4[2 * q], local4[2 * q + 1]);
+          } else {
+            u8 = reinterpret_cast<const uint4*>(
+                self_h + static_cast<std::size_t>(src) * c)[q];
+          }
+          const float4 v0 = unpack_h4_to_f4(make_uint2(u8.x, u8.y));
+          const float4 v1 = unpack_h4_to_f4(make_uint2(u8.z, u8.w));
+          sx0 += v0.x; sy0 += v0.y; sz0 += v0.z; sw0 += v0.w;
+          sx1 += v1.x; sy1 += v1.y; sz1 += v1.z; sw1 += v1.w;
+        }
+        const uint2 h0 = pack_f4_to_h4(make_float4(sx0, sy0, sz0, sw0));
+        const uint2 h1 = pack_f4_to_h4(make_float4(sx1, sy1, sz1, sw1));
+        local4[2 * q] = unpack_h4_to_f4(h0);
+        local4[2 * q + 1] = unpack_h4_to_f4(h1);
+        self_res8[q] = make_uint4(h0.x, h0.y, h1.x, h1.y);
       }
-      const float4 sv = make_float4(sx, sy, sz, sw);
-      const uint2 h_sv = pack_f4_to_h4(sv);
-      local4[q] = unpack_h4_to_f4(h_sv);
-      for (int p = 0; p < R; ++p) {
-        if (p == me) continue;
-        reinterpret_cast<uint2*>(reinterpret_cast<__half*>(a.group[p].data + pbase) +
-                                 static_cast<std::size_t>(R + me) * c)[q] = h_sv;
+      for (int step = 1; step < R; ++step) {
+        const int p = (me + step) % R;
+        uint4* dst8 = reinterpret_cast<uint4*>(
+            reinterpret_cast<__half*>(a.group[p].data + pbase) +
+            static_cast<std::size_t>(R + me) * c);
+        for (int q = tid; q < len8; q += stride) {
+          dst8[q] = self_res8[q];
+        }
+      }
+    } else {
+      const int len4 = len >> 2;
+      uint2* self_res4 = reinterpret_cast<uint2*>(self_res_h);
+      for (int q = tid; q < len4; q += stride) {
+        float sx = 0.0f, sy = 0.0f, sz = 0.0f, sw = 0.0f;
+        for (int src = 0; src < R; ++src) {
+          const uint2 u = (src == me)
+                              ? pack_f4_to_h4(local4[q])
+                              : reinterpret_cast<const uint2*>(
+                                    self_h + static_cast<std::size_t>(src) * c)[q];
+          const float4 v = unpack_h4_to_f4(u);
+          sx += v.x;
+          sy += v.y;
+          sz += v.z;
+          sw += v.w;
+        }
+        const float4 sv = make_float4(sx, sy, sz, sw);
+        const uint2 h_sv = pack_f4_to_h4(sv);
+        local4[q] = unpack_h4_to_f4(h_sv);
+        self_res4[q] = h_sv;
+      }
+      for (int step = 1; step < R; ++step) {
+        const int p = (me + step) % R;
+        uint2* dst4 = reinterpret_cast<uint2*>(
+            reinterpret_cast<__half*>(a.group[p].data + pbase) +
+            static_cast<std::size_t>(R + me) * c);
+        for (int q = tid; q < len4; q += stride) {
+          dst4[q] = self_res4[q];
+        }
       }
     }
   }

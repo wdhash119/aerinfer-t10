@@ -201,6 +201,19 @@ class ForwardRunner {
   virtual bool supports_slots() const { return false; }
   virtual std::uint32_t max_slots() const { return 1; }
   virtual void select_slot(std::uint32_t slot_id) { (void)slot_id; }
+  /// M21-2: 多槽位共享权重批解码（B>=1）。
+  virtual bool supports_decode_batch() const { return false; }
+  virtual void decode_batch(const std::vector<int>& slot_ids, const std::vector<int>& tokens,
+                            const std::vector<std::uint32_t>& positions,
+                            std::vector<int>* out_tokens,
+                            std::vector<std::vector<float>>* out_logits) {
+    (void)slot_ids;
+    (void)tokens;
+    (void)positions;
+    (void)out_tokens;
+    (void)out_logits;
+    throw Error(Error::Code::Unsupported, "engine: decode_batch unsupported");
+  }
   virtual void mtp_prefill(const std::vector<int>& prompt_tokens, std::uint32_t k_draft,
                            int* first_token, std::vector<int>* draft_tokens) {
     (void)prompt_tokens;
@@ -436,6 +449,7 @@ class TpGpuRunner final : public ForwardRunner {
 
   bool supports_mtp() const override { return group_ != nullptr; }
   bool supports_slots() const override { return group_ != nullptr; }
+  bool supports_decode_batch() const override { return group_ != nullptr; }
   std::uint32_t max_slots() const override {
     return static_cast<std::uint32_t>(model::kMaxTpSlots);
   }
@@ -450,6 +464,32 @@ class TpGpuRunner final : public ForwardRunner {
     if (group_) {
       (void)group_->select_slot_all(slot_id);
     }
+  }
+
+  void decode_batch(const std::vector<int>& slot_ids, const std::vector<int>& tokens,
+                    const std::vector<std::uint32_t>& positions, std::vector<int>* out_tokens,
+                    std::vector<std::vector<float>>* out_logits) override {
+    if (!group_) {
+      throw Error(Error::Code::Contract, "engine: tp worker group is not available");
+    }
+    const std::size_t B = slot_ids.size();
+    std::vector<int> packed;
+    packed.reserve(B * 3);
+    for (std::size_t i = 0; i < B; ++i) {
+      packed.push_back(slot_ids[i]);
+      packed.push_back(tokens[i]);
+      packed.push_back(static_cast<int>(positions[i]));
+    }
+    const std::uint32_t flags = (out_tokens != nullptr && out_logits == nullptr) ? 1u : 0u;
+    group_->send_decode_batch(packed, flags);
+    try {
+      model::gpu_decode_batch_tp(geom_, profile_, *weights_, slot_ids, tokens, positions, states_,
+                                 out_tokens, out_logits, *pv_, *rt_);
+    } catch (...) {
+      (void)group_->terminate(nullptr);
+      throw;
+    }
+    (void)group_->wait_step_replies();
   }
 
   void mtp_prefill(const std::vector<int>& prompt_tokens, std::uint32_t k_draft, int* first_token,
@@ -576,6 +616,26 @@ int gpu_worker_main(std::uint32_t rank, int ctrl_fd, const RealEngineOptions& op
       cur_slot = slot_id;
       model::gpu_tp_select_slot(static_cast<int>(slot_id));
       return states[cur_slot].position;
+    };
+    ops.decode_batch = [&](std::uint32_t flags, const std::vector<int>& packed) -> std::uint32_t {
+      if ((packed.size() % 3u) != 0u || packed.empty()) {
+        throw Error(Error::Code::InvalidArgument, "engine: tp worker bad decode_batch payload");
+      }
+      const std::size_t B = packed.size() / 3u;
+      std::vector<int> sids(B), toks(B);
+      std::vector<std::uint32_t> poss(B);
+      for (std::size_t i = 0; i < B; ++i) {
+        sids[i] = packed[i * 3 + 0];
+        toks[i] = packed[i * 3 + 1];
+        poss[i] = static_cast<std::uint32_t>(packed[i * 3 + 2]);
+      }
+      std::vector<int> dummy_toks;
+      std::vector<std::vector<float>> dummy_logits;
+      const bool greedy_only = (flags & 1u) != 0u;
+      model::gpu_decode_batch_tp(geom, profile, *table, sids, toks, poss, states,
+                                 greedy_only ? &dummy_toks : nullptr,
+                                 greedy_only ? nullptr : &dummy_logits, pv, *rt);
+      return static_cast<std::uint32_t>(B);
     };
     ops.reset = [&]() -> std::uint32_t {
       auto& st = states[cur_slot];
@@ -1436,9 +1496,95 @@ class ReferenceEngine final : public Engine {
 
       if (active.empty()) continue;
 
-      // 2. Iteration-level 解码轮询：每轮对每个活跃槽推进一步并即时流式输出/回收槽位
+      // 2. Iteration-level 解码轮询：M21-2 当启用 PT10_CB_BATCH_DECODE=1 且有 >=2 个非 MTP
+      // 活跃槽时，合并为一次 B>1 共享权重批解码（读权重 1 次、合并 AllReduce/AllGather）；
+      // 其余槽位按单步/MTP 轮询推进并即时流式输出/回收槽位。
+      const bool want_batch_decode = []() {
+        const char* e = std::getenv("PT10_CB_BATCH_DECODE");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+      }();
+      if (want_batch_decode && backend_->supports_decode_batch()) {
+        std::vector<std::size_t> batch_idx;
+        bool all_greedy = true;
+        for (std::size_t i = 0; i < active.size(); ++i) {
+          if (!active[i].use_mtp) {
+            batch_idx.push_back(i);
+            if (!active[i].job->params.greedy() ||
+                active[i].job->params.repetition_penalty != 1.0f) {
+              all_greedy = false;
+            }
+          }
+        }
+        if (batch_idx.size() >= 2) {
+          std::vector<int> sids, toks;
+          std::vector<std::uint32_t> poss;
+          sids.reserve(batch_idx.size());
+          toks.reserve(batch_idx.size());
+          poss.reserve(batch_idx.size());
+          for (std::size_t idx : batch_idx) {
+            sids.push_back(static_cast<int>(active[idx].slot_id));
+            toks.push_back(active[idx].cur_token);
+            poss.push_back(active[idx].pos);
+          }
+          std::vector<int> out_toks;
+          std::vector<std::vector<float>> out_logits;
+          try {
+            backend_->decode_batch(sids, toks, poss, all_greedy ? &out_toks : nullptr,
+                                   all_greedy ? nullptr : &out_logits);
+            for (std::size_t b = 0; b < batch_idx.size(); ++b) {
+              auto& a = active[batch_idx[b]];
+              a.pos += 1;
+              const std::uint32_t tok =
+                  all_greedy
+                      ? static_cast<std::uint32_t>(out_toks[b])
+                      : sample_token(out_logits[b], a.job->params, a.sampler_buf, a.rng);
+              a.cur_token = static_cast<int>(tok);
+              cb_emit_token(a, tok);
+            }
+          } catch (...) {
+            auto ex = std::current_exception();
+            for (std::size_t idx : batch_idx) {
+              auto& a = active[idx];
+              slot_busy[a.slot_id] = false;
+              {
+                std::lock_guard<std::mutex> jlk(a.job->mu);
+                a.job->ex = ex;
+                a.job->done = true;
+              }
+              a.job->cv.notify_one();
+              a.finished = true;
+            }
+          }
+          for (std::size_t i = 0; i < active.size();) {
+            if (active[i].finished) {
+              const std::uint32_t freed = active[i].slot_id;
+              if (slot_busy[freed]) {
+                cb_finish_active(active[i]);
+                slot_busy[freed] = false;
+              }
+              active.erase(active.begin() + static_cast<std::ptrdiff_t>(i));
+            } else {
+              ++i;
+            }
+          }
+          // 若全部活跃槽都已通过批解码推进，本轮直接进入下一迭代（检查新到达请求）
+          bool any_mtp = false;
+          for (const auto& a : active) {
+            if (a.use_mtp) {
+              any_mtp = true;
+              break;
+            }
+          }
+          if (!any_mtp) continue;
+        }
+      }
       for (std::size_t i = 0; i < active.size();) {
         auto& a = active[i];
+        if (want_batch_decode && backend_->supports_decode_batch() && !a.use_mtp &&
+            active.size() >= 2) {
+          ++i;
+          continue;
+        }
         try {
           backend_->select_slot(a.slot_id);
           if (a.use_mtp) {

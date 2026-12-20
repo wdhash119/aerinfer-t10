@@ -51,6 +51,14 @@ constexpr int kMaxTpSlots = 8;
 /// M20-3: 切换当前进程的 TP 设备驻留状态槽（state/decode_graph/verify_graph/mtp_runtime/mtp_graph）。
 void gpu_tp_select_slot(int slot_id);
 
+/// M21-2: Continuous Batching Phase 2 — 多槽位共享权重批解码（B=1..kMaxTpSlots）。
+void gpu_decode_batch_tp(const GpuModelGeom& g, const arch::Profile& p, const WeightTable& w,
+                         const std::vector<int>& slot_ids, const std::vector<int>& tokens,
+                         const std::vector<std::uint32_t>& positions,
+                         std::vector<GpuModelState>& slot_states, std::vector<int>* out_tokens,
+                         std::vector<std::vector<float>>* out_logits,
+                         const parallel::TpWeightProvider& tp, const parallel::RankRuntime& rt);
+
 /// TP 设备驻留整模型前向（gpu_forward_hc_tp 的实现，M4-1）。
 void gpu_forward_hc_tp_fast(const GpuModelGeom& g, const arch::Profile& p, const WeightTable& w,
                             const std::vector<int>& tokens, GpuModelState& st,

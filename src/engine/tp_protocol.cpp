@@ -45,7 +45,7 @@ std::uint64_t get_u64(const std::uint8_t* p) {
 
 bool valid_frame_type(std::uint8_t t) {
   return t >= static_cast<std::uint8_t>(FrameType::kReset) &&
-         t <= static_cast<std::uint8_t>(FrameType::kSelectSlot);
+         t <= static_cast<std::uint8_t>(FrameType::kDecodeBatch);
 }
 
 void set_error(std::string* error, const std::string& msg) {
@@ -88,6 +88,7 @@ const char* frame_type_name(FrameType type) noexcept {
     case FrameType::kMtpPrefill: return "MTP_PREFILL";
     case FrameType::kMtpStep: return "MTP_STEP";
     case FrameType::kSelectSlot: return "SELECT_SLOT";
+    case FrameType::kDecodeBatch: return "DECODE_BATCH";
   }
   return "UNKNOWN";
 }
@@ -220,6 +221,12 @@ Frame make_mtp_step_frame(std::uint32_t start_pos, const std::vector<int>& token
 Frame make_select_slot_frame(std::uint32_t slot_id) {
   Frame f = make_step_frame(slot_id, {});
   f.type = FrameType::kSelectSlot;
+  return f;
+}
+
+Frame make_decode_batch_frame(std::uint32_t flags, const std::vector<int>& packed_triplets) {
+  Frame f = make_step_frame(flags, packed_triplets);
+  f.type = FrameType::kDecodeBatch;
   return f;
 }
 
