@@ -1733,6 +1733,101 @@ int run_worker(int rank, int nranks, const std::string& key) {
     std::fflush(stdout);
   }
 
+  // ---- M14-2：GDN 线性注意力按头 TP 切分（PT10_GPU_TP_GDN_SHARD=1）数值门 ----
+  {
+    EnvGuardTp genv;
+    genv.set("PT10_GPU_TP_GDN_SHARD", "1");
+    genv.unset("PT10_GPU_MOE_BATCH");
+    genv.unset("PT10_GPU_STATE_RESIDENT");
+    const bool gdn_div = (nranks > 1) && (g.gdn_k_heads > 0) && (g.gdn_v_heads > 0) &&
+                         (g.gdn_k_heads % nranks == 0) && (g.gdn_v_heads % nranks == 0);
+    // (a) 单步 {1,2,3} 对照单卡参考
+    std::vector<float> gs_h, gs_l;
+    const std::uint64_t r0 = rt->exchange_rounds();
+    {
+      GpuModelState st_gs = make_state(p, g);
+      gpu_forward_hc_tp(g, p, weights, toks, st_gs, &gs_h, &gs_l, pv, *rt);
+    }
+    const std::uint64_t r_gs = rt->exchange_rounds() - r0;
+    const std::uint64_t exp_r_gs = (nranks > 1) ? (gdn_div ? 28u : 22u) : 0u;
+    CHECK(r_gs == exp_r_gs, "M14-2 GDN shard rounds=%llu expected %llu",
+          (unsigned long long)r_gs, (unsigned long long)exp_r_gs);
+    const double gsl = max_abs_diff_tp(gs_l, ref_l);
+    const double gsh = max_abs_diff_tp(gs_h, ref_h);
+    CHECK(gsl <= 2e-3 || (lscale > 0 && gsl / lscale <= 2e-3),
+          "M14-2 GDN shard logits max=%.3e", gsl);
+    CHECK(gsh <= 2e-3 || (hscale > 0 && gsh / hscale <= 2e-3),
+          "M14-2 GDN shard hidden max=%.3e", gsh);
+
+    // (b) 多步 {1,2} + {3}（含 GDN 切分状态跨步复用）与 batch+resident 组合
+    genv.set("PT10_GPU_MOE_BATCH", "1");
+    genv.set("PT10_GPU_STATE_RESIDENT", "1");
+    std::vector<float> gmb_h, gmb_l;
+    {
+      const std::vector<int> t12 = {1, 2};
+      const std::vector<int> t3 = {3};
+      GpuModelState st_gmb = make_state(p, g);
+      gpu_forward_hc_tp(g, p, weights, t12, st_gmb, nullptr, nullptr, pv, *rt);
+      gpu_forward_hc_tp(g, p, weights, t3, st_gmb, &gmb_h, &gmb_l, pv, *rt);
+    }
+    const double gmbl = max_abs_diff_tp(gmb_l, gs_l);
+    const double gmbh = max_abs_diff_tp(gmb_h, gs_h);
+    CHECK(gmbl <= 1e-4 && gmbh <= 1e-4,
+          "M14-2 GDN shard batch+resident multistep diff=%.3e/%.3e", gmbl, gmbh);
+    std::printf("[rank %d] M14-2 GDN-shard(div=%d): rounds=%llu | vs ref=%.3e/%.3e | "
+                "batch+res multistep=%.3e/%.3e\n",
+                rank, (int)gdn_div, (unsigned long long)r_gs, gsl, gsh, gmbl, gmbh);
+    std::fflush(stdout);
+  }
+
+  // M14-3：lm_head 本地 Argmax (K=1) 与 Top-K (K=4) 归并数值/通信校验
+  if (nranks > 1) {
+    EnvGuardTp lenv;
+    lenv.save("PT10_GPU_TP_LMHEAD_LOCAL_ARGMAX");
+    lenv.save("PT10_GPU_TP_LMHEAD_TOPK");
+    auto ref_argmax = [](const std::vector<float>& v) -> std::size_t {
+      std::size_t best = 0;
+      for (std::size_t i = 1; i < v.size(); ++i) {
+        if (v[i] > v[best]) best = i;
+      }
+      return best;
+    };
+    const std::size_t expect_top1 = ref_argmax(tp_l);
+    // (a) K=1 本地 Argmax
+    lenv.set("PT10_GPU_TP_LMHEAD_LOCAL_ARGMAX", "1");
+    GpuModelState st_la = make_state(p, g);
+    std::vector<float> la_h, la_l;
+    const std::uint64_t b0 = rt->exchange_bytes();
+    gpu_forward_hc_tp(g, p, weights, toks, st_la, &la_h, &la_l, pv, *rt);
+    const std::uint64_t la_bytes = rt->exchange_bytes() - b0;
+    CHECK(la_l.size() == tp_l.size(), "M14-3 argmax logits size mismatch");
+    const std::size_t got_top1 = ref_argmax(la_l);
+    CHECK(got_top1 == expect_top1, "M14-3 argmax id=%zu expected=%zu", got_top1, expect_top1);
+    CHECK(std::fabs(la_l[got_top1] - tp_l[expect_top1]) <= 1e-6,
+          "M14-3 argmax val diff=%.3e", std::fabs(la_l[got_top1] - tp_l[expect_top1]));
+    // (b) K=4 本地 Top-K
+    lenv.set("PT10_GPU_TP_LMHEAD_LOCAL_ARGMAX", "0");
+    lenv.set("PT10_GPU_TP_LMHEAD_TOPK", "4");
+    GpuModelState st_tk = make_state(p, g);
+    std::vector<float> tk_h, tk_l;
+    gpu_forward_hc_tp(g, p, weights, toks, st_tk, &tk_h, &tk_l, pv, *rt);
+    std::vector<std::size_t> ref_ord(tp_l.size());
+    for (std::size_t i = 0; i < ref_ord.size(); ++i) ref_ord[i] = i;
+    std::partial_sort(ref_ord.begin(), ref_ord.begin() + 4, ref_ord.end(),
+                      [&](std::size_t a, std::size_t b) {
+                        if (tp_l[a] != tp_l[b]) return tp_l[a] > tp_l[b];
+                        return a < b;
+                      });
+    for (int k = 0; k < 4; ++k) {
+      const std::size_t idx = ref_ord[static_cast<std::size_t>(k)];
+      CHECK(std::fabs(tk_l[idx] - tp_l[idx]) <= 1e-6,
+            "M14-3 top4[%d] id=%zu diff=%.3e", k, idx, std::fabs(tk_l[idx] - tp_l[idx]));
+    }
+    std::printf("[rank %d] M14-3 lm_head local argmax=%zu (exp=%zu) bytes=%llu | top4 exact PASS\n",
+                rank, got_top1, expect_top1, (unsigned long long)la_bytes);
+    std::fflush(stdout);
+  }
+
   rt->barrier();
   cudaDeviceSynchronize();
 

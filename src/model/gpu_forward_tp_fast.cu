@@ -78,6 +78,100 @@
 namespace pt10::model {
 namespace {
 
+// M14-3：RowSplit lm_head 本地 Top-K / Argmax 设备端归约核（单 block 256 线程，支持 K=1..64）。
+// 按 (val, -gid) 严格全序（同分取更小全局 token id，与 sample_token 贪心口径逐位一致）
+// 迭代提取前 K 个局部候选，打包为 [val0, bits(gid0), val1, bits(gid1), ...]，末尾 0 填充至
+// n_pair_floats（4 的倍数，16B 对齐以适配 tp_allgather_rows）。
+__global__ void k_local_topk_f32(const float* __restrict__ x, std::uint32_t n,
+                                 std::uint32_t row_base, int k_want, int n_pair_floats,
+                                 float* __restrict__ out) {
+  constexpr int kThreads = 256;
+  constexpr int kWarps = kThreads / 32;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int wid = tid >> 5;
+  __shared__ float sv[kWarps];
+  __shared__ std::uint32_t sid[kWarps];
+  __shared__ float s_prev_v;
+  __shared__ std::uint32_t s_prev_id;
+
+  if (tid == 0) {
+    s_prev_v = 0.0f;
+    s_prev_id = 0xFFFFFFFFu;
+  }
+  __syncthreads();
+
+  for (int k = 0; k < k_want; ++k) {
+    const float pv = s_prev_v;
+    const std::uint32_t pid = s_prev_id;
+    float bv = -INFINITY;
+    std::uint32_t bid = 0xFFFFFFFFu;
+    for (std::uint32_t i = static_cast<std::uint32_t>(tid); i < n; i += kThreads) {
+      const float v = x[i];
+      if (isnan(v)) continue;
+      const std::uint32_t gid = row_base + i;
+      if (k > 0) {
+        if (pid == 0xFFFFFFFFu) continue;
+        if (!(v < pv || (v == pv && gid > pid))) continue;
+      }
+      if (bid == 0xFFFFFFFFu || v > bv || (v == bv && gid < bid)) {
+        bv = v;
+        bid = gid;
+      }
+    }
+    // warp 内归约
+    for (int off = 16; off > 0; off >>= 1) {
+      const float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
+      const std::uint32_t oid = __shfl_down_sync(0xFFFFFFFFu, bid, off);
+      if (oid != 0xFFFFFFFFu &&
+          (bid == 0xFFFFFFFFu || ov > bv || (ov == bv && oid < bid))) {
+        bv = ov;
+        bid = oid;
+      }
+    }
+    if (lane == 0) {
+      sv[wid] = bv;
+      sid[wid] = bid;
+    }
+    __syncthreads();
+    if (tid == 0) {
+      float fbv = -INFINITY;
+      std::uint32_t fbid = 0xFFFFFFFFu;
+      for (int w = 0; w < kWarps; ++w) {
+        const float ov = sv[w];
+        const std::uint32_t oid = sid[w];
+        if (oid != 0xFFFFFFFFu &&
+            (fbid == 0xFFFFFFFFu || ov > fbv || (ov == fbv && oid < fbid))) {
+          fbv = ov;
+          fbid = oid;
+        }
+      }
+      out[2 * k + 0] = fbv;
+      out[2 * k + 1] = __uint_as_float(fbid);
+      s_prev_v = fbv;
+      s_prev_id = fbid;
+    }
+    __syncthreads();
+  }
+  for (int i = 2 * k_want + tid; i < n_pair_floats; i += kThreads) {
+    out[i] = 0.0f;
+  }
+}
+
+int parse_tp_lmhead_topk() {
+  if (const char* e = std::getenv("PT10_GPU_TP_LMHEAD_TOPK")) {
+    if (e[0] != '\0') {
+      const long v = std::strtol(e, nullptr, 10);
+      if (v >= 1) return static_cast<int>(v > 64 ? 64 : v);
+      return 0;
+    }
+  }
+  if (const char* e = std::getenv("PT10_GPU_TP_LMHEAD_LOCAL_ARGMAX")) {
+    if (e[0] == '1' && e[1] == '\0') return 1;
+  }
+  return 0;
+}
+
 using kernels::GpuDevRouteClass;
 using kernels::GpuDevRouteMeta;
 
@@ -1531,6 +1625,13 @@ class TpFastForward {
                           std::uint64_t cols_begin, std::uint64_t cols_end, DevPool& pool,
                           const char* what, const std::string& name, bool sync_copy,
                           bool need_f32);
+  template <typename PackFn>
+  DevWeight upload_cached_lazy(const HostFull& hf, std::uint64_t rows_begin, std::uint64_t rows_end,
+                               std::uint64_t cols_begin, std::uint64_t cols_end,
+                               std::uint64_t local_rows, std::uint64_t local_cols,
+                               std::size_t local_n_bytes, DevPool& pool, const char* what,
+                               const std::string& name, bool need_f32, const char* role_tag,
+                               PackFn&& pack_fn);
   WInfo get_weight(const std::string& name, std::uint64_t full_rows, std::uint64_t full_cols,
                    DevPool& pool, const char* what);
   DevWeight load_full(const std::string& name, std::uint64_t rows, std::uint64_t cols,
@@ -1670,6 +1771,22 @@ class TpFastForward {
 
   Clock::time_point run_t0_;
   bool cur_full_ = false;
+  // M14-1：TP 路径 HC Q8_0 权重直读（默认开，PT10_HC_Q8_DIRECT=0 退回 F32 展开路径）；
+  // prefill 批处理使用 ppool_ 复用 scratch（逐层覆写，不持久驻留 F32）。
+  bool hc_q8_direct_ = true;
+  float* hc8_scr_up_ = nullptr;
+  std::size_t hc8_scr_up_n_ = 0;
+  float* hc8_scr_di_ = nullptr;
+  std::size_t hc8_scr_di_n_ = 0;
+  // M14-2：GDN 线性注意力按头 TP 切分（opt-in，PT10_GPU_TP_GDN_SHARD=1 启用）。
+  bool gdn_shard_ = false;
+  std::uint32_t gdn_k_heads_local_ = 0;
+  std::uint32_t gdn_k_head_base_ = 0;
+  std::uint32_t gdn_v_heads_local_ = 0;
+  std::uint32_t gdn_v_head_base_ = 0;
+  std::uint32_t gdn_kd_local_ = 0;
+  std::uint32_t gdn_vd_local_ = 0;
+  std::uint32_t gdn_conv_ch_local_ = 0;
 };
 
 // ---- host 权重访问 ----
@@ -1865,6 +1982,139 @@ DevWeight TpFastForward::upload_cached(const HostWeight& h, std::uint64_t rows_b
   return fb;
 }
 
+// M14-2：零重排命中缓存上传（仅 cache miss 时调用 pack_fn 构造切片字节；命中时零 host 分配/拷贝）。
+template <typename PackFn>
+DevWeight TpFastForward::upload_cached_lazy(const HostFull& hf, std::uint64_t rows_begin,
+                                            std::uint64_t rows_end, std::uint64_t cols_begin,
+                                            std::uint64_t cols_end, std::uint64_t local_rows,
+                                            std::uint64_t local_cols, std::size_t local_n_bytes,
+                                            DevPool& pool, const char* what,
+                                            const std::string& name, bool need_f32,
+                                            const char* role_tag, PackFn&& pack_fn) {
+  const std::uint64_t nelem = local_rows * local_cols;
+  const bool to_f32 = need_f32 || hf.dtype == DType::F16 || hf.dtype == DType::BF16;
+  std::size_t cache_bytes = 0;
+  if (hf.dtype == DType::F32) {
+    if (local_n_bytes != nelem * sizeof(float)) {
+      throw Error(Error::Code::Contract,
+                  std::string("gpu_model tp: F32 sliced weight byte size mismatch ") + what, name);
+    }
+    cache_bytes = local_n_bytes;
+  } else if (hf.dtype == DType::F16 || hf.dtype == DType::BF16) {
+    if (local_n_bytes != nelem * 2) {
+      throw Error(Error::Code::Contract,
+                  std::string("gpu_model tp: 16-bit sliced weight byte size mismatch ") + what,
+                  name);
+    }
+    cache_bytes = static_cast<std::size_t>(nelem * sizeof(float));
+  } else if (is_quant_gemv_dtype(hf.dtype)) {
+    const std::size_t rb = row_bytes_or_throw(hf.dtype, local_cols, what, name);
+    if (static_cast<std::uint64_t>(rb) * local_rows != local_n_bytes) {
+      throw Error(Error::Code::Contract,
+                  std::string("gpu_model tp: quantized sliced weight byte geometry mismatch ") +
+                      what,
+                  name);
+    }
+    cache_bytes = to_f32 ? static_cast<std::size_t>(nelem * sizeof(float)) : local_n_bytes;
+  } else {
+    throw Error(Error::Code::Unsupported,
+                std::string("gpu_model tp: sliced weight dtype not supported on GPU path: ") + what,
+                name + " dtype=" + to_string(hf.dtype));
+  }
+
+  HostWeight meta;
+  meta.data = nullptr;
+  meta.n_bytes = local_n_bytes;
+  meta.dtype = hf.dtype;
+  meta.rows = local_rows;
+  meta.cols = local_cols;
+
+  const int dev = tp_current_cuda_device();
+  const std::size_t budget = tp_weight_cache_budget_bytes();
+  const std::uint64_t digest = tp_host_weight_digest(hf.data, hf.n_bytes);
+  const std::string role = std::string(to_f32 ? "tp-f32" : "tp-native") + role_tag;
+  const std::string key = make_tp_weight_key(dev, &w_, name, rows_begin, rows_end, cols_begin,
+                                             cols_end, meta, role.c_str(), digest);
+
+  TpWeightCache& wc = tp_weight_cache();
+  std::vector<std::uint8_t> packed_buf;
+  {
+    std::lock_guard<std::recursive_mutex> lk(wc.mu);
+    if (dev < 0 || budget == 0) {
+      wc.misses += 1;
+      wc.fallbacks += 1;
+      wc.fallback_bytes += local_n_bytes;
+    } else {
+      tp_cache_sync_device_locked(wc, dev);
+      TpCacheEntry* hit = nullptr;
+      if (tp_cache_lookup_locked(wc, key, epoch_, &hit)) {
+        pinned_entries_.push_back(hit);
+        return hit->w;
+      }
+      TpWeightSlab* slab = nullptr;
+      std::size_t off = 0;
+      void* dst = nullptr;
+      if (tp_cache_alloc_locked(wc, cache_bytes, epoch_, budget, dev, &slab, &off, &dst)) {
+        packed_buf.resize(local_n_bytes);
+        pack_fn(packed_buf.data());
+        DevWeight w;
+        w.rows = local_rows;
+        w.cols = local_cols;
+        try {
+          if (!to_f32) {
+            h2d(dst, packed_buf.data(), cache_bytes, what, true);
+            if (hf.dtype == DType::F32) {
+              w.f32 = static_cast<float*>(dst);
+              w.dtype = DType::F32;
+            } else {
+              w.raw = dst;
+              w.dtype = hf.dtype;
+            }
+          } else if (hf.dtype == DType::F32) {
+            h2d(dst, packed_buf.data(), cache_bytes, what, true);
+            w.f32 = static_cast<float*>(dst);
+            w.dtype = DType::F32;
+          } else {
+            float* dst32 = static_cast<float*>(dst);
+            void* tmp = pool.alloc(local_n_bytes, what);
+            h2d(tmp, packed_buf.data(), local_n_bytes, what, true);
+            if (hf.dtype == DType::F16 || hf.dtype == DType::BF16) {
+              if (hf.dtype == DType::BF16) {
+                glue::cast_bf16_to_f32(static_cast<const std::uint16_t*>(tmp), dst32,
+                                       static_cast<std::int64_t>(nelem), nullptr);
+              } else {
+                glue::cast_f16_to_f32(static_cast<const std::uint16_t*>(tmp), dst32,
+                                      static_cast<std::int64_t>(nelem), nullptr);
+              }
+            } else {
+              kernels::dequant_row(tmp, hf.dtype, static_cast<std::int64_t>(nelem), dst32,
+                                   nullptr);
+            }
+            w.f32 = dst32;
+            w.dtype = DType::F32;
+          }
+        } catch (...) {
+          tp_cache_slot_rollback_locked(wc, slab, off, tp_current_cuda_device());
+          throw;
+        }
+        TpCacheEntry* ent = tp_cache_insert_locked(wc, key, w, cache_bytes, local_n_bytes, epoch_,
+                                                   slab, off);
+        pinned_entries_.push_back(ent);
+        return w;
+      }
+      wc.misses += 1;
+      wc.fallbacks += 1;
+      wc.fallback_bytes += local_n_bytes;
+    }
+  }
+  packed_buf.resize(local_n_bytes);
+  pack_fn(packed_buf.data());
+  meta.data = packed_buf.data();
+  DevWeight fb = upload(meta, pool, what, name, true);
+  if (need_f32) ensure_f32(fb, pool, what);
+  return fb;
+}
+
 WInfo TpFastForward::get_weight(const std::string& name, std::uint64_t full_rows,
                                 std::uint64_t full_cols, DevPool& pool, const char* what) {
   HostFull hf;
@@ -1920,11 +2170,6 @@ WInfo TpFastForward::get_weight(const std::string& name, std::uint64_t full_rows
   info.local_rows = info.rows_end - info.rows_begin;
   info.local_cols = info.cols_end - info.cols_begin;
 
-  HostWeight lh;
-  lh.rows = info.local_rows;
-  lh.cols = info.local_cols;
-  bool packed = false;
-  std::vector<std::uint8_t> tmp;
   if (gwt_ != nullptr) {
     GgufWeightTable::RawSliceView sv;
     if (!gwt_->raw_slice_view(name, info.rows_begin, info.rows_end, info.cols_begin,
@@ -1937,15 +2182,21 @@ WInfo TpFastForward::get_weight(const std::string& name, std::uint64_t full_rows
       throw Error(Error::Code::Contract,
                   std::string("gpu_model tp: raw slice geometry mismatch ") + what, name);
     }
-    lh.dtype = sv.dtype;
-    lh.n_bytes = static_cast<std::size_t>(sv.local_rows) * sv.row_bytes;
+    const std::size_t n_bytes = static_cast<std::size_t>(sv.local_rows) * sv.row_bytes;
     if (sv.contiguous) {
+      HostWeight lh;
+      lh.rows = info.local_rows;
+      lh.cols = info.local_cols;
+      lh.dtype = sv.dtype;
+      lh.n_bytes = n_bytes;
       lh.data = sv.base + sv.rows_begin * sv.src_row_bytes;
+      info.w = upload_cached(lh, info.rows_begin, info.rows_end, info.cols_begin, info.cols_end,
+                             pool, what, name, false, false);
     } else {
-      tmp.resize(lh.n_bytes);
-      sv.pack_rows(tmp.data());
-      lh.data = tmp.data();
-      packed = true;
+      info.w = upload_cached_lazy(hf, info.rows_begin, info.rows_end, info.cols_begin,
+                                  info.cols_end, info.local_rows, info.local_cols, n_bytes, pool,
+                                  what, name, false, "-colsplit",
+                                  [&](std::uint8_t* dst) { sv.pack_rows(dst); });
     }
   } else {
     if (hf.dtype != DType::F32) {
@@ -1955,25 +2206,31 @@ WInfo TpFastForward::get_weight(const std::string& name, std::uint64_t full_rows
     }
     const std::uint64_t src_row_bytes = full_cols * sizeof(float);
     const std::uint64_t row_bytes = info.local_cols * sizeof(float);
-    lh.dtype = DType::F32;
-    lh.n_bytes = static_cast<std::size_t>(info.local_rows * row_bytes);
+    const std::size_t n_bytes = static_cast<std::size_t>(info.local_rows * row_bytes);
     const std::uint8_t* base = static_cast<const std::uint8_t*>(hf.data);
     if (info.cols_begin == 0 && info.cols_end == full_cols) {
+      HostWeight lh;
+      lh.rows = info.local_rows;
+      lh.cols = info.local_cols;
+      lh.dtype = DType::F32;
+      lh.n_bytes = n_bytes;
       lh.data = base + info.rows_begin * src_row_bytes;
+      info.w = upload_cached(lh, info.rows_begin, info.rows_end, info.cols_begin, info.cols_end,
+                             pool, what, name, false, false);
     } else {
-      tmp.resize(lh.n_bytes);
-      for (std::uint64_t r = 0; r < info.local_rows; ++r) {
-        std::memcpy(tmp.data() + r * row_bytes,
-                    base + (info.rows_begin + r) * src_row_bytes +
-                        info.cols_begin * sizeof(float),
-                    static_cast<std::size_t>(row_bytes));
-      }
-      lh.data = tmp.data();
-      packed = true;
+      info.w = upload_cached_lazy(
+          hf, info.rows_begin, info.rows_end, info.cols_begin, info.cols_end, info.local_rows,
+          info.local_cols, n_bytes, pool, what, name, false, "-colsplit",
+          [&](std::uint8_t* dst) {
+            for (std::uint64_t r = 0; r < info.local_rows; ++r) {
+              std::memcpy(dst + r * row_bytes,
+                          base + (info.rows_begin + r) * src_row_bytes +
+                              info.cols_begin * sizeof(float),
+                          static_cast<std::size_t>(row_bytes));
+            }
+          });
     }
   }
-  info.w = upload_cached(lh, info.rows_begin, info.rows_end, info.cols_begin, info.cols_end,
-                         pool, what, name, packed, false);
   return info;
 }
 
@@ -2436,31 +2693,190 @@ void TpFastForward::load_mixer(std::uint32_t l, bool full, const std::string& pr
     const std::uint64_t vd = g_.vd;
     const std::uint64_t conv_ch = g_.conv_ch;
     const std::uint32_t v_heads = g_.gdn_v_heads;
+    const std::uint32_t hd_k = g_.gdn_hd_k;
     const std::uint32_t hd_v = g_.gdn_hd_v;
-    w.qkvz = load_full(adapter_->tensor_name(p_, l, arch::TensorRole::GdnQkv),
-                       2 * kd + 2 * vd, hidden, lpool_, "attn_qkv_gate.weight");
-    w.beta_alpha = load_full(adapter_->tensor_name(p_, l, arch::TensorRole::GdnDown),
-                             2ull * v_heads, hidden, lpool_, "ssm_beta_alpha.weight");
-    w.ssm_out = load_full(adapter_->tensor_name(p_, l, arch::TensorRole::GdnOut), hidden, vd,
-                          lpool_, "ssm_out.weight");
-    w.conv_w = load_f32_vec(adapter_->tensor_name(p_, l, arch::TensorRole::GdnConvW),
-                            conv_ch * g_.conv_k, lpool_, "ssm_conv1d.weight", true);
-    w.conv_b = load_f32_vec(adapter_->tensor_name(p_, l, arch::TensorRole::GdnConvB), conv_ch,
-                            lpool_, "ssm_conv1d.bias", false);
-    w.a_log = load_f32_vec(adapter_->tensor_name(p_, l, arch::TensorRole::GdnAlog), v_heads,
-                           lpool_, "ssm_a", true);
-    w.dt_bias = load_f32_vec(layer_dt_bias_name(prefix), v_heads, lpool_, "ssm_dt.bias", false);
+    const std::uint64_t kd_l = gdn_kd_local_;
+    const std::uint64_t vd_l = gdn_vd_local_;
+    const std::uint64_t conv_ch_l = gdn_conv_ch_local_;
+    const std::uint32_t v_heads_l = gdn_v_heads_local_;
+    if (!gdn_shard_) {
+      w.qkvz = load_full(adapter_->tensor_name(p_, l, arch::TensorRole::GdnQkv),
+                         2 * kd + 2 * vd, hidden, lpool_, "attn_qkv_gate.weight");
+      w.beta_alpha = load_full(adapter_->tensor_name(p_, l, arch::TensorRole::GdnDown),
+                               2ull * v_heads, hidden, lpool_, "ssm_beta_alpha.weight");
+      w.ssm_out = load_full(adapter_->tensor_name(p_, l, arch::TensorRole::GdnOut), hidden, vd,
+                            lpool_, "ssm_out.weight");
+      w.conv_w = load_f32_vec(adapter_->tensor_name(p_, l, arch::TensorRole::GdnConvW),
+                              conv_ch * g_.conv_k, lpool_, "ssm_conv1d.weight", true);
+      w.conv_b = load_f32_vec(adapter_->tensor_name(p_, l, arch::TensorRole::GdnConvB), conv_ch,
+                              lpool_, "ssm_conv1d.bias", false);
+      w.a_log = load_f32_vec(adapter_->tensor_name(p_, l, arch::TensorRole::GdnAlog), v_heads,
+                             lpool_, "ssm_a", true);
+      w.dt_bias = load_f32_vec(layer_dt_bias_name(prefix), v_heads, lpool_, "ssm_dt.bias", false);
+    } else {
+      const std::uint64_t rank = tp_.tp_rank();
+      const std::uint64_t tp_n = tp_.tp();
+      const std::uint64_t k_off = static_cast<std::uint64_t>(gdn_k_head_base_) * hd_k;
+      const std::uint64_t v_off = static_cast<std::uint64_t>(gdn_v_head_base_) * hd_v;
+      // 1) attn_qkv_gate.weight [2*kd + 2*vd, hidden] -> [Q_l | K_l | V_l | Z_l]
+      {
+        const std::string qn = adapter_->tensor_name(p_, l, arch::TensorRole::GdnQkv);
+        HostFull hf;
+        if (!host_full(qn, hf) || hf.rows != 2 * kd + 2 * vd || hf.cols != hidden) {
+          throw Error(Error::Code::Contract, "gpu_model tp: gdn attn_qkv_gate shape/missing", qn);
+        }
+        const std::size_t rb = row_bytes_or_throw(hf.dtype, hidden, "attn_qkv_gate.weight", qn);
+        const std::uint64_t lrows = 2 * kd_l + 2 * vd_l;
+        const std::uint8_t* src = static_cast<const std::uint8_t*>(hf.data);
+        w.qkvz = upload_cached_lazy(
+            hf, rank, tp_n, 0, hidden, lrows, hidden, static_cast<std::size_t>(lrows) * rb, lpool_,
+            "attn_qkv_gate.weight", qn, false, "-gdnqkvz", [&](std::uint8_t* dst) {
+              std::size_t off = 0;
+              std::memcpy(dst + off, src + k_off * rb, kd_l * rb);
+              off += kd_l * rb;
+              std::memcpy(dst + off, src + (kd + k_off) * rb, kd_l * rb);
+              off += kd_l * rb;
+              std::memcpy(dst + off, src + (2 * kd + v_off) * rb, vd_l * rb);
+              off += vd_l * rb;
+              std::memcpy(dst + off, src + (2 * kd + vd + v_off) * rb, vd_l * rb);
+            });
+      }
+      // 2) ssm_beta_alpha.weight [2*v_heads, hidden] -> [beta_l | alpha_l]
+      {
+        const std::string bn = adapter_->tensor_name(p_, l, arch::TensorRole::GdnDown);
+        HostFull hf;
+        if (!host_full(bn, hf) || hf.rows != 2ull * v_heads || hf.cols != hidden) {
+          throw Error(Error::Code::Contract, "gpu_model tp: gdn ssm_beta_alpha shape/missing", bn);
+        }
+        const std::size_t rb = row_bytes_or_throw(hf.dtype, hidden, "ssm_beta_alpha.weight", bn);
+        const std::uint64_t lrows = 2ull * v_heads_l;
+        const std::uint8_t* src = static_cast<const std::uint8_t*>(hf.data);
+        w.beta_alpha = upload_cached_lazy(
+            hf, rank, tp_n, 0, hidden, lrows, hidden, static_cast<std::size_t>(lrows) * rb, lpool_,
+            "ssm_beta_alpha.weight", bn, false, "-gdnba", [&](std::uint8_t* dst) {
+              std::memcpy(dst, src + gdn_v_head_base_ * rb, v_heads_l * rb);
+              std::memcpy(dst + v_heads_l * rb, src + (v_heads + gdn_v_head_base_) * rb,
+                          v_heads_l * rb);
+            });
+      }
+      // 3) ssm_out.weight [hidden, vd] -> ColSplit [v_off, v_off + vd_l)
+      {
+        const std::string on = adapter_->tensor_name(p_, l, arch::TensorRole::GdnOut);
+        HostFull hf;
+        if (!host_full(on, hf) || hf.rows != hidden || hf.cols != vd) {
+          throw Error(Error::Code::Contract, "gpu_model tp: gdn ssm_out shape/missing", on);
+        }
+        if (gwt_ != nullptr) {
+          GgufWeightTable::RawSliceView sv;
+          if (!gwt_->raw_slice_view(on, 0, hidden, v_off, v_off + vd_l, sv)) {
+            throw Error(Error::Code::Contract, "gpu_model tp: gdn ssm_out raw slice missing", on);
+          }
+          const std::size_t n_bytes = static_cast<std::size_t>(sv.local_rows) * sv.row_bytes;
+          w.ssm_out = upload_cached_lazy(hf, 0, hidden, v_off, v_off + vd_l, hidden, vd_l, n_bytes,
+                                         lpool_, "ssm_out.weight", on, false, "-gdnout",
+                                         [&](std::uint8_t* dst) { sv.pack_rows(dst); });
+        } else {
+          if (hf.dtype != DType::F32) {
+            throw Error(Error::Code::Unsupported,
+                        "gpu_model tp: gdn ssm_out generic table only supports F32", on);
+          }
+          const std::size_t src_rb = static_cast<std::size_t>(vd) * sizeof(float);
+          const std::size_t dst_rb = static_cast<std::size_t>(vd_l) * sizeof(float);
+          const std::uint8_t* src = static_cast<const std::uint8_t*>(hf.data);
+          w.ssm_out = upload_cached_lazy(
+              hf, 0, hidden, v_off, v_off + vd_l, hidden, vd_l,
+              static_cast<std::size_t>(hidden) * dst_rb, lpool_, "ssm_out.weight", on, false,
+              "-gdnout", [&](std::uint8_t* dst) {
+                for (std::uint64_t r = 0; r < hidden; ++r) {
+                  std::memcpy(dst + r * dst_rb, src + r * src_rb + v_off * sizeof(float), dst_rb);
+                }
+              });
+        }
+      }
+      // 4) ssm_conv1d.weight [conv_ch * K] -> [Q_l*K | K_l*K | V_l*K]
+      auto load_gdn_conv_sliced = [&](const std::string& name, std::uint64_t stride_per_ch,
+                                      const char* what, bool required,
+                                      const char* tag) -> float* {
+        HostFull hf;
+        if (!host_full(name, hf)) {
+          if (required) {
+            throw Error(Error::Code::Contract, std::string("gpu_model tp: missing weight ") + what,
+                        name);
+          }
+          return nullptr;
+        }
+        if (hf.rows * hf.cols != conv_ch * stride_per_ch) {
+          throw Error(Error::Code::Contract,
+                      std::string("gpu_model tp: gdn conv vector mismatch ") + what, name);
+        }
+        if (hf.dtype != DType::F32 && hf.dtype != DType::F16 && hf.dtype != DType::BF16) {
+          throw Error(Error::Code::Unsupported,
+                      std::string("gpu_model tp: gdn conv dtype unsupported ") + what, name);
+        }
+        const std::size_t eb = (hf.dtype == DType::F32) ? 4u : 2u;
+        const std::size_t ch_b = static_cast<std::size_t>(stride_per_ch) * eb;
+        const std::uint64_t n_local = conv_ch_l * stride_per_ch;
+        const std::uint8_t* src = static_cast<const std::uint8_t*>(hf.data);
+        DevWeight dw = upload_cached_lazy(
+            hf, rank, tp_n, 0, stride_per_ch, 1, n_local, static_cast<std::size_t>(n_local) * eb,
+            lpool_, what, name, true, tag, [&](std::uint8_t* dst) {
+              std::size_t off = 0;
+              std::memcpy(dst + off, src + k_off * ch_b, kd_l * ch_b);
+              off += kd_l * ch_b;
+              std::memcpy(dst + off, src + (kd + k_off) * ch_b, kd_l * ch_b);
+              off += kd_l * ch_b;
+              std::memcpy(dst + off, src + (2 * kd + v_off) * ch_b, vd_l * ch_b);
+            });
+        return dw.f32;
+      };
+      w.conv_w = load_gdn_conv_sliced(adapter_->tensor_name(p_, l, arch::TensorRole::GdnConvW),
+                                      g_.conv_k, "ssm_conv1d.weight", true, "-gdnconvw");
+      w.conv_b = load_gdn_conv_sliced(adapter_->tensor_name(p_, l, arch::TensorRole::GdnConvB), 1,
+                                      "ssm_conv1d.bias", false, "-gdnconvb");
+      // 5) ssm_a / ssm_dt.bias [v_heads] -> [v_head_base, v_head_base + v_heads_l)
+      auto load_gdn_vhead_vec = [&](const std::string& name, const char* what,
+                                    bool required) -> float* {
+        HostFull hf;
+        if (!host_full(name, hf)) {
+          if (required) {
+            throw Error(Error::Code::Contract, std::string("gpu_model tp: missing weight ") + what,
+                        name);
+          }
+          return nullptr;
+        }
+        if (hf.rows * hf.cols != v_heads) {
+          throw Error(Error::Code::Contract,
+                      std::string("gpu_model tp: gdn vhead vector mismatch ") + what, name);
+        }
+        if (hf.dtype != DType::F32 && hf.dtype != DType::F16 && hf.dtype != DType::BF16) {
+          throw Error(Error::Code::Unsupported,
+                      std::string("gpu_model tp: gdn vhead dtype unsupported ") + what, name);
+        }
+        const std::size_t eb = (hf.dtype == DType::F32) ? 4u : 2u;
+        const std::uint8_t* src = static_cast<const std::uint8_t*>(hf.data);
+        DevWeight dw = upload_cached_lazy(
+            hf, gdn_v_head_base_, gdn_v_head_base_ + v_heads_l, 0, 1, 1, v_heads_l,
+            static_cast<std::size_t>(v_heads_l) * eb, lpool_, what, name, true, "-gdnvh",
+            [&](std::uint8_t* dst) {
+              std::memcpy(dst, src + gdn_v_head_base_ * eb, v_heads_l * eb);
+            });
+        return dw.f32;
+      };
+      w.a_log = load_gdn_vhead_vec(adapter_->tensor_name(p_, l, arch::TensorRole::GdnAlog),
+                                   "ssm_a", true);
+      w.dt_bias = load_gdn_vhead_vec(layer_dt_bias_name(prefix), "ssm_dt.bias", false);
+    }
     w.ssm_norm = load_f32_vec(adapter_->tensor_name(p_, l, arch::TensorRole::GdnNorm), hd_v,
                               lpool_, "ssm_norm.weight", true);
-    w.qkvz_out = lalloc(2 * kd + 2 * vd, "tp_gdn_qkvz_out");
-    w.ba = lalloc(2ull * v_heads, "tp_gdn_ba");
-    w.alpha = lalloc(v_heads, "tp_gdn_alpha");
-    w.beta = lalloc(v_heads, "tp_gdn_beta");
-    w.conv_out = lalloc(conv_ch, "tp_gdn_conv_out");
-    w.qrep = lalloc(static_cast<std::size_t>(v_heads) * g_.gdn_hd_k, "tp_gdn_qrep");
-    w.krep = lalloc(static_cast<std::size_t>(v_heads) * g_.gdn_hd_k, "tp_gdn_krep");
-    w.head_out = lalloc(static_cast<std::size_t>(v_heads) * hd_v, "tp_gdn_head_out");
-    w.gated = lalloc(vd, "tp_gdn_gated");
+    w.qkvz_out = lalloc(2 * kd_l + 2 * vd_l, "tp_gdn_qkvz_out");
+    w.ba = lalloc(2ull * v_heads_l, "tp_gdn_ba");
+    w.alpha = lalloc(v_heads_l, "tp_gdn_alpha");
+    w.beta = lalloc(v_heads_l, "tp_gdn_beta");
+    w.conv_out = lalloc(conv_ch_l, "tp_gdn_conv_out");
+    w.qrep = lalloc(static_cast<std::size_t>(v_heads_l) * hd_k, "tp_gdn_qrep");
+    w.krep = lalloc(static_cast<std::size_t>(v_heads_l) * hd_k, "tp_gdn_krep");
+    w.head_out = lalloc(static_cast<std::size_t>(v_heads_l) * hd_v, "tp_gdn_head_out");
+    w.gated = lalloc(vd_l, "tp_gdn_gated");
   }
 }
 
@@ -2858,9 +3274,9 @@ void TpFastForward::state_cache_prepare(std::uint32_t max_pos, int dev,
     state_cache_resident_ = (sr != nullptr && sr[0] != '\0' && std::strcmp(sr, "0") != 0);
   }
   const std::uint32_t conv_n = static_cast<std::uint32_t>(
-      static_cast<std::size_t>(g_.conv_k > 0 ? g_.conv_k - 1 : 0) * g_.conv_ch);
+      static_cast<std::size_t>(g_.conv_k > 0 ? g_.conv_k - 1 : 0) * gdn_conv_ch_local_);
   const std::uint32_t ssm_n = static_cast<std::uint32_t>(
-      static_cast<std::size_t>(g_.gdn_v_heads) * g_.gdn_hd_v * g_.gdn_hd_k);
+      static_cast<std::size_t>(gdn_v_heads_local_) * g_.gdn_hd_v * g_.gdn_hd_k);
   const std::uint32_t kv_local_dim = layout.valid ? static_cast<std::uint32_t>(layout.kv_local_dim) : 0u;
   const std::uint32_t heads_local = layout.valid ? layout.heads_local : 0u;
   const std::uint32_t rep_dim = layout.valid ? heads_local * g_.head_dim : 0u;
@@ -3234,9 +3650,9 @@ void TpFastForward::prepare_state(std::uint32_t l, bool full) {
       }
     }
   } else {
-    const std::size_t nh = static_cast<std::size_t>(g_.conv_k - 1) * g_.conv_ch;
+    const std::size_t nh = static_cast<std::size_t>(g_.conv_k - 1) * gdn_conv_ch_local_;
     const std::size_t ns =
-        static_cast<std::size_t>(g_.gdn_v_heads) * g_.gdn_hd_v * g_.gdn_hd_k;
+        static_cast<std::size_t>(gdn_v_heads_local_) * g_.gdn_hd_v * g_.gdn_hd_k;
     if (scp != nullptr) {
       const TpStateLayerDev& slot = scp->layers[l];
       sd_.conv_hist = slot.conv;
@@ -3298,9 +3714,9 @@ void TpFastForward::writeback_state(std::uint32_t l, bool full) {
     }
   } else {
     GpuModelState::GdnSlot& gs = st_.gdn[l];
-    const std::size_t nh = static_cast<std::size_t>(g_.conv_k - 1) * g_.conv_ch;
+    const std::size_t nh = static_cast<std::size_t>(g_.conv_k - 1) * gdn_conv_ch_local_;
     const std::size_t ns =
-        static_cast<std::size_t>(g_.gdn_v_heads) * g_.gdn_hd_v * g_.gdn_hd_k;
+        static_cast<std::size_t>(gdn_v_heads_local_) * g_.gdn_hd_v * g_.gdn_hd_k;
     gs.conv_hist.assign(nh, 0.0f);
     gs.ssm.assign(ns, 0.0f);
     ck(cudaMemcpyAsync(gs.conv_hist.data(), sd_.conv_hist, nh * sizeof(float),
@@ -3315,12 +3731,12 @@ void TpFastForward::writeback_state(std::uint32_t l, bool full) {
 
 void TpFastForward::gdn_step(const float* xn, float* out) {
   GdnW& w = gdn_;
-  const std::uint32_t kd = g_.kd;
-  const std::uint32_t vd = g_.vd;
-  const std::uint32_t conv_ch = g_.conv_ch;
+  const std::uint32_t kd = gdn_kd_local_;
+  const std::uint32_t vd = gdn_vd_local_;
+  const std::uint32_t conv_ch = gdn_conv_ch_local_;
   const std::uint32_t K = g_.conv_k;
-  const std::uint32_t v_heads = g_.gdn_v_heads;
-  const std::uint32_t k_heads = g_.gdn_k_heads;
+  const std::uint32_t v_heads = gdn_v_heads_local_;
+  const std::uint32_t k_heads = gdn_k_heads_local_;
   const std::uint32_t hd_k = g_.gdn_hd_k;
   const std::uint32_t hd_v = g_.gdn_hd_v;
   gemv_dev(w.qkvz, xn, w.qkvz_out);
@@ -3339,18 +3755,21 @@ void TpFastForward::gdn_step(const float* xn, float* out) {
   kernels::gpu_gdn_out_norm(w.head_out, w.qkvz_out + 2 * kd + vd, w.ssm_norm, v_heads, hd_v,
                             g_.eps, w.gated, nullptr);
   gemv_dev(w.ssm_out, w.gated, out);
+  if (gdn_shard_) {
+    parallel::tp_allreduce_sum(rt_, out, g_.hidden);
+  }
 }
 
-// M12-1：TP 预填批处理 GDN（与单卡 M9-1/M11-4 gdn_batch_step 同口径；GDN 权重 replicated）。
+// M12-1 / M14-2：TP 预填批处理 GDN（支持 replicated 与按头 TP 切分）。
 void TpFastForward::gdn_batch_step(const float* Xb, float* out_b) {
   GdnW& w = gdn_;
   const long long ntok = static_cast<long long>(ntok_);
-  const std::uint32_t kd = g_.kd;
-  const std::uint32_t vd = g_.vd;
-  const std::uint32_t conv_ch = g_.conv_ch;
+  const std::uint32_t kd = gdn_kd_local_;
+  const std::uint32_t vd = gdn_vd_local_;
+  const std::uint32_t conv_ch = gdn_conv_ch_local_;
   const std::uint32_t K = g_.conv_k;
-  const std::uint32_t v_heads = g_.gdn_v_heads;
-  const std::uint32_t k_heads = g_.gdn_k_heads;
+  const std::uint32_t v_heads = gdn_v_heads_local_;
+  const std::uint32_t k_heads = gdn_k_heads_local_;
   const std::uint32_t hd_k = g_.gdn_hd_k;
   const std::uint32_t hd_v = g_.gdn_hd_v;
   const long long qkvz_rows = 2ll * kd + 2ll * vd;
@@ -3378,6 +3797,9 @@ void TpFastForward::gdn_batch_step(const float* Xb, float* out_b) {
   prefill::gdn_out_norm_batch(head_out, hv_stride, qkvz, 2ll * kd + vd, qkvz_rows, w.ssm_norm,
                               v_heads, hd_v, g_.eps, ntok, gated, vd, nullptr);
   gemv_multi_dev(w.ssm_out, gated, ntok, out_b);
+  if (gdn_shard_) {
+    allreduce_batch(out_b, ntok_ * g_.hidden);
+  }
 }
 
 void TpFastForward::full_attn_step(std::uint32_t pos, const float* xn, float* out) {
@@ -3934,27 +4356,68 @@ void TpFastForward::run_layer(std::uint32_t l) {
 
   const std::uint32_t width = g_.hc_width;
   const std::uint32_t lowrank = g_.hc_lowrank;
+  const std::uint32_t streams = g_.hc_streams;
   const float* nm_a = load_f32_vec(layer_hc_name(prefix, "attn", "norm"), width, lpool_,
                                    "hc_attn_norm.weight", true);
-  DevWeight up_a_w = load_full(layer_hc_name(prefix, "attn", "up"), width, lowrank, lpool_,
-                               "hc_attn_up.weight", true);
-  DevWeight di_a_w = load_full(layer_hc_name(prefix, "attn", "down_inject"),
-                               lowrank + g_.hc_streams, width, lpool_,
-                               "hc_attn_down_inject.weight", true);
-  const float* up_a = ensure_f32(up_a_w, lpool_, "hc_attn_up.weight");
-  const float* di_a = ensure_f32(di_a_w, lpool_, "hc_attn_down_inject.weight");
-  const float* inj_a = di_a + static_cast<std::size_t>(lowrank) * width;
-
   const float* nm_f = load_f32_vec(layer_hc_name(prefix, "ffn", "norm"), width, lpool_,
                                    "hc_ffn_norm.weight", true);
-  DevWeight up_f_w = load_full(layer_hc_name(prefix, "ffn", "up"), width, lowrank, lpool_,
-                               "hc_ffn_up.weight", true);
-  DevWeight di_f_w = load_full(layer_hc_name(prefix, "ffn", "down_inject"),
-                               lowrank + g_.hc_streams, width, lpool_,
-                               "hc_ffn_down_inject.weight", true);
-  const float* up_f = ensure_f32(up_f_w, lpool_, "hc_ffn_up.weight");
-  const float* di_f = ensure_f32(di_f_w, lpool_, "hc_ffn_down_inject.weight");
-  const float* inj_f = di_f + static_cast<std::size_t>(lowrank) * width;
+  // M14-1：移植单卡 M12-3 HC Q8_0 原生字节驻留与 decode 核内直读（PT10_HC_Q8_DIRECT=0 回退 F32）。
+  const std::string hc_up_names[2] = {layer_hc_name(prefix, "attn", "up"),
+                                      layer_hc_name(prefix, "ffn", "up")};
+  const std::string hc_di_names[2] = {layer_hc_name(prefix, "attn", "down_inject"),
+                                      layer_hc_name(prefix, "ffn", "down_inject")};
+  const char* const hc_up_what[2] = {"hc_attn_up.weight", "hc_ffn_up.weight"};
+  const char* const hc_di_what[2] = {"hc_attn_down_inject.weight", "hc_ffn_down_inject.weight"};
+  const float* hc_up_f32[2] = {nullptr, nullptr};
+  const float* hc_di_f32[2] = {nullptr, nullptr};
+  const float* hc_inj_f32[2] = {nullptr, nullptr};
+  const void* hc_up_q8[2] = {nullptr, nullptr};
+  const void* hc_di_q8[2] = {nullptr, nullptr};
+  const void* hc_inj_q8[2] = {nullptr, nullptr};
+  for (int side = 0; side < 2; ++side) {
+    const bool q8_geom = hc_q8_direct_ && (lowrank % 32u == 0u) && (width % 32u == 0u);
+    HostFull hu;
+    const bool want_q8 = q8_geom && host_full(hc_up_names[side], hu) && hu.dtype == DType::Q8_0;
+    DevWeight upw =
+        load_full(hc_up_names[side], width, lowrank, lpool_, hc_up_what[side], !want_q8);
+    DevWeight diw = load_full(hc_di_names[side], lowrank + streams, width, lpool_,
+                              hc_di_what[side], !want_q8);
+    if (want_q8 && upw.raw != nullptr && upw.dtype == DType::Q8_0 && diw.raw != nullptr &&
+        diw.dtype == DType::Q8_0) {
+      hc_up_q8[side] = upw.raw;
+      hc_di_q8[side] = diw.raw;
+      hc_inj_q8[side] =
+          static_cast<const unsigned char*>(diw.raw) +
+          static_cast<std::size_t>(lowrank) *
+              row_bytes_or_throw(DType::Q8_0, width, "hc_q8_row_bytes", hc_di_what[side]);
+    } else {
+      hc_up_f32[side] = ensure_f32(upw, lpool_, hc_up_what[side]);
+      hc_di_f32[side] = ensure_f32(diw, lpool_, hc_di_what[side]);
+      hc_inj_f32[side] = hc_di_f32[side] + static_cast<std::size_t>(lowrank) * width;
+    }
+  }
+  const bool hc_q8_a = hc_up_q8[0] != nullptr;
+  const bool hc_q8_f = hc_up_q8[1] != nullptr;
+  // prefill 批处理从 ppool_ 分配整次 forward 复用的临时 F32 scratch（不持久驻留 1.35 GB）。
+  auto prep_hc_q8_scratch = [&](int side) {
+    const std::size_t n_up = static_cast<std::size_t>(width) * lowrank;
+    const std::size_t n_di = static_cast<std::size_t>(lowrank + streams) * width;
+    if (hc8_scr_up_ == nullptr || hc8_scr_up_n_ < n_up) {
+      hc8_scr_up_ = static_cast<float*>(ppool_.alloc(n_up * sizeof(float), "tp_hc_q8_scratch_up"));
+      hc8_scr_up_n_ = n_up;
+    }
+    if (hc8_scr_di_ == nullptr || hc8_scr_di_n_ < n_di) {
+      hc8_scr_di_ = static_cast<float*>(ppool_.alloc(n_di * sizeof(float), "tp_hc_q8_scratch_di"));
+      hc8_scr_di_n_ = n_di;
+    }
+    kernels::dequant_row(hc_up_q8[side], DType::Q8_0, static_cast<std::int64_t>(n_up),
+                         hc8_scr_up_, nullptr);
+    kernels::dequant_row(hc_di_q8[side], DType::Q8_0, static_cast<std::int64_t>(n_di),
+                         hc8_scr_di_, nullptr);
+    hc_up_f32[side] = hc8_scr_up_;
+    hc_di_f32[side] = hc8_scr_di_;
+    hc_inj_f32[side] = hc8_scr_di_ + static_cast<std::size_t>(lowrank) * width;
+  };
 
   load_mixer(l, cur_full_, prefix);
   if (!g_.layer_moe[l]) {
@@ -3979,20 +4442,32 @@ void TpFastForward::run_layer(std::uint32_t l) {
       if (ple_on_ && ple_.has_layer(l)) {
         ple_.inject_token_prepared(l, t, stack);
       }
-      kernels::gpu_hc_read_with_scratch(stack, nm_a, up_a, di_a, inj_a, g_.hc_streams, hidden,
-                                        lowrank, 1.0f, g_.eps, mixed_, xn_, lo_, gate_, inject_,
-                                        nullptr);
+      if (hc_q8_a) {
+        kernels::gpu_hc_read_q8_with_scratch(stack, nm_a, hc_up_q8[0], hc_di_q8[0], hc_inj_q8[0],
+                                             streams, hidden, lowrank, 1.0f, g_.eps, mixed_,
+                                             xn_, lo_, inject_, nullptr);
+      } else {
+        kernels::gpu_hc_read_with_scratch(stack, nm_a, hc_up_f32[0], hc_di_f32[0], hc_inj_f32[0],
+                                          streams, hidden, lowrank, 1.0f, g_.eps, mixed_, xn_,
+                                          lo_, gate_, inject_, nullptr);
+      }
       if (cur_full_) {
         full_attn_step(pos, mixed_, mixer_out_);
       } else {
         gdn_step(mixed_, mixer_out_);
       }
-      kernels::gpu_hc_write(stack, mixer_out_, inject_, g_.hc_streams, hidden, nullptr);
-      kernels::gpu_hc_read_with_scratch(stack, nm_f, up_f, di_f, inj_f, g_.hc_streams, hidden,
-                                        lowrank, 1.0f, g_.eps, mixed_, xn_, lo_, gate_, inject_,
-                                        nullptr);
+      kernels::gpu_hc_write(stack, mixer_out_, inject_, streams, hidden, nullptr);
+      if (hc_q8_f) {
+        kernels::gpu_hc_read_q8_with_scratch(stack, nm_f, hc_up_q8[1], hc_di_q8[1], hc_inj_q8[1],
+                                             streams, hidden, lowrank, 1.0f, g_.eps, mixed_,
+                                             xn_, lo_, inject_, nullptr);
+      } else {
+        kernels::gpu_hc_read_with_scratch(stack, nm_f, hc_up_f32[1], hc_di_f32[1], hc_inj_f32[1],
+                                          streams, hidden, lowrank, 1.0f, g_.eps, mixed_, xn_,
+                                          lo_, gate_, inject_, nullptr);
+      }
       moe_step(mixed_, ffn_out_);
-      kernels::gpu_hc_write(stack, ffn_out_, inject_, g_.hc_streams, hidden, nullptr);
+      kernels::gpu_hc_write(stack, ffn_out_, inject_, streams, hidden, nullptr);
     }
   } else {
     // M12-1：预填批处理（HC/GDN/FullAttn 批核 + HC attn/ffn 批量读写 + 批量 MoE）。
@@ -4002,19 +4477,21 @@ void TpFastForward::run_layer(std::uint32_t l) {
         ple_.inject_token_prepared(l, t, stacks_[t]);
       }
     }
-    prefill::hc_read_batch(stacks_dev_, nm_a, up_a, di_a, inj_a, g_.hc_streams, hidden, lowrank,
-                           1.0f, g_.eps, static_cast<long long>(ntok_), b_mixed_, b_xn_, b_lo_,
-                           b_inject_a_, nullptr);
+    if (hc_q8_a) prep_hc_q8_scratch(0);
+    prefill::hc_read_batch(stacks_dev_, nm_a, hc_up_f32[0], hc_di_f32[0], hc_inj_f32[0], streams,
+                           hidden, lowrank, 1.0f, g_.eps, static_cast<long long>(ntok_), b_mixed_,
+                           b_xn_, b_lo_, b_inject_a_, nullptr);
     if (cur_full_) {
       full_attn_batch_step(b_mixed_, b_mixer_out_);
     } else {
       gdn_batch_step(b_mixed_, b_mixer_out_);
     }
-    prefill::hc_write_batch(stacks_dev_, b_mixer_out_, b_inject_a_, g_.hc_streams, hidden,
+    prefill::hc_write_batch(stacks_dev_, b_mixer_out_, b_inject_a_, streams, hidden,
                             static_cast<long long>(ntok_), nullptr);
-    prefill::hc_read_batch(stacks_dev_, nm_f, up_f, di_f, inj_f, g_.hc_streams, hidden, lowrank,
-                           1.0f, g_.eps, static_cast<long long>(ntok_), b_xb_, b_xn_, b_lo_,
-                           b_inject_f_, nullptr);
+    if (hc_q8_f) prep_hc_q8_scratch(1);
+    prefill::hc_read_batch(stacks_dev_, nm_f, hc_up_f32[1], hc_di_f32[1], hc_inj_f32[1], streams,
+                           hidden, lowrank, 1.0f, g_.eps, static_cast<long long>(ntok_), b_xb_,
+                           b_xn_, b_lo_, b_inject_f_, nullptr);
     moe_batch_step(b_xb_, b_out_);
     lpool_peak_ = std::max(lpool_peak_, lpool_.total_bytes());
     ++moe_batch_layers_;
@@ -4045,16 +4522,27 @@ void TpFastForward::finish() {
   const std::uint32_t width = g_.hc_width;
   const std::string final_norm_name = adapter_->tensor_name(p_, 0, arch::TensorRole::FinalNorm);
   const float* nm = load_f32_vec(final_norm_name, width, ppool_, "output_hc_norm.weight", true);
-  DevWeight up_w = load_full(final_hc_name(final_norm_name, "up"), width, lowrank, ppool_,
-                             "output_hc_up.weight", true);
-  DevWeight down_w = load_full(final_hc_name(final_norm_name, "down"), lowrank, width, ppool_,
-                               "output_hc_down.weight", true);
-  const float* up = ensure_f32(up_w, ppool_, "output_hc_up.weight");
-  const float* down = ensure_f32(down_w, ppool_, "output_hc_down.weight");
-  // M11-1：final HC 只对最后一个 token 计算（last_hidden_/lm_head 只使用该结果）。
-  kernels::gpu_hc_read_with_scratch(stacks_[ntok_ - 1], nm, up, down, nullptr, streams, hidden,
-                                   lowrank, 1.0f, g_.eps, final_, xn_, lo_, gate_, nullptr,
-                                   nullptr);
+  const std::string up_name = final_hc_name(final_norm_name, "up");
+  const std::string down_name = final_hc_name(final_norm_name, "down");
+  HostFull hu_fin;
+  const bool want_fin_q8 = hc_q8_direct_ && (lowrank % 32u == 0u) && (width % 32u == 0u) &&
+                           host_full(up_name, hu_fin) && hu_fin.dtype == DType::Q8_0;
+  DevWeight up_w = load_full(up_name, width, lowrank, ppool_, "output_hc_up.weight", !want_fin_q8);
+  DevWeight down_w =
+      load_full(down_name, lowrank, width, ppool_, "output_hc_down.weight", !want_fin_q8);
+  // M11-1 + M14-1：final HC 只对最后一个 token 计算，Q8_0 时直接核内解码。
+  if (want_fin_q8 && up_w.raw != nullptr && up_w.dtype == DType::Q8_0 && down_w.raw != nullptr &&
+      down_w.dtype == DType::Q8_0) {
+    kernels::gpu_hc_read_q8_with_scratch(stacks_[ntok_ - 1], nm, up_w.raw, down_w.raw, nullptr,
+                                         streams, hidden, lowrank, 1.0f, g_.eps, final_, xn_, lo_,
+                                         nullptr, nullptr);
+  } else {
+    const float* up = ensure_f32(up_w, ppool_, "output_hc_up.weight");
+    const float* down = ensure_f32(down_w, ppool_, "output_hc_down.weight");
+    kernels::gpu_hc_read_with_scratch(stacks_[ntok_ - 1], nm, up, down, nullptr, streams, hidden,
+                                      lowrank, 1.0f, g_.eps, final_, xn_, lo_, gate_, nullptr,
+                                      nullptr);
+  }
   if (last_hidden_ != nullptr) {
     last_hidden_->assign(hidden, 0.0f);
     ck(cudaMemcpyAsync(last_hidden_->data(), final_, hidden * sizeof(float),
@@ -4064,31 +4552,100 @@ void TpFastForward::finish() {
   if (logits_ != nullptr) {
     const std::string lm_name = adapter_->tensor_name(p_, 0, arch::TensorRole::LmHead);
     WInfo lm = get_weight(lm_name, g_.vocab, hidden, ppool_, "lm_head");
-    float* d_whole = palloc(g_.vocab, "tp_logits");
-    if (lm.mode == parallel::TpShardMode::RowSplit) {
+    const int lm_topk = parse_tp_lmhead_topk();
+    if (lm_topk > 0 && lm.mode == parallel::TpShardMode::RowSplit && tp_.tp() > 1) {
       const std::uint64_t nloc = lm.local_rows;
       if (nloc == 0 || lm.local_cols != hidden) {
         throw Error(Error::Code::Contract, "gpu_model tp: lm_head local shape mismatch");
       }
       float* d_local = palloc(static_cast<std::size_t>(nloc), "tp_local_logits");
       gemv_dev(lm.w, final_, d_local);
+      const int k_eff = static_cast<int>(
+          std::min<std::uint64_t>(static_cast<std::uint64_t>(lm_topk), nloc));
+      const std::size_t n_pair_floats =
+          ((static_cast<std::size_t>(k_eff) * 2u + 3u) / 4u) * 4u;
+      const std::size_t tp_sz = static_cast<std::size_t>(tp_.tp());
+      float* d_pair_local = palloc(n_pair_floats, "tp_lm_topk_local");
+      float* d_pair_whole = palloc(n_pair_floats * tp_sz, "tp_lm_topk_whole");
+      k_local_topk_f32<<<1, 256, 0, 0>>>(d_local, static_cast<std::uint32_t>(nloc),
+                                         static_cast<std::uint32_t>(lm.rows_begin), k_eff,
+                                         static_cast<int>(n_pair_floats), d_pair_local);
+      ck(cudaGetLastError(), "tp lm_head local topk");
       const int dev = rt_.options().topology.device_ids.empty()
                           ? static_cast<int>(rt_.rank())
                           : rt_.options().topology.device_ids[rt_.rank()];
-      DeviceBuffer lb(d_local, static_cast<std::size_t>(nloc) * sizeof(float), dev);
-      DeviceBuffer wb(d_whole, static_cast<std::size_t>(g_.vocab) * sizeof(float), dev);
+      DeviceBuffer lb(d_pair_local, n_pair_floats * sizeof(float), dev);
+      DeviceBuffer wb(d_pair_whole, n_pair_floats * tp_sz * sizeof(float), dev);
       parallel::tp_allgather_rows(rt_, lb, wb);
-    } else if (lm.mode == parallel::TpShardMode::Replicated) {
-      gemv_dev(lm.w, final_, d_whole);
+      std::vector<float> h_pairs(n_pair_floats * tp_sz, 0.0f);
+      ck(cudaMemcpyAsync(h_pairs.data(), d_pair_whole,
+                         n_pair_floats * tp_sz * sizeof(float), cudaMemcpyDeviceToHost, 0),
+         "tp lm_head topk D2H");
+      ck(cudaStreamSynchronize(0), "gpu_model tp: final topk sync");
+      struct Cand {
+        float val;
+        std::uint32_t id;
+      };
+      std::vector<Cand> cands;
+      cands.reserve(tp_sz * static_cast<std::size_t>(k_eff));
+      for (std::size_t r = 0; r < tp_sz; ++r) {
+        const float* base = h_pairs.data() + r * n_pair_floats;
+        for (int k = 0; k < k_eff; ++k) {
+          const float v = base[2 * k + 0];
+          std::uint32_t gid = 0xFFFFFFFFu;
+          std::memcpy(&gid, &base[2 * k + 1], sizeof(std::uint32_t));
+          if (gid != 0xFFFFFFFFu && gid < g_.vocab && !std::isnan(v)) {
+            cands.push_back(Cand{v, gid});
+          }
+        }
+      }
+      auto better = [](const Cand& a, const Cand& b) {
+        if (a.val != b.val) return a.val > b.val;
+        return a.id < b.id;
+      };
+      const std::size_t take = std::min<std::size_t>(static_cast<std::size_t>(lm_topk),
+                                                     cands.size());
+      if (take > 0) {
+        std::partial_sort(cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(take),
+                          cands.end(), better);
+      }
+      if (logits_->size() != g_.vocab) {
+        logits_->assign(g_.vocab, -1.0e30f);
+      } else {
+        std::fill(logits_->begin(), logits_->end(), -1.0e30f);
+      }
+      for (std::size_t i = 0; i < take; ++i) {
+        (*logits_)[cands[i].id] = cands[i].val;
+      }
     } else {
-      throw Error(Error::Code::Contract, "gpu_model tp: unexpected lm_head shard mode",
-                  parallel::to_string(lm.mode));
+      float* d_whole = palloc(g_.vocab, "tp_logits");
+      if (lm.mode == parallel::TpShardMode::RowSplit) {
+        const std::uint64_t nloc = lm.local_rows;
+        if (nloc == 0 || lm.local_cols != hidden) {
+          throw Error(Error::Code::Contract, "gpu_model tp: lm_head local shape mismatch");
+        }
+        float* d_local = palloc(static_cast<std::size_t>(nloc), "tp_local_logits");
+        gemv_dev(lm.w, final_, d_local);
+        const int dev = rt_.options().topology.device_ids.empty()
+                            ? static_cast<int>(rt_.rank())
+                            : rt_.options().topology.device_ids[rt_.rank()];
+        DeviceBuffer lb(d_local, static_cast<std::size_t>(nloc) * sizeof(float), dev);
+        DeviceBuffer wb(d_whole, static_cast<std::size_t>(g_.vocab) * sizeof(float), dev);
+        parallel::tp_allgather_rows(rt_, lb, wb);
+      } else if (lm.mode == parallel::TpShardMode::Replicated) {
+        gemv_dev(lm.w, final_, d_whole);
+      } else {
+        throw Error(Error::Code::Contract, "gpu_model tp: unexpected lm_head shard mode",
+                    parallel::to_string(lm.mode));
+      }
+      if (logits_->size() != g_.vocab) {
+        logits_->assign(g_.vocab, 0.0f);
+      }
+      ck(cudaMemcpyAsync(logits_->data(), d_whole,
+                         static_cast<std::size_t>(g_.vocab) * sizeof(float),
+                         cudaMemcpyDeviceToHost, 0),
+         "tp logits D2H");
     }
-    logits_->assign(g_.vocab, 0.0f);
-    ck(cudaMemcpyAsync(logits_->data(), d_whole,
-                       static_cast<std::size_t>(g_.vocab) * sizeof(float),
-                       cudaMemcpyDeviceToHost, 0),
-       "tp logits D2H");
   }
   ck(cudaStreamSynchronize(0), "gpu_model tp: final sync");
   if (dev_route_) {
@@ -4189,6 +4746,58 @@ void TpFastForward::run() {
     stacks_[t] = palloc(hcw, "stack");
   }
   ppool_bytes_ = ppool_.total_bytes();
+  // M14-1：TP 路径 HC Q8_0 直读开关（默认开；仅 "0" 退回旧 F32 展开路径）。
+  {
+    const char* hq = std::getenv("PT10_HC_Q8_DIRECT");
+    hc_q8_direct_ = !(hq != nullptr && hq[0] == '0' && hq[1] == '\0');
+  }
+  // M14-2：GDN 线性注意力按头 TP 切分（opt-in，PT10_GPU_TP_GDN_SHARD=1 启用）。
+  gdn_shard_ = false;
+  gdn_k_heads_local_ = g_.gdn_k_heads;
+  gdn_k_head_base_ = 0;
+  gdn_v_heads_local_ = g_.gdn_v_heads;
+  gdn_v_head_base_ = 0;
+  gdn_kd_local_ = g_.kd;
+  gdn_vd_local_ = g_.vd;
+  gdn_conv_ch_local_ = g_.conv_ch;
+  {
+    const char* gs = std::getenv("PT10_GPU_TP_GDN_SHARD");
+    const std::uint32_t tp_n = tp_.tp();
+    const std::uint32_t rank = tp_.tp_rank();
+    if (gs != nullptr && std::strcmp(gs, "1") == 0 && tp_n > 1 && g_.gdn_k_heads > 0 &&
+        g_.gdn_v_heads > 0 && (g_.gdn_k_heads % tp_n) == 0 && (g_.gdn_v_heads % tp_n) == 0 &&
+        g_.gdn_v_heads >= g_.gdn_k_heads && (g_.gdn_v_heads % g_.gdn_k_heads) == 0) {
+      const std::uint32_t kh_l = g_.gdn_k_heads / tp_n;
+      const std::uint32_t vh_l = g_.gdn_v_heads / tp_n;
+      const std::uint32_t vd_l = vh_l * g_.gdn_hd_v;
+      const std::uint64_t v_off = static_cast<std::uint64_t>(rank * vh_l) * g_.gdn_hd_v;
+      bool block_ok = true;
+      for (std::uint32_t l = 0; l < g_.n_layers; ++l) {
+        if (g_.layer_full[l]) continue;
+        HostFull hf;
+        if (host_full(adapter_->tensor_name(p_, l, arch::TensorRole::GdnOut), hf)) {
+          if (is_quant_gemv_dtype(hf.dtype)) {
+            const std::int64_t be = kernels::gemv_block_elements(hf.dtype);
+            if (be <= 0 || (vd_l % static_cast<std::uint32_t>(be)) != 0 ||
+                (v_off % static_cast<std::uint64_t>(be)) != 0) {
+              block_ok = false;
+            }
+          }
+        }
+        break;
+      }
+      if (block_ok) {
+        gdn_shard_ = true;
+        gdn_k_heads_local_ = kh_l;
+        gdn_k_head_base_ = rank * kh_l;
+        gdn_v_heads_local_ = vh_l;
+        gdn_v_head_base_ = rank * vh_l;
+        gdn_kd_local_ = kh_l * g_.gdn_hd_k;
+        gdn_vd_local_ = vd_l;
+        gdn_conv_ch_local_ = 2 * gdn_kd_local_ + gdn_vd_local_;
+      }
+    }
+  }
   // M13-P0：设备端路由 decode（仅 ntok==1 非批处理 + env=1；失败自动回退旧逐槽路径）。
   dev_route_ = false;
   dr_prod_ = nullptr;
@@ -4210,6 +4819,16 @@ void TpFastForward::run() {
     if (gpu_ple_env_enabled()) {
       ple_.begin(g_, p_, w_, st_, pos_base_);
       ple_on_ = ple_.active();
+    }
+    if (gdn_shard_ && pos_base_ == 0 && st_.gdn.size() == g_.n_layers) {
+      const std::size_t nh_l = static_cast<std::size_t>(g_.conv_k - 1) * gdn_conv_ch_local_;
+      const std::size_t ns_l =
+          static_cast<std::size_t>(gdn_v_heads_local_) * g_.gdn_hd_v * g_.gdn_hd_k;
+      for (std::uint32_t l = 0; l < g_.n_layers; ++l) {
+        if (g_.layer_full[l]) continue;
+        if (st_.gdn[l].conv_hist.size() != nh_l) st_.gdn[l].conv_hist.clear();
+        if (st_.gdn[l].ssm.size() != ns_l) st_.gdn[l].ssm.clear();
+      }
     }
     state_cache_prepare(max_pos_, tp_current_cuda_device(), full_layout_);
     if (plan_conflict) {

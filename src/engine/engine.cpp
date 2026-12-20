@@ -453,16 +453,18 @@ int gpu_worker_main(std::uint32_t rank, int ctrl_fd, const RealEngineOptions& op
       monitor.reset_peak();
       return state.position;
     };
+    std::vector<float> worker_hidden;
+    std::vector<float> worker_logits;
     ops.step = [&](std::uint32_t start_pos, const std::vector<int>& tokens) -> std::uint32_t {
       if (start_pos != state.position) {
         throw Error(Error::Code::Contract, "engine: tp worker forward position mismatch",
                     "rank " + std::to_string(rank) + ": " + std::to_string(start_pos) + " vs " +
                         std::to_string(state.position));
       }
-      std::vector<float> hidden;
-      std::vector<float> logits;
       // 所有 rank 都以非空输出指针进入，保证集合通信代码路径一致（避免条件分支死锁）。
-      model::gpu_forward_hc_tp(geom, profile, *table, tokens, state, &hidden, &logits, pv, *rt);
+      // 复用 worker_hidden/worker_logits 避免每 decode 步重复分配/释放 1 MiB。
+      model::gpu_forward_hc_tp(geom, profile, *table, tokens, state, &worker_hidden,
+                               &worker_logits, pv, *rt);
       (void)monitor.peak_bytes();
       return state.position;
     };
@@ -565,6 +567,31 @@ class ReferenceEngine final : public Engine {
         throw Error(Error::Code::Unsupported,
                     "engine: PT10_GPU_LMHEAD_PRUNE=1 emits greedy-only sparse logits; "
                     "non-greedy SamplingParams (temperature>0) rejected",
+                    profile_.model_name);
+      }
+      // M14-3 防线：TP lm_head 本地 Argmax / Top-K 归并仅填充全局前 K 个 logits（其余 -1e30f），
+      // 非贪心采样需满足 top_k <= K 且 repetition_penalty == 1.0。
+      int tp_lm_k = 0;
+      if (const char* e_tk = std::getenv("PT10_GPU_TP_LMHEAD_TOPK")) {
+        if (e_tk[0] != '\0') {
+          const long v = std::strtol(e_tk, nullptr, 10);
+          if (v >= 1) tp_lm_k = static_cast<int>(v > 64 ? 64 : v);
+        }
+      } else if (const char* e_la = std::getenv("PT10_GPU_TP_LMHEAD_LOCAL_ARGMAX")) {
+        if (e_la[0] == '1' && e_la[1] == '\0') tp_lm_k = 1;
+      }
+      if (tp_lm_k == 1 && !params.greedy()) {
+        throw Error(Error::Code::Unsupported,
+                    "engine: PT10_GPU_TP_LMHEAD_LOCAL_ARGMAX=1 emits greedy-only sparse logits; "
+                    "non-greedy SamplingParams (temperature>0) rejected",
+                    profile_.model_name);
+      }
+      if (tp_lm_k > 1 && !params.greedy() &&
+          (params.top_k <= 0 || params.top_k > tp_lm_k ||
+           params.repetition_penalty != 1.0f)) {
+        throw Error(Error::Code::Unsupported,
+                    "engine: PT10_GPU_TP_LMHEAD_TOPK requires greedy or "
+                    "(0 < top_k <= PT10_GPU_TP_LMHEAD_TOPK and repetition_penalty == 1.0)",
                     profile_.model_name);
       }
     }

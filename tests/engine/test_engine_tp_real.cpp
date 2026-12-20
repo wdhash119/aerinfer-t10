@@ -13,6 +13,7 @@
 //     Usage.tp_exchange_bytes 精确公式 / info().topology / devices / peak_device_bytes /
 //     kv_bytes 等。
 // 运行前请确认所需 GPU 空闲并持有 /public/src/pt10-gpu.lock；测试本身不碰锁文件。
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -175,29 +176,71 @@ int main() {
     CHECK(!info.devices[r].name.empty());
   }
 
-  // prompt {1,2,3}：与 M2-1/M3 golden / TP 模型层测试同一序列。
-  const std::vector<int> prompt = {1, 2, 3};
+  // prompt：默认 {1,2,3}（与 M2-1/M3 golden 一致）；PT10_ENGINE_TP_PROMPT_LEN > 3 时构造确定性长 prompt（如 2056）。
+  int prompt_len = 3;
+  if (const char* pl = std::getenv("PT10_ENGINE_TP_PROMPT_LEN")) {
+    const int v = std::atoi(pl);
+    if (v >= 3) prompt_len = v;
+  }
+  std::vector<int> prompt;
+  if (prompt_len == 3) {
+    prompt = {1, 2, 3};
+  } else {
+    prompt.resize(static_cast<std::size_t>(prompt_len));
+    for (int i = 0; i < prompt_len; ++i) {
+      prompt[static_cast<std::size_t>(i)] = (i % 997) + 1;
+    }
+  }
   pt10::SamplingParams sp;
   sp.temperature = 0.0f;
   sp.max_tokens = static_cast<std::uint32_t>(max_tokens);
+  std::vector<double> tok_ts_ms;
+  tok_ts_ms.reserve(static_cast<std::size_t>(max_tokens));
   const auto t0 = std::chrono::steady_clock::now();
-  const std::string out = eng->generate(prompt, sp, nullptr, nullptr);
+  auto sink = [&](std::string_view) -> bool {
+    const double ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    tok_ts_ms.push_back(ms);
+    return true;
+  };
+  const std::string out = eng->generate(prompt, sp, sink, nullptr);
   const double wall_ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   const pt10::Usage u = eng->last_usage();
   const pt10::RequestTelemetry tel = eng->last_telemetry();
 
   std::printf(
-      "[tp-real] e2e: wall_ms=%.1f prefill_ms=%.1f decode_ms=%.1f ttft_ms=%.1f completion=%u "
-      "finish=%s kv_tokens=%llu kv_bytes=%llu tp_exchange_bytes=%llu peak_device_bytes=%llu "
-      "text=\"%s\"\n",
-      wall_ms, u.prefill_ms, u.decode_ms, u.ttft_ms, u.completion_tokens,
+      "[tp-real] e2e: prompt=%d wall_ms=%.1f prefill_ms=%.1f decode_ms=%.1f ttft_ms=%.1f "
+      "completion=%u finish=%s kv_tokens=%llu kv_bytes=%llu tp_exchange_bytes=%llu "
+      "peak_device_bytes=%llu text=\"%s\"\n",
+      prompt_len, wall_ms, u.prefill_ms, u.decode_ms, u.ttft_ms, u.completion_tokens,
       u.finish_reason.c_str(), static_cast<unsigned long long>(u.kv_tokens_committed),
       static_cast<unsigned long long>(tel.kv_bytes),
       static_cast<unsigned long long>(u.tp_exchange_bytes),
       static_cast<unsigned long long>(u.peak_device_bytes), printable(out).c_str());
+  if (tok_ts_ms.size() >= 3) {
+    const double iter0_ms = tok_ts_ms[1] - tok_ts_ms[0];
+    std::vector<double> steady;
+    for (std::size_t i = 2; i < tok_ts_ms.size(); ++i) {
+      steady.push_back(tok_ts_ms[i] - tok_ts_ms[i - 1]);
+    }
+    std::sort(steady.begin(), steady.end());
+    auto pct = [&](double p) -> double {
+      const std::size_t idx =
+          static_cast<std::size_t>(p * static_cast<double>(steady.size() - 1));
+      return steady[idx];
+    };
+    double sum = 0.0;
+    for (double v : steady) sum += v;
+    const double mean = sum / static_cast<double>(steady.size());
+    std::printf(
+        "[tp-real] decode-lat: iter0=%.2f ms | steady(n=%zu) mean=%.2f p10=%.2f p50=%.2f "
+        "p90=%.2f ms/tok (%.2f tok/s)\n",
+        iter0_ms, steady.size(), mean, pct(0.10), pct(0.50), pct(0.90),
+        pct(0.50) > 0.0 ? 1000.0 / pct(0.50) : 0.0);
+  }
 
-  CHECK(u.prompt_tokens == 3);
+  CHECK(u.prompt_tokens == static_cast<std::uint32_t>(prompt_len));
   CHECK(u.completion_tokens >= 1);
   CHECK(u.completion_tokens <= static_cast<std::uint32_t>(max_tokens));
   CHECK(u.prefill_ms > 0.0);
