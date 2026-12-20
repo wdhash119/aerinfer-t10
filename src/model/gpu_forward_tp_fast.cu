@@ -2454,6 +2454,20 @@ struct TpMtpRuntime {
     if (has_idx) {
       ck(cudaMalloc(&ni, static_cast<std::size_t>(new_cap) * idxd * sizeof(float)), "mtp idx_keys");
     }
+    // M26-1: 零初始化新分配的 MTP blk.40 KV，确保 Prefix Cache 恢复或 Chunked Prefill 后
+    // pos_base_ > 0 时前缀区 [0, pos_base_) 确定性无 NaN。
+    ck(cudaMemsetAsync(nk, 0, static_cast<std::size_t>(new_cap) * kvd * sizeof(float), 0),
+       "mtp zero kv_keys");
+    ck(cudaMemsetAsync(nv, 0, static_cast<std::size_t>(new_cap) * kvd * sizeof(float), 0),
+       "mtp zero kv_values");
+    ck(cudaMemsetAsync(nrk, 0, static_cast<std::size_t>(new_cap) * repd * sizeof(float), 0),
+       "mtp zero rep_keys");
+    ck(cudaMemsetAsync(nrv, 0, static_cast<std::size_t>(new_cap) * repd * sizeof(float), 0),
+       "mtp zero rep_values");
+    if (has_idx && ni != nullptr) {
+      ck(cudaMemsetAsync(ni, 0, static_cast<std::size_t>(new_cap) * idxd * sizeof(float), 0),
+         "mtp zero idx_keys");
+    }
     if (kv_keys != nullptr && valid_pos > 0 && kv_local_dim == kvd && rep_dim == repd &&
         indexer == has_idx && idx_dim == idxd) {
       const std::uint32_t copy_pos = std::min(valid_pos, cap_pos);
@@ -13028,6 +13042,39 @@ void tp_prefix_entry_free(TpPrefixEntry& e) {
 }
 
 }  // namespace
+
+void gpu_tp_reset_active_slot() {
+  TpStateCache& sc = tp_state_cache();
+  if (sc.kv_paged) {
+    tp_paged_kv_release_blocks(sc);
+    if (sc.indexer && sc.idx_cap_pos > 8192u && sc.device >= 0) {
+      int cur_dev = -1;
+      (void)cudaGetDevice(&cur_dev);
+      const bool sw = (cur_dev >= 0 && cur_dev != sc.device);
+      if (sw) (void)cudaSetDevice(sc.device);
+      for (auto& l : sc.layers) {
+        if (l.indexer != nullptr) {
+          cudaFree(l.indexer);
+          l.indexer = nullptr;
+        }
+      }
+      if (sw) (void)cudaSetDevice(cur_dev);
+      sc.idx_cap_pos = 0;
+      ++sc.alloc_gen;
+    }
+  }
+  sc.valid = false;
+  sc.cached_position = 0;
+  sc.resident_owned = false;
+  sc.resident_owner = nullptr;
+  sc.resident_host_pos = 0;
+  TpMtpRuntime& mtp = tp_mtp_runtime();
+  if (mtp.cap_pos > 8192u) {
+    int cur_dev = -1;
+    (void)cudaGetDevice(&cur_dev);
+    mtp.free_kv(cur_dev);
+  }
+}
 
 void gpu_tp_prefix_save(int cache_id, const GpuModelState& st) {
   TpPrefixEntry& dst = tp_prefix_entry_for(cache_id);

@@ -54,6 +54,9 @@ constexpr int kMaxTpPrefixEntries = 8;
 /// M20-3: 切换当前进程的 TP 设备驻留状态槽（state/decode_graph/verify_graph/mtp_runtime/mtp_graph）。
 void gpu_tp_select_slot(int slot_id);
 
+/// M26-2: 复位当前活跃槽位的设备状态，立即归还 Paged KV 物理块到共享池并回收超长临时 indexer/MTP 缓冲。
+void gpu_tp_reset_active_slot();
+
 /// M23-2: 将当前活跃槽位的设备驻留 KV + indexer + GDN + PLE 状态以 D2D 快照存入 prefix cache[cache_id]。
 void gpu_tp_prefix_save(int cache_id, const GpuModelState& st);
 

@@ -409,6 +409,7 @@ class TpGpuRunner final : public ForwardRunner {
 
   void reset() override {
     reset_gpu_state(profile_, geom_, state_ref());
+    model::gpu_tp_reset_active_slot();
     if (monitor_) monitor_->reset_peak();
     if (!group_) return;
     const std::vector<std::uint32_t> positions = group_->reset_all();
@@ -754,6 +755,7 @@ int gpu_worker_main(std::uint32_t rank, int ctrl_fd, const RealEngineOptions& op
     ops.reset = [&]() -> std::uint32_t {
       auto& st = states[cur_slot];
       reset_gpu_state(profile, geom, st);
+      model::gpu_tp_reset_active_slot();
       monitor.reset_peak();
       return st.position;
     };
@@ -1515,6 +1517,14 @@ class ReferenceEngine final : public Engine {
         prefix_cache_on ? backend_->max_prefix_entries() : 0u);
     std::uint64_t prefix_lru_tick = 0;
     std::vector<bool> slot_busy(max_slots, false);
+    auto release_slot = [&](std::uint32_t freed) {
+      if (freed < slot_busy.size()) slot_busy[freed] = false;
+      try {
+        backend_->select_slot(freed);
+        backend_->reset();
+      } catch (...) {
+      }
+    };
     std::vector<CbActive> active;
     active.reserve(max_slots);
 
@@ -1586,100 +1596,103 @@ class ReferenceEngine final : public Engine {
             }
           }
 
-          if (a.use_mtp) {
-            int first_tok = 0;
-            const std::uint32_t init_k =
-                a.max_new > 1 ? std::min<std::uint32_t>(a.mtp_k, a.max_new - 1) : 0u;
-            backend_->mtp_prefill(prompt, init_k, &first_tok, &a.drafts);
-            a.t_prefill = Clock::now();
-            a.usage.prefill_ms =
-                std::max(std::chrono::duration<double, std::milli>(a.t_prefill - next_job->t_start)
-                             .count(),
-                         1.0e-6);
-            a.pos = backend_->position();
-            a.cur_token = first_tok;
-            cb_emit_token(a, static_cast<std::uint32_t>(first_tok));
-          } else {
+          if (!a.use_mtp) {
             a.sampler_buf.ensure(profile_.vocab);
             for (int id : prompt) {
               if (id >= 0 && static_cast<std::uint64_t>(id) < profile_.vocab) {
                 a.sampler_buf.observe(static_cast<std::uint32_t>(id));
               }
             }
-            std::uint32_t prefix_hit_len = 0;
-            if (prefix_cache_on && !prefix_index.empty() && prompt_len > prefix_block) {
-              int best_id = -1;
-              std::size_t best_len = 0;
-              for (std::size_t ci = 0; ci < prefix_index.size(); ++ci) {
-                const auto& pm = prefix_index[ci];
-                if (!pm.valid || pm.tokens.size() >= prompt_len || pm.tokens.size() <= best_len) {
-                  continue;
-                }
-                if (std::equal(pm.tokens.begin(), pm.tokens.end(), prompt.begin())) {
-                  best_id = static_cast<int>(ci);
-                  best_len = pm.tokens.size();
-                }
+          }
+          std::uint32_t prefix_hit_len = 0;
+          if (prefix_cache_on && !prefix_index.empty() && prompt_len > prefix_block) {
+            int best_id = -1;
+            std::size_t best_len = 0;
+            for (std::size_t ci = 0; ci < prefix_index.size(); ++ci) {
+              const auto& pm = prefix_index[ci];
+              if (!pm.valid || pm.tokens.size() >= prompt_len || pm.tokens.size() <= best_len) {
+                continue;
               }
-              if (best_id >= 0) {
-                prefix_hit_len = backend_->prefix_restore(static_cast<std::uint32_t>(best_id));
-                prefix_index[static_cast<std::size_t>(best_id)].lru = ++prefix_lru_tick;
-                a.pos = prefix_hit_len;
-                a.prefill_done = prefix_hit_len;
+              if (std::equal(pm.tokens.begin(), pm.tokens.end(), prompt.begin())) {
+                best_id = static_cast<int>(ci);
+                best_len = pm.tokens.size();
               }
             }
-            const std::uint32_t rem_prompt = prompt_len - prefix_hit_len;
-            if (prefill_chunk > 0 && rem_prompt > prefill_chunk) {
-              // M22-2 / M25-2 Chunked Prefill：先预填首块 [prefix_hit_len, prefix_hit_len + prefill_chunk)；
-              // 传 &a.logits 保持 TP rank0 与 worker 集合通信协议严格对齐（仅末 token 算 lm_head，开销 <0.5ms）。
-              std::vector<int> chunk(prompt.begin() + prefix_hit_len,
-                                     prompt.begin() + prefix_hit_len + prefill_chunk);
-              backend_->step(chunk, prefix_hit_len, nullptr, &a.logits);
+            if (best_id >= 0) {
+              prefix_hit_len = backend_->prefix_restore(static_cast<std::uint32_t>(best_id));
+              prefix_index[static_cast<std::size_t>(best_id)].lru = ++prefix_lru_tick;
+              a.pos = prefix_hit_len;
+              a.prefill_done = prefix_hit_len;
+            }
+          }
+          const std::uint32_t rem_prompt = prompt_len - prefix_hit_len;
+          if (prefill_chunk > 0 && rem_prompt > prefill_chunk) {
+            // M22-2 / M25-2 / M26-1 统一 Chunked Prefill（非 MTP 与 MTP 均走同一分块与 Chunk-0 Prefix Cache 路径）：
+            // 先预填首块 [prefix_hit_len, prefix_hit_len + prefill_chunk)；
+            // 传 &a.logits 保持 TP rank0 与 worker 集合通信协议严格对齐（仅末 token 算 lm_head，开销 <0.5ms）。
+            std::vector<int> chunk(prompt.begin() + prefix_hit_len,
+                                   prompt.begin() + prefix_hit_len + prefill_chunk);
+            backend_->step(chunk, prefix_hit_len, nullptr, &a.logits);
+            a.pos = backend_->position();
+            a.prefill_done = prefix_hit_len + prefill_chunk;
+            a.prefilling = true;
+            if (prefix_cache_on && !prefix_index.empty() && a.prefill_done >= prefix_block &&
+                (a.prefill_done % prefix_block) == 0u && a.prefill_done > prefix_hit_len) {
+              std::size_t victim = 0;
+              for (std::size_t ci = 0; ci < prefix_index.size(); ++ci) {
+                if (!prefix_index[ci].valid) {
+                  victim = ci;
+                  break;
+                }
+                if (prefix_index[ci].lru < prefix_index[victim].lru) victim = ci;
+              }
+              backend_->prefix_save(static_cast<std::uint32_t>(victim));
+              prefix_index[victim].valid = true;
+              prefix_index[victim].tokens.assign(prompt.begin(),
+                                                 prompt.begin() + a.prefill_done);
+              prefix_index[victim].lru = ++prefix_lru_tick;
+            }
+          } else {
+            const std::uint32_t aligned_cache_len =
+                (prefix_cache_on && !prefix_index.empty() && prompt_len > prefix_block)
+                    ? (((prompt_len - 1u) / prefix_block) * prefix_block)
+                    : 0u;
+            if (aligned_cache_len > prefix_hit_len) {
+              std::vector<int> pfx_chunk(prompt.begin() + prefix_hit_len,
+                                         prompt.begin() + aligned_cache_len);
+              backend_->step(pfx_chunk, prefix_hit_len, nullptr, &a.logits);
               a.pos = backend_->position();
-              a.prefill_done = prefix_hit_len + prefill_chunk;
-              a.prefilling = true;
-              if (prefix_cache_on && !prefix_index.empty() && a.prefill_done >= prefix_block &&
-                  (a.prefill_done % prefix_block) == 0u && a.prefill_done > prefix_hit_len) {
-                std::size_t victim = 0;
-                for (std::size_t ci = 0; ci < prefix_index.size(); ++ci) {
-                  if (!prefix_index[ci].valid) {
-                    victim = ci;
-                    break;
-                  }
-                  if (prefix_index[ci].lru < prefix_index[victim].lru) victim = ci;
+              // 选 LRU 槽保存 Exact Block-Aligned Prefix（KV + indexer + GDN + PLE）
+              std::size_t victim = 0;
+              for (std::size_t ci = 0; ci < prefix_index.size(); ++ci) {
+                if (!prefix_index[ci].valid) {
+                  victim = ci;
+                  break;
                 }
-                backend_->prefix_save(static_cast<std::uint32_t>(victim));
-                prefix_index[victim].valid = true;
-                prefix_index[victim].tokens.assign(prompt.begin(),
-                                                   prompt.begin() + a.prefill_done);
-                prefix_index[victim].lru = ++prefix_lru_tick;
+                if (prefix_index[ci].lru < prefix_index[victim].lru) victim = ci;
               }
+              backend_->prefix_save(static_cast<std::uint32_t>(victim));
+              prefix_index[victim].valid = true;
+              prefix_index[victim].tokens.assign(prompt.begin(),
+                                                 prompt.begin() + aligned_cache_len);
+              prefix_index[victim].lru = ++prefix_lru_tick;
+              prefix_hit_len = aligned_cache_len;
+            }
+            std::vector<int> suffix(prompt.begin() + prefix_hit_len, prompt.end());
+            if (a.use_mtp) {
+              int first_tok = 0;
+              const std::uint32_t init_k =
+                  a.max_new > 1 ? std::min<std::uint32_t>(a.mtp_k, a.max_new - 1) : 0u;
+              backend_->mtp_prefill(suffix, init_k, &first_tok, &a.drafts);
+              a.t_prefill = Clock::now();
+              a.usage.prefill_ms =
+                  std::max(std::chrono::duration<double, std::milli>(a.t_prefill - next_job->t_start)
+                               .count(),
+                           1.0e-6);
+              a.pos = backend_->position();
+              a.cur_token = first_tok;
+              cb_emit_token(a, static_cast<std::uint32_t>(first_tok));
             } else {
-              const std::uint32_t aligned_cache_len =
-                  (prefix_cache_on && !prefix_index.empty() && prompt_len > prefix_block)
-                      ? (((prompt_len - 1u) / prefix_block) * prefix_block)
-                      : 0u;
-              if (aligned_cache_len > prefix_hit_len) {
-                std::vector<int> pfx_chunk(prompt.begin() + prefix_hit_len,
-                                           prompt.begin() + aligned_cache_len);
-                backend_->step(pfx_chunk, prefix_hit_len, nullptr, &a.logits);
-                a.pos = backend_->position();
-                // 选 LRU 槽保存 Exact Block-Aligned Prefix（KV + indexer + GDN + PLE）
-                std::size_t victim = 0;
-                for (std::size_t ci = 0; ci < prefix_index.size(); ++ci) {
-                  if (!prefix_index[ci].valid) {
-                    victim = ci;
-                    break;
-                  }
-                  if (prefix_index[ci].lru < prefix_index[victim].lru) victim = ci;
-                }
-                backend_->prefix_save(static_cast<std::uint32_t>(victim));
-                prefix_index[victim].valid = true;
-                prefix_index[victim].tokens.assign(prompt.begin(),
-                                                   prompt.begin() + aligned_cache_len);
-                prefix_index[victim].lru = ++prefix_lru_tick;
-                prefix_hit_len = aligned_cache_len;
-              }
-              std::vector<int> suffix(prompt.begin() + prefix_hit_len, prompt.end());
               backend_->step(suffix, prefix_hit_len, nullptr, &a.logits);
               a.t_prefill = Clock::now();
               a.usage.prefill_ms =
@@ -1696,7 +1709,7 @@ class ReferenceEngine final : public Engine {
 
           if (a.finished) {
             cb_finish_active(a);
-            slot_busy[sid] = false;
+            release_slot(sid);
           } else {
             const bool chunked_admit = a.prefilling;
             active.push_back(std::move(a));
@@ -1781,7 +1794,7 @@ class ReferenceEngine final : public Engine {
               const std::uint32_t freed = active[i].slot_id;
               if (slot_busy[freed]) {
                 cb_finish_active(active[i]);
-                slot_busy[freed] = false;
+                release_slot(freed);
               }
               active.erase(active.begin() + static_cast<std::ptrdiff_t>(i));
             } else {
@@ -1858,7 +1871,7 @@ class ReferenceEngine final : public Engine {
               const std::uint32_t freed = active[i].slot_id;
               if (slot_busy[freed]) {
                 cb_finish_active(active[i]);
-                slot_busy[freed] = false;
+                release_slot(freed);
               }
               active.erase(active.begin() + static_cast<std::ptrdiff_t>(i));
               mtp_batched.erase(mtp_batched.begin() + static_cast<std::ptrdiff_t>(i));
@@ -1907,7 +1920,7 @@ class ReferenceEngine final : public Engine {
           if (a.finished) {
             const std::uint32_t freed = a.slot_id;
             cb_finish_active(a);
-            slot_busy[freed] = false;
+            release_slot(freed);
             active.erase(active.begin() + static_cast<std::ptrdiff_t>(i));
           } else {
             ++i;
@@ -1940,7 +1953,7 @@ class ReferenceEngine final : public Engine {
               a.t_prefill = Clock::now();
               const std::uint32_t freed = a.slot_id;
               cb_finish_active(a);
-              slot_busy[freed] = false;
+              release_slot(freed);
               active.erase(active.begin() + static_cast<std::ptrdiff_t>(i));
               break;
             }
@@ -1951,25 +1964,48 @@ class ReferenceEngine final : public Engine {
             const bool is_last = (end >= prompt_len);
             std::vector<int> chunk(prompt.begin() + a.prefill_done, prompt.begin() + end);
             backend_->select_slot(a.slot_id);
-            backend_->step(chunk, a.pos, nullptr, &a.logits);
-            a.pos = backend_->position();
-            a.prefill_done = end;
-            if (is_last) {
+            if (is_last && a.use_mtp) {
+              int first_tok = 0;
+              const std::uint32_t init_k =
+                  a.max_new > 1 ? std::min<std::uint32_t>(a.mtp_k, a.max_new - 1) : 0u;
+              backend_->mtp_prefill(chunk, init_k, &first_tok, &a.drafts);
+              a.pos = backend_->position();
+              a.prefill_done = end;
               a.prefilling = false;
               a.t_prefill = Clock::now();
               a.usage.prefill_ms =
                   std::max(std::chrono::duration<double, std::milli>(a.t_prefill - a.job->t_start)
                                .count(),
                            1.0e-6);
-              const std::uint32_t tok =
-                  sample_token(a.logits, a.job->params, a.sampler_buf, a.rng);
-              a.cur_token = static_cast<int>(tok);
-              cb_emit_token(a, tok);
+              a.cur_token = first_tok;
+              cb_emit_token(a, static_cast<std::uint32_t>(first_tok));
               if (a.finished) {
                 const std::uint32_t freed = a.slot_id;
                 cb_finish_active(a);
-                slot_busy[freed] = false;
+                release_slot(freed);
                 active.erase(active.begin() + static_cast<std::ptrdiff_t>(i));
+              }
+            } else {
+              backend_->step(chunk, a.pos, nullptr, &a.logits);
+              a.pos = backend_->position();
+              a.prefill_done = end;
+              if (is_last) {
+                a.prefilling = false;
+                a.t_prefill = Clock::now();
+                a.usage.prefill_ms =
+                    std::max(std::chrono::duration<double, std::milli>(a.t_prefill - a.job->t_start)
+                                 .count(),
+                             1.0e-6);
+                const std::uint32_t tok =
+                    sample_token(a.logits, a.job->params, a.sampler_buf, a.rng);
+                a.cur_token = static_cast<int>(tok);
+                cb_emit_token(a, tok);
+                if (a.finished) {
+                  const std::uint32_t freed = a.slot_id;
+                  cb_finish_active(a);
+                  release_slot(freed);
+                  active.erase(active.begin() + static_cast<std::ptrdiff_t>(i));
+                }
               }
             }
           } catch (...) {
