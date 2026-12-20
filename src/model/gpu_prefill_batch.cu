@@ -486,12 +486,12 @@ __global__ void gdn_state_reg_kernel(const float* __restrict__ q, const float* _
                                      const float* __restrict__ alpha,
                                      const float* __restrict__ beta, float* __restrict__ ssm,
                                      long long v_heads, long long hd_v, long long ntok,
-                                     float* __restrict__ out, long long out_stride) {
+                                     int tiled_v, float* __restrict__ out, long long out_stride) {
   const long long hv = (long long)blockIdx.x;
   if (hv >= v_heads) return;
   const long long dv = (long long)threadIdx.x;
   if (dv >= hd_v) return;
-  const long long hk = hv / (v_heads / k_heads);
+  const long long hk = tiled_v ? (hv % k_heads) : (hv / (v_heads / k_heads));
   const float* __restrict__ qbase = q + hk * HDK;
   const float* __restrict__ kbase = k + hk * HDK;
   float* S = ssm + hv * hd_v * HDK + dv * HDK;
@@ -593,13 +593,13 @@ __global__ void gdn_state_gen_kernel(const float* __restrict__ q, const float* _
                                      const float* __restrict__ alpha,
                                      const float* __restrict__ beta, float* __restrict__ ssm,
                                      long long v_heads, long long hd_v, long long hd_k,
-                                     long long ntok, float* __restrict__ out,
+                                     long long ntok, int tiled_v, float* __restrict__ out,
                                      long long out_stride) {
   const long long hv = (long long)blockIdx.x;
   if (hv >= v_heads) return;
   const long long dv = (long long)threadIdx.x;
   if (dv >= hd_v) return;
-  const long long hk = hv / (v_heads / k_heads);
+  const long long hk = tiled_v ? (hv % k_heads) : (hv / (v_heads / k_heads));
   const float* qbase = q + hk * hd_k;
   const float* kbase = k + hk * hd_k;
   float* S = ssm + hv * hd_v * hd_k;
@@ -925,43 +925,45 @@ void gdn_state_step_batch(const float* q, const float* k, const float* v, long l
     throw Error(Error::Code::InvalidArgument, "prefill::gdn_state_step_batch: invalid geometry");
   }
   cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const char* ae = std::getenv("PT10_QWEN4_GGUF_ALIGN");
+  const int tiled_v = (ae != nullptr && ae[0] != '\0' && ae[0] != '0') ? 1 : 0;
   const dim3 grid((unsigned)v_heads);
   const dim3 block((unsigned)hd_v);
   switch (hd_k) {
     case 4:
       gdn_state_reg_kernel<4><<<grid, block, 0, s>>>(q, k, v, v_offset, q_stride, k_stride,
                                                       v_stride, k_heads, alpha, beta, ssm,
-                                                      v_heads, hd_v, ntok, out, out_stride);
+                                                      v_heads, hd_v, ntok, tiled_v, out, out_stride);
       break;
     case 8:
       gdn_state_reg_kernel<8><<<grid, block, 0, s>>>(q, k, v, v_offset, q_stride, k_stride,
                                                       v_stride, k_heads, alpha, beta, ssm,
-                                                      v_heads, hd_v, ntok, out, out_stride);
+                                                      v_heads, hd_v, ntok, tiled_v, out, out_stride);
       break;
     case 16:
       gdn_state_reg_kernel<16><<<grid, block, 0, s>>>(q, k, v, v_offset, q_stride, k_stride,
                                                        v_stride, k_heads, alpha, beta, ssm,
-                                                       v_heads, hd_v, ntok, out, out_stride);
+                                                       v_heads, hd_v, ntok, tiled_v, out, out_stride);
       break;
     case 32:
       gdn_state_reg_kernel<32><<<grid, block, 0, s>>>(q, k, v, v_offset, q_stride, k_stride,
                                                        v_stride, k_heads, alpha, beta, ssm,
-                                                       v_heads, hd_v, ntok, out, out_stride);
+                                                       v_heads, hd_v, ntok, tiled_v, out, out_stride);
       break;
     case 64:
       gdn_state_reg_kernel<64><<<grid, block, 0, s>>>(q, k, v, v_offset, q_stride, k_stride,
                                                        v_stride, k_heads, alpha, beta, ssm,
-                                                       v_heads, hd_v, ntok, out, out_stride);
+                                                       v_heads, hd_v, ntok, tiled_v, out, out_stride);
       break;
     case 128:
       gdn_state_reg_kernel<128><<<grid, block, 0, s>>>(q, k, v, v_offset, q_stride, k_stride,
                                                         v_stride, k_heads, alpha, beta, ssm,
-                                                        v_heads, hd_v, ntok, out, out_stride);
+                                                        v_heads, hd_v, ntok, tiled_v, out, out_stride);
       break;
     default:
       gdn_state_gen_kernel<<<grid, block, 0, s>>>(q, k, v, v_offset, q_stride, k_stride, v_stride,
                                                    k_heads, alpha, beta, ssm, v_heads, hd_v, hd_k,
-                                                   ntok, out, out_stride);
+                                                   ntok, tiled_v, out, out_stride);
       break;
   }
   ck(cudaGetLastError(), "gdn_state_step_batch launch");

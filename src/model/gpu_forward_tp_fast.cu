@@ -236,10 +236,15 @@ __global__ void k_mtp_expand_stack(const float* __restrict__ stream_proj,
   dst[idx] = stream_proj[idx] + tok_proj[d];
 }
 
+inline bool qwen4_gguf_align_enabled() {
+  const char* e = std::getenv("PT10_QWEN4_GGUF_ALIGN");
+  return e != nullptr && e[0] != '\0' && e[0] != '0';
+}
+
 inline float parse_hc_offset() {
   const char* e = std::getenv("PT10_HC_OFFSET");
-  if (e == nullptr || e[0] == '\0') return 1.0f;
-  return std::strtof(e, nullptr);
+  if (e != nullptr && e[0] != '\0') return std::strtof(e, nullptr);
+  return qwen4_gguf_align_enabled() ? 0.0f : 1.0f;
 }
 
 inline float parse_mtp_hc_offset() {
@@ -3304,6 +3309,10 @@ void TpFastForward::load_mixer(std::uint32_t l, bool full, const std::string& pr
     const std::uint64_t vd_l = gdn_vd_local_;
     const std::uint64_t conv_ch_l = gdn_conv_ch_local_;
     const std::uint32_t v_heads_l = gdn_v_heads_local_;
+    const bool gguf_align = qwen4_gguf_align_enabled();
+    const std::uint32_t k_heads = g_.gdn_k_heads;
+    const std::uint32_t per_key = (k_heads > 0 && v_heads % k_heads == 0) ? (v_heads / k_heads) : 1;
+    const std::uint32_t k_heads_l = static_cast<std::uint32_t>(kd_l / hd_k);
     if (!gdn_shard_) {
       w.qkvz = load_full(adapter_->tensor_name(p_, l, arch::TensorRole::GdnQkv),
                          2 * kd + 2 * vd, hidden, lpool_, "attn_qkv_gate.weight");
@@ -3315,14 +3324,34 @@ void TpFastForward::load_mixer(std::uint32_t l, bool full, const std::string& pr
                               conv_ch * g_.conv_k, lpool_, "ssm_conv1d.weight", true);
       w.conv_b = load_f32_vec(adapter_->tensor_name(p_, l, arch::TensorRole::GdnConvB), conv_ch,
                               lpool_, "ssm_conv1d.bias", false);
-      w.a_log = load_f32_vec(adapter_->tensor_name(p_, l, arch::TensorRole::GdnAlog), v_heads,
-                             lpool_, "ssm_a", true);
+      if (gguf_align) {
+        const std::string an = adapter_->tensor_name(p_, l, arch::TensorRole::GdnAlog);
+        HostFull hf;
+        if (!host_full(an, hf) || hf.rows * hf.cols != v_heads || hf.dtype != DType::F32) {
+          throw Error(Error::Code::Contract, "gpu_model tp: gdn ssm_a aligned shape/dtype", an);
+        }
+        const float* src_f = static_cast<const float*>(hf.data);
+        DevWeight dw = upload_cached_lazy(
+            hf, 0, v_heads, 0, 1, 1, v_heads, static_cast<std::size_t>(v_heads) * sizeof(float),
+            lpool_, "ssm_a", an, true, "-alog-align", [&](std::uint8_t* dst) {
+              float* out_f = reinterpret_cast<float*>(dst);
+              for (std::uint32_t i = 0; i < v_heads; ++i) {
+                const float v = src_f[i];
+                out_f[i] = (v < 0.0f) ? std::log(-v) : v;
+              }
+            });
+        w.a_log = dw.f32;
+      } else {
+        w.a_log = load_f32_vec(adapter_->tensor_name(p_, l, arch::TensorRole::GdnAlog), v_heads,
+                               lpool_, "ssm_a", true);
+      }
       w.dt_bias = load_f32_vec(layer_dt_bias_name(prefix), v_heads, lpool_, "ssm_dt.bias", false);
     } else {
       const std::uint64_t rank = tp_.tp_rank();
       const std::uint64_t tp_n = tp_.tp();
       const std::uint64_t k_off = static_cast<std::uint64_t>(gdn_k_head_base_) * hd_k;
       const std::uint64_t v_off = static_cast<std::uint64_t>(gdn_v_head_base_) * hd_v;
+      const std::uint64_t v_chunk_elems = static_cast<std::uint64_t>(k_heads_l) * hd_v;
       // 1) attn_qkv_gate.weight [2*kd + 2*vd, hidden] -> [Q_l | K_l | V_l | Z_l]
       {
         const std::string qn = adapter_->tensor_name(p_, l, arch::TensorRole::GdnQkv);
@@ -3335,15 +3364,31 @@ void TpFastForward::load_mixer(std::uint32_t l, bool full, const std::string& pr
         const std::uint8_t* src = static_cast<const std::uint8_t*>(hf.data);
         w.qkvz = upload_cached_lazy(
             hf, rank, tp_n, 0, hidden, lrows, hidden, static_cast<std::size_t>(lrows) * rb, lpool_,
-            "attn_qkv_gate.weight", qn, false, "-gdnqkvz", [&](std::uint8_t* dst) {
+            "attn_qkv_gate.weight", qn, false, gguf_align ? "-gdnqkvz-align" : "-gdnqkvz",
+            [&](std::uint8_t* dst) {
               std::size_t off = 0;
               std::memcpy(dst + off, src + k_off * rb, kd_l * rb);
               off += kd_l * rb;
               std::memcpy(dst + off, src + (kd + k_off) * rb, kd_l * rb);
               off += kd_l * rb;
-              std::memcpy(dst + off, src + (2 * kd + v_off) * rb, vd_l * rb);
-              off += vd_l * rb;
-              std::memcpy(dst + off, src + (2 * kd + vd + v_off) * rb, vd_l * rb);
+              if (gguf_align) {
+                for (std::uint32_t g = 0; g < per_key; ++g) {
+                  const std::uint64_t gv_off =
+                      static_cast<std::uint64_t>(g * k_heads + gdn_k_head_base_) * hd_v;
+                  std::memcpy(dst + off, src + (2 * kd + gv_off) * rb, v_chunk_elems * rb);
+                  off += v_chunk_elems * rb;
+                }
+                for (std::uint32_t g = 0; g < per_key; ++g) {
+                  const std::uint64_t gv_off =
+                      static_cast<std::uint64_t>(g * k_heads + gdn_k_head_base_) * hd_v;
+                  std::memcpy(dst + off, src + (2 * kd + vd + gv_off) * rb, v_chunk_elems * rb);
+                  off += v_chunk_elems * rb;
+                }
+              } else {
+                std::memcpy(dst + off, src + (2 * kd + v_off) * rb, vd_l * rb);
+                off += vd_l * rb;
+                std::memcpy(dst + off, src + (2 * kd + vd + v_off) * rb, vd_l * rb);
+              }
             });
       }
       // 2) ssm_beta_alpha.weight [2*v_heads, hidden] -> [beta_l | alpha_l]
@@ -3358,13 +3403,28 @@ void TpFastForward::load_mixer(std::uint32_t l, bool full, const std::string& pr
         const std::uint8_t* src = static_cast<const std::uint8_t*>(hf.data);
         w.beta_alpha = upload_cached_lazy(
             hf, rank, tp_n, 0, hidden, lrows, hidden, static_cast<std::size_t>(lrows) * rb, lpool_,
-            "ssm_beta_alpha.weight", bn, false, "-gdnba", [&](std::uint8_t* dst) {
-              std::memcpy(dst, src + gdn_v_head_base_ * rb, v_heads_l * rb);
-              std::memcpy(dst + v_heads_l * rb, src + (v_heads + gdn_v_head_base_) * rb,
-                          v_heads_l * rb);
+            "ssm_beta_alpha.weight", bn, false, gguf_align ? "-gdnba-align" : "-gdnba",
+            [&](std::uint8_t* dst) {
+              if (gguf_align) {
+                std::size_t off = 0;
+                for (std::uint32_t g = 0; g < per_key; ++g) {
+                  const std::uint64_t gh = g * k_heads + gdn_k_head_base_;
+                  std::memcpy(dst + off, src + gh * rb, k_heads_l * rb);
+                  off += k_heads_l * rb;
+                }
+                for (std::uint32_t g = 0; g < per_key; ++g) {
+                  const std::uint64_t gh = g * k_heads + gdn_k_head_base_;
+                  std::memcpy(dst + off, src + (v_heads + gh) * rb, k_heads_l * rb);
+                  off += k_heads_l * rb;
+                }
+              } else {
+                std::memcpy(dst, src + gdn_v_head_base_ * rb, v_heads_l * rb);
+                std::memcpy(dst + v_heads_l * rb, src + (v_heads + gdn_v_head_base_) * rb,
+                            v_heads_l * rb);
+              }
             });
       }
-      // 3) ssm_out.weight [hidden, vd] -> ColSplit [v_off, v_off + vd_l)
+      // 3) ssm_out.weight [hidden, vd] -> ColSplit
       {
         const std::string on = adapter_->tensor_name(p_, l, arch::TensorRole::GdnOut);
         HostFull hf;
@@ -3372,14 +3432,45 @@ void TpFastForward::load_mixer(std::uint32_t l, bool full, const std::string& pr
           throw Error(Error::Code::Contract, "gpu_model tp: gdn ssm_out shape/missing", on);
         }
         if (gwt_ != nullptr) {
-          GgufWeightTable::RawSliceView sv;
-          if (!gwt_->raw_slice_view(on, 0, hidden, v_off, v_off + vd_l, sv)) {
-            throw Error(Error::Code::Contract, "gpu_model tp: gdn ssm_out raw slice missing", on);
+          if (gguf_align) {
+            std::vector<GgufWeightTable::RawSliceView> svs(per_key);
+            std::size_t dst_rb = 0;
+            for (std::uint32_t g = 0; g < per_key; ++g) {
+              const std::uint64_t c0 =
+                  static_cast<std::uint64_t>(g * k_heads + gdn_k_head_base_) * hd_v;
+              const std::uint64_t c1 = c0 + v_chunk_elems;
+              if (!gwt_->raw_slice_view(on, 0, hidden, c0, c1, svs[g])) {
+                throw Error(Error::Code::Contract,
+                            "gpu_model tp: gdn ssm_out tiled raw slice missing", on);
+              }
+              dst_rb += svs[g].row_bytes;
+            }
+            const std::size_t n_bytes = static_cast<std::size_t>(hidden) * dst_rb;
+            w.ssm_out = upload_cached_lazy(
+                hf, rank, tp_n, 0, vd_l, hidden, vd_l, n_bytes, lpool_, "ssm_out.weight", on,
+                false, "-gdnout-align", [&](std::uint8_t* dst) {
+                  for (std::uint64_t r = 0; r < hidden; ++r) {
+                    std::size_t off = 0;
+                    for (std::uint32_t g = 0; g < per_key; ++g) {
+                      const auto& sv = svs[g];
+                      std::memcpy(dst + r * dst_rb + off,
+                                  sv.base + (sv.rows_begin + r) * sv.src_row_bytes +
+                                      sv.col_byte_offset,
+                                  sv.row_bytes);
+                      off += sv.row_bytes;
+                    }
+                  }
+                });
+          } else {
+            GgufWeightTable::RawSliceView sv;
+            if (!gwt_->raw_slice_view(on, 0, hidden, v_off, v_off + vd_l, sv)) {
+              throw Error(Error::Code::Contract, "gpu_model tp: gdn ssm_out raw slice missing", on);
+            }
+            const std::size_t n_bytes = static_cast<std::size_t>(sv.local_rows) * sv.row_bytes;
+            w.ssm_out = upload_cached_lazy(hf, 0, hidden, v_off, v_off + vd_l, hidden, vd_l, n_bytes,
+                                           lpool_, "ssm_out.weight", on, false, "-gdnout",
+                                           [&](std::uint8_t* dst) { sv.pack_rows(dst); });
           }
-          const std::size_t n_bytes = static_cast<std::size_t>(sv.local_rows) * sv.row_bytes;
-          w.ssm_out = upload_cached_lazy(hf, 0, hidden, v_off, v_off + vd_l, hidden, vd_l, n_bytes,
-                                         lpool_, "ssm_out.weight", on, false, "-gdnout",
-                                         [&](std::uint8_t* dst) { sv.pack_rows(dst); });
         } else {
           if (hf.dtype != DType::F32) {
             throw Error(Error::Code::Unsupported,
@@ -3389,11 +3480,22 @@ void TpFastForward::load_mixer(std::uint32_t l, bool full, const std::string& pr
           const std::size_t dst_rb = static_cast<std::size_t>(vd_l) * sizeof(float);
           const std::uint8_t* src = static_cast<const std::uint8_t*>(hf.data);
           w.ssm_out = upload_cached_lazy(
-              hf, 0, hidden, v_off, v_off + vd_l, hidden, vd_l,
+              hf, rank, tp_n, 0, vd_l, hidden, vd_l,
               static_cast<std::size_t>(hidden) * dst_rb, lpool_, "ssm_out.weight", on, false,
-              "-gdnout", [&](std::uint8_t* dst) {
+              gguf_align ? "-gdnout-align" : "-gdnout", [&](std::uint8_t* dst) {
                 for (std::uint64_t r = 0; r < hidden; ++r) {
-                  std::memcpy(dst + r * dst_rb, src + r * src_rb + v_off * sizeof(float), dst_rb);
+                  if (gguf_align) {
+                    std::size_t off = 0;
+                    for (std::uint32_t g = 0; g < per_key; ++g) {
+                      const std::uint64_t c0 =
+                          static_cast<std::uint64_t>(g * k_heads + gdn_k_head_base_) * hd_v;
+                      std::memcpy(dst + r * dst_rb + off, src + r * src_rb + c0 * sizeof(float),
+                                  v_chunk_elems * sizeof(float));
+                      off += v_chunk_elems * sizeof(float);
+                    }
+                  } else {
+                    std::memcpy(dst + r * dst_rb, src + r * src_rb + v_off * sizeof(float), dst_rb);
+                  }
                 }
               });
         }
@@ -3430,17 +3532,28 @@ void TpFastForward::load_mixer(std::uint32_t l, bool full, const std::string& pr
               off += kd_l * ch_b;
               std::memcpy(dst + off, src + (kd + k_off) * ch_b, kd_l * ch_b);
               off += kd_l * ch_b;
-              std::memcpy(dst + off, src + (2 * kd + v_off) * ch_b, vd_l * ch_b);
+              if (gguf_align) {
+                for (std::uint32_t g = 0; g < per_key; ++g) {
+                  const std::uint64_t gv_off =
+                      static_cast<std::uint64_t>(g * k_heads + gdn_k_head_base_) * hd_v;
+                  std::memcpy(dst + off, src + (2 * kd + gv_off) * ch_b, v_chunk_elems * ch_b);
+                  off += v_chunk_elems * ch_b;
+                }
+              } else {
+                std::memcpy(dst + off, src + (2 * kd + v_off) * ch_b, vd_l * ch_b);
+              }
             });
         return dw.f32;
       };
       w.conv_w = load_gdn_conv_sliced(adapter_->tensor_name(p_, l, arch::TensorRole::GdnConvW),
-                                      g_.conv_k, "ssm_conv1d.weight", true, "-gdnconvw");
+                                      g_.conv_k, "ssm_conv1d.weight", true,
+                                      gguf_align ? "-gdnconvw-align" : "-gdnconvw");
       w.conv_b = load_gdn_conv_sliced(adapter_->tensor_name(p_, l, arch::TensorRole::GdnConvB), 1,
-                                      "ssm_conv1d.bias", false, "-gdnconvb");
-      // 5) ssm_a / ssm_dt.bias [v_heads] -> [v_head_base, v_head_base + v_heads_l)
+                                      "ssm_conv1d.bias", false,
+                                      gguf_align ? "-gdnconvb-align" : "-gdnconvb");
+      // 5) ssm_a / ssm_dt.bias [v_heads]
       auto load_gdn_vhead_vec = [&](const std::string& name, const char* what,
-                                    bool required) -> float* {
+                                    bool required, bool is_alog) -> float* {
         HostFull hf;
         if (!host_full(name, hf)) {
           if (required) {
@@ -3459,17 +3572,36 @@ void TpFastForward::load_mixer(std::uint32_t l, bool full, const std::string& pr
         }
         const std::size_t eb = (hf.dtype == DType::F32) ? 4u : 2u;
         const std::uint8_t* src = static_cast<const std::uint8_t*>(hf.data);
+        const char* tag = gguf_align ? (is_alog ? "-gdnvh-alog-align" : "-gdnvh-align") : "-gdnvh";
         DevWeight dw = upload_cached_lazy(
-            hf, gdn_v_head_base_, gdn_v_head_base_ + v_heads_l, 0, 1, 1, v_heads_l,
-            static_cast<std::size_t>(v_heads_l) * eb, lpool_, what, name, true, "-gdnvh",
+            hf, rank, tp_n, 0, 1, 1, v_heads_l,
+            static_cast<std::size_t>(v_heads_l) * eb, lpool_, what, name, true, tag,
             [&](std::uint8_t* dst) {
-              std::memcpy(dst, src + gdn_v_head_base_ * eb, v_heads_l * eb);
+              if (gguf_align) {
+                std::size_t off = 0;
+                for (std::uint32_t g = 0; g < per_key; ++g) {
+                  const std::uint64_t gh = g * k_heads + gdn_k_head_base_;
+                  if (is_alog && hf.dtype == DType::F32) {
+                    const float* sf = reinterpret_cast<const float*>(src) + gh;
+                    float* df = reinterpret_cast<float*>(dst + off);
+                    for (std::uint32_t i = 0; i < k_heads_l; ++i) {
+                      const float v = sf[i];
+                      df[i] = (v < 0.0f) ? std::log(-v) : v;
+                    }
+                  } else {
+                    std::memcpy(dst + off, src + gh * eb, k_heads_l * eb);
+                  }
+                  off += k_heads_l * eb;
+                }
+              } else {
+                std::memcpy(dst, src + gdn_v_head_base_ * eb, v_heads_l * eb);
+              }
             });
         return dw.f32;
       };
       w.a_log = load_gdn_vhead_vec(adapter_->tensor_name(p_, l, arch::TensorRole::GdnAlog),
-                                   "ssm_a", true);
-      w.dt_bias = load_gdn_vhead_vec(layer_dt_bias_name(prefix), "ssm_dt.bias", false);
+                                   "ssm_a", true, true);
+      w.dt_bias = load_gdn_vhead_vec(layer_dt_bias_name(prefix), "ssm_dt.bias", false, false);
     }
     w.ssm_norm = load_f32_vec(adapter_->tensor_name(p_, l, arch::TensorRole::GdnNorm), hd_v,
                               lpool_, "ssm_norm.weight", true);

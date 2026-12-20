@@ -512,6 +512,8 @@ void GpuPleRuntime::begin(const GpuModelGeom& g, const arch::Profile& p, const W
     bool ple_unit_off = true;
     if (const char* ho = std::getenv("PT10_HC_OFFSET"); ho != nullptr && ho[0] == '0' && ho[1] == '\0') {
       ple_unit_off = false;
+    } else if (const char* ae = std::getenv("PT10_QWEN4_GGUF_ALIGN"); ae != nullptr && ae[0] != '\0' && ae[0] != '0') {
+      ple_unit_off = false;
     }
     lp->params = PleGpuParams{g.hc_streams, g.hidden, embed_dim, taps, kPleDilation, kPleEps, ple_unit_off};
 

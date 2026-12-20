@@ -275,12 +275,12 @@ __global__ void gdn_state_grouped_kernel(const float* __restrict__ q, const floa
                                          const float* __restrict__ alpha,
                                          const float* __restrict__ beta, float* __restrict__ ssm,
                                          long long v_heads, long long k_heads, long long hd_v,
-                                         long long hd_k, float* __restrict__ out) {
+                                         long long hd_k, int tiled_v, float* __restrict__ out) {
   const long long hv = (long long)blockIdx.x;
   if (hv >= v_heads) return;
   const long long dv = (long long)threadIdx.x;
   if (dv >= hd_v) return;
-  const long long hk = hv / (v_heads / k_heads);
+  const long long hk = tiled_v ? (hv % k_heads) : (hv / (v_heads / k_heads));
   const float* qh = q + hk * hd_k;
   const float* kh = k + hk * hd_k;
   const float* vh = v + hv * hd_v;
@@ -310,14 +310,14 @@ __global__ void gdn_state_grouped_warp_kernel(const float* __restrict__ q,
                                               const float* __restrict__ beta,
                                               float* __restrict__ ssm, long long v_heads,
                                               long long k_heads, long long hd_v, long long hd_k,
-                                              float* __restrict__ out) {
+                                              int tiled_v, float* __restrict__ out) {
   const long long hv = (long long)blockIdx.x;
   const long long warp_id = (long long)(threadIdx.x >> 5);
   const long long lane = (long long)(threadIdx.x & 31);
   const long long dv = (long long)blockIdx.y * 4 + warp_id;
   if (hv >= v_heads || dv >= hd_v) return;
 
-  const long long hk = hv / (v_heads / k_heads);
+  const long long hk = tiled_v ? (hv % k_heads) : (hv / (v_heads / k_heads));
   const float* qh = q + hk * hd_k;
   const float* kh = k + hk * hd_k;
   const float* vh = v + hv * hd_v;
@@ -1982,15 +1982,17 @@ void gpu_gdn_state_step_grouped(const float* q, const float* k, const float* v,
     throw Error(Error::Code::InvalidArgument, "gpu_gdn_state_step_grouped: hd_v must be <= 256");
   }
   cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const char* ae = std::getenv("PT10_QWEN4_GGUF_ALIGN");
+  const int tiled_v = (ae != nullptr && ae[0] != '\0' && ae[0] != '0') ? 1 : 0;
   if ((hd_k % 32) == 0 && hd_k <= 256) {
     const dim3 grid((unsigned)v_heads, (unsigned)((hd_v + 3) / 4));
     gdn_state_grouped_warp_kernel<<<grid, 128, 0, s>>>(
         q, k, v, alpha, beta, ssm, (long long)v_heads, (long long)k_heads, (long long)hd_v,
-        (long long)hd_k, out);
+        (long long)hd_k, tiled_v, out);
   } else {
     gdn_state_grouped_kernel<<<(int)v_heads, (int)hd_v, 0, s>>>(
         q, k, v, alpha, beta, ssm, (long long)v_heads, (long long)k_heads, (long long)hd_v,
-        (long long)hd_k, out);
+        (long long)hd_k, tiled_v, out);
   }
   ck(cudaGetLastError(), "gpu_gdn_state_step_grouped launch");
 }
