@@ -4554,11 +4554,10 @@ void TpFastForward::gdn_batch_step(const float* Xb, float* out_b) {
                                    nullptr);
       prefill::l2norm_scaled_batch(co_t, conv_ch, 0, k_heads, hd_k, 1.0e-6f, qk_scale, 1, nullptr);
       prefill::l2norm_scaled_batch(co_t, conv_ch, kd, k_heads, hd_k, 1.0e-6f, 1.0f, 1, nullptr);
-      prefill::gdn_state_step_batch(co_t, co_t + kd, co_t, 2ll * kd, conv_ch, conv_ch, conv_ch,
-                                    k_heads, alpha + t * static_cast<std::size_t>(v_heads),
-                                    beta + t * static_cast<std::size_t>(v_heads), sd_.ssm, v_heads,
-                                    hd_v, hd_k, 1, head_out + t * static_cast<std::size_t>(hv_stride),
-                                    hv_stride, nullptr);
+      kernels::gpu_gdn_state_step_grouped(
+          co_t, co_t + kd, co_t + 2 * kd, alpha + t * static_cast<std::size_t>(v_heads),
+          beta + t * static_cast<std::size_t>(v_heads), sd_.ssm, v_heads, k_heads, hd_v, hd_k,
+          head_out + t * static_cast<std::size_t>(hv_stride), nullptr);
       if (t < gdn_snap_count_) {
         if (conv_bytes > 0) {
           ck(cudaMemcpyAsync(mtp.snap_conv[t][cur_layer_], sd_.conv_hist, conv_bytes,
@@ -5067,23 +5066,17 @@ void TpFastForward::moe_batch_step(const float* Xb, float* out_b) {
                      nullptr);
       gemv_multi_dev(m.s_down, sp_b, mtok, sh_b);
     }
-    for (std::size_t t = 0; t < ntok_; ++t) {
-      const std::int32_t* d_exp_t = d_sel + t * top_k;
-      const float* d_w_t = d_selw + t * top_k;
-      const float* x_t = Xb + t * static_cast<std::size_t>(hidden);
-      float* out_t = out_b + t * static_cast<std::size_t>(hidden);
-      kernels::gpu_devroute_gate_up_silu(
-          d_exp_t, dr.ptr_dev, dr.meta_dev, static_cast<std::int64_t>(cur_layer_),
-          static_cast<std::int64_t>(md.n_experts), static_cast<std::int64_t>(top_k),
-          static_cast<std::int64_t>(m.exp_w), x_t, dr_prod_, dr_err_, nullptr);
-      kernels::gpu_devroute_down_accum(
-          d_exp_t, d_w_t, dr.ptr_dev, dr.meta_dev, static_cast<std::int64_t>(cur_layer_),
-          static_cast<std::int64_t>(md.n_experts), static_cast<std::int64_t>(top_k),
-          static_cast<std::int64_t>(m.exp_w), static_cast<std::int64_t>(hidden), dr_prod_, out_t,
-          (m.has_shared && m.shared_split) ? 1 : 0,
-          m.has_shared ? (sh_b + t * static_cast<std::size_t>(hidden)) : nullptr,
-          m.has_shared ? (sgate_b + t) : nullptr, nullptr);
-    }
+    kernels::gpu_devroute_gate_up_silu_batch(
+        d_sel, dr.ptr_dev, dr.meta_dev, static_cast<std::int64_t>(cur_layer_),
+        static_cast<std::int64_t>(md.n_experts), static_cast<std::int64_t>(top_k),
+        static_cast<std::int64_t>(m.exp_w), static_cast<std::int64_t>(hidden), mtok, Xb, dr_prod_,
+        dr_err_, nullptr);
+    kernels::gpu_devroute_down_accum_batch(
+        d_sel, d_selw, dr.ptr_dev, dr.meta_dev, static_cast<std::int64_t>(cur_layer_),
+        static_cast<std::int64_t>(md.n_experts), static_cast<std::int64_t>(top_k),
+        static_cast<std::int64_t>(m.exp_w), static_cast<std::int64_t>(hidden), mtok, dr_prod_,
+        out_b, (m.has_shared && m.shared_split) ? 1 : 0, m.has_shared ? sh_b : nullptr,
+        m.has_shared ? sgate_b : nullptr, nullptr);
     if (tp_.tp() > 1 || (m.has_shared && m.shared_split)) {
       allreduce_batch(out_b, ntok_ * static_cast<std::size_t>(hidden));
     }
@@ -5411,12 +5404,10 @@ void TpFastForward::run_layer(std::uint32_t l) {
     }
     const float hc_off = parse_hc_offset();
     if (hc_q8_a && ntok_ <= 8) {
-      for (std::size_t t = 0; t < ntok_; ++t) {
-        kernels::gpu_hc_read_q8_with_scratch(
-            stacks_[t], nm_a, hc_up_q8[0], hc_di_q8[0], hc_inj_q8[0], streams, hidden, lowrank,
-            hc_off, g_.eps, b_mixed_ + t * static_cast<std::size_t>(hidden), xn_, lo_,
-            b_inject_a_ + t * static_cast<std::size_t>(streams), nullptr);
-      }
+      kernels::gpu_hc_read_q8_batch(stacks_dev_, nm_a, hc_up_q8[0], hc_di_q8[0], hc_inj_q8[0],
+                                    streams, hidden, lowrank, hc_off, g_.eps,
+                                    static_cast<std::int64_t>(ntok_), b_mixed_, b_xn_, b_lo_,
+                                    b_inject_a_, nullptr);
     } else {
       if (hc_q8_a) prep_hc_q8_scratch(0);
       prefill::hc_read_batch(stacks_dev_, nm_a, hc_up_f32[0], hc_di_f32[0], hc_inj_f32[0], streams,
@@ -5431,12 +5422,10 @@ void TpFastForward::run_layer(std::uint32_t l) {
     prefill::hc_write_batch(stacks_dev_, b_mixer_out_, b_inject_a_, streams, hidden,
                             static_cast<long long>(ntok_), nullptr);
     if (hc_q8_f && ntok_ <= 8) {
-      for (std::size_t t = 0; t < ntok_; ++t) {
-        kernels::gpu_hc_read_q8_with_scratch(
-            stacks_[t], nm_f, hc_up_q8[1], hc_di_q8[1], hc_inj_q8[1], streams, hidden, lowrank,
-            hc_off, g_.eps, b_xb_ + t * static_cast<std::size_t>(hidden), xn_, lo_,
-            b_inject_f_ + t * static_cast<std::size_t>(streams), nullptr);
-      }
+      kernels::gpu_hc_read_q8_batch(stacks_dev_, nm_f, hc_up_q8[1], hc_di_q8[1], hc_inj_q8[1],
+                                    streams, hidden, lowrank, hc_off, g_.eps,
+                                    static_cast<std::int64_t>(ntok_), b_xb_, b_xn_, b_lo_,
+                                    b_inject_f_, nullptr);
     } else {
       if (hc_q8_f) prep_hc_q8_scratch(1);
       prefill::hc_read_batch(stacks_dev_, nm_f, hc_up_f32[1], hc_di_f32[1], hc_inj_f32[1], streams,
@@ -6853,7 +6842,7 @@ void TpFastForward::run_target_layers_only(bool capture_snaps, std::uint32_t sna
     const char* dr = std::getenv("PT10_GPU_DEVICE_ROUTE");
     if (dr != nullptr && std::strcmp(dr, "1") == 0 && dev_route_prepare()) {
       dev_route_ = true;
-      const std::size_t kprod = static_cast<std::size_t>(p_.moe.experts_per_token) *
+      const std::size_t kprod = ntok_ * static_cast<std::size_t>(p_.moe.experts_per_token) *
                                 static_cast<std::size_t>(p_.moe.intermediate);
       dr_prod_ = palloc(kprod, "mtp_devroute_prod");
       dr_err_ = static_cast<std::int32_t*>(ppool_.alloc(sizeof(std::int32_t), "mtp_devroute_err"));

@@ -443,4 +443,27 @@ void gpu_devroute_down_accum(const std::int32_t* sel_expert, const float* sel_we
                              float* out, int add_shared_now, const float* sh,
                              const float* sgate, void* stream = nullptr);
 
+/// M16-3a：小批次（1 <= ntok <= 8）HC Q8_0 直读批核（每块权重仅从显存读 1 次，逐位同单 token 版）。
+void gpu_hc_read_q8_batch(const float* const* stacks_dev, const float* norm, const void* up_q8,
+                          const void* down_q8, const void* inject_q8, std::int64_t streams,
+                          std::int64_t hidden, std::int64_t lowrank, float offset, float eps,
+                          std::int64_t ntok, float* mixed_b, float* xn_b, float* lo_b,
+                          float* inject_b, void* stream = nullptr);
+
+/// M16-3a：小批次（ntok >= 1）设备端路由 gate/up/silu 批核（grid.z = ntok，1 次发射覆盖整批）。
+void gpu_devroute_gate_up_silu_batch(const std::int32_t* sel_expert,
+                                     const std::uint64_t* ptr_table, const GpuDevRouteMeta* meta,
+                                     std::int64_t layer, std::int64_t n_experts,
+                                     std::int64_t top_k, std::int64_t exp_w, std::int64_t hidden,
+                                     std::int64_t ntok, const float* x_b, float* prod_b,
+                                     std::int32_t* error_flag = nullptr, void* stream = nullptr);
+
+/// M16-3a：小批次（ntok >= 1）设备端路由 down + 累加批核（grid.y = ntok，1 次发射覆盖整批）。
+void gpu_devroute_down_accum_batch(const std::int32_t* sel_expert, const float* sel_weight,
+                                   const std::uint64_t* ptr_table, const GpuDevRouteMeta* meta,
+                                   std::int64_t layer, std::int64_t n_experts, std::int64_t top_k,
+                                   std::int64_t exp_w, std::int64_t hidden, std::int64_t ntok,
+                                   const float* prod_b, float* out_b, int add_shared_now,
+                                   const float* sh_b, const float* sgate_b, void* stream = nullptr);
+
 }  // namespace pt10::kernels

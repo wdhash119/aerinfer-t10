@@ -1565,6 +1565,151 @@ __global__ void hc_gate_mixed_q8_warp256_kernel(const void* __restrict__ up_q8, 
   if (lane == 0) mixed[d] = acc / (float)streams;
 }
 
+// M16-3a：小批次（1 <= NTOK <= 8）HC Q8_0 直读批核。
+// 每块 Q8_0 权重仅从显存读取 1 次并复用到全部 NTOK 个 token，归约树与单 token 版逐位一致。
+__global__ void hc_xn_batch_kernel(const float* const* __restrict__ stacks,
+                                   const float* __restrict__ norm, long long streams,
+                                   long long hidden, float offset, float eps,
+                                   float* __restrict__ xn_b) {
+  const long long c = (long long)blockIdx.x;
+  const long long t = (long long)blockIdx.y;
+  if (c >= streams) return;
+  const float* x = stacks[t] + c * hidden;
+  const float* g = norm + c * hidden;
+  float sum = 0.0f;
+  for (long long d = threadIdx.x; d < hidden; d += blockDim.x) sum += x[d] * x[d];
+  __shared__ float red[kThreads];
+  red[threadIdx.x] = sum;
+  __syncthreads();
+  for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+    if (threadIdx.x < s) red[threadIdx.x] += red[threadIdx.x + s];
+    __syncthreads();
+  }
+  const float inv = 1.0f / sqrtf(red[0] / (float)hidden + eps);
+  float* dst = xn_b + (t * streams + c) * hidden;
+  for (long long d = threadIdx.x; d < hidden; d += blockDim.x) dst[d] = x[d] * inv * (offset + g[d]);
+}
+
+template <int NTOK>
+__global__ void hc_lo_inject_q8_batch_kernel(const void* __restrict__ down_q8,
+                                             const void* __restrict__ inject_q8, long long streams,
+                                             long long hidden, long long lowrank,
+                                             const float* __restrict__ xn_b,
+                                             float* __restrict__ lo_b,
+                                             float* __restrict__ inject_b) {
+  const long long row = (long long)blockIdx.x;
+  const long long width = streams * hidden;
+  const bool is_lo = row < lowrank;
+  if (!is_lo && inject_b == nullptr) return;
+  const long long nblk = width >> 5;
+  const std::size_t row_bytes = (std::size_t)nblk * sizeof(BlockQ8_0);
+  const uint8_t* base = is_lo ? static_cast<const uint8_t*>(down_q8) + (std::size_t)row * row_bytes
+                              : static_cast<const uint8_t*>(inject_q8) +
+                                    (std::size_t)(row - lowrank) * row_bytes;
+  const long long tid = (long long)threadIdx.x;
+  const long long lane = tid & 31;
+  float acc[NTOK];
+#pragma unroll
+  for (int t = 0; t < NTOK; ++t) acc[t] = 0.0f;
+  for (long long b = (tid >> 5); b < nblk; b += (kThreads >> 5)) {
+    const BlockQ8_0* blk = reinterpret_cast<const BlockQ8_0*>(base) + b;
+    const float d = pt10_half_to_float(blk->d);
+    const float w = __fmul_rn(d, (float)blk->qs[lane]);
+    const long long col = b * 32 + lane;
+#pragma unroll
+    for (int t = 0; t < NTOK; ++t) {
+      acc[t] = __fmaf_rn(w, xn_b[t * width + col], acc[t]);
+    }
+  }
+  __shared__ float red[kThreads];
+#pragma unroll
+  for (int t = 0; t < NTOK; ++t) {
+    if (t > 0) __syncthreads();
+    red[tid] = acc[t];
+    __syncthreads();
+    if (tid < 32) {
+      const float s0 = red[tid] + red[tid + 128];
+      const float s1 = red[tid + 32] + red[tid + 160];
+      const float s2 = red[tid + 64] + red[tid + 192];
+      const float s3 = red[tid + 96] + red[tid + 224];
+      float v = (s0 + s2) + (s1 + s3);
+      v += __shfl_down_sync(0xffffffffu, v, 16);
+      v += __shfl_down_sync(0xffffffffu, v, 8);
+      v += __shfl_down_sync(0xffffffffu, v, 4);
+      v += __shfl_down_sync(0xffffffffu, v, 2);
+      v += __shfl_down_sync(0xffffffffu, v, 1);
+      if (tid == 0) {
+        const float val = v / (float)streams;
+        if (is_lo) {
+          lo_b[t * lowrank + row] = val / (1.0f + expf(-val));
+        } else {
+          inject_b[t * streams + (row - lowrank)] = 2.0f / (1.0f + expf(-val));
+        }
+      }
+    }
+  }
+}
+
+template <int NTOK>
+__global__ void hc_gate_mixed_q8_warp256_batch_kernel(const void* __restrict__ up_q8,
+                                                      long long streams, long long hidden,
+                                                      const float* __restrict__ lo_b,
+                                                      const float* __restrict__ xn_b,
+                                                      float* __restrict__ mixed_b) {
+  __shared__ float s_lo[NTOK][256];
+#pragma unroll
+  for (int t = 0; t < NTOK; ++t) {
+    s_lo[t][threadIdx.x] = lo_b[t * 256 + threadIdx.x];
+  }
+  __syncthreads();
+
+  const long long warp_id = (long long)(threadIdx.x >> 5);
+  const long long lane = (long long)(threadIdx.x & 31);
+  const long long d = (long long)blockIdx.x * 8 + warp_id;
+  if (d >= hidden) return;
+
+  const long long width = streams * hidden;
+  constexpr std::size_t row_bytes = 8u * sizeof(BlockQ8_0);
+  float acc[NTOK];
+#pragma unroll
+  for (int t = 0; t < NTOK; ++t) acc[t] = 0.0f;
+
+  for (long long c = 0; c < streams; ++c) {
+    const BlockQ8_0* blks = reinterpret_cast<const BlockQ8_0*>(
+        static_cast<const uint8_t*>(up_q8) + (std::size_t)(c * hidden + d) * row_bytes);
+    float w[8];
+#pragma unroll
+    for (int b = 0; b < 8; ++b) {
+      const float dd = pt10_half_to_float(blks[b].d);
+      w[b] = __fmul_rn(dd, (float)blks[b].qs[lane]);
+    }
+#pragma unroll
+    for (int t = 0; t < NTOK; ++t) {
+      float a[8];
+#pragma unroll
+      for (int b = 0; b < 8; ++b) {
+        a[b] = __fmaf_rn(w[b], s_lo[t][b * 32 + lane], 0.0f);
+      }
+      float v = ((a[0] + a[4]) + (a[2] + a[6])) + ((a[1] + a[5]) + (a[3] + a[7]));
+      v += __shfl_down_sync(0xffffffffu, v, 16);
+      v += __shfl_down_sync(0xffffffffu, v, 8);
+      v += __shfl_down_sync(0xffffffffu, v, 4);
+      v += __shfl_down_sync(0xffffffffu, v, 2);
+      v += __shfl_down_sync(0xffffffffu, v, 1);
+      if (lane == 0) {
+        const float g = 1.0f / (1.0f + expf(-v));
+        acc[t] += g * xn_b[t * width + c * hidden + d];
+      }
+    }
+  }
+  if (lane == 0) {
+#pragma unroll
+    for (int t = 0; t < NTOK; ++t) {
+      mixed_b[t * hidden + d] = acc[t] / (float)streams;
+    }
+  }
+}
+
 /// 单 token：gate + mixed 融合（每 block 一个输出列 d，256 线程，逐 stream 顺序）。
 /// gate 点积的 256 路树与旧 hc_gate_kernel 相同；mixed 按 c 升序累加后 /streams
 /// （与旧 hc_mixed_kernel 同一表达式，仅 tid 0 写回）。
@@ -2234,6 +2379,59 @@ void gpu_hc_read_q8_with_scratch(const float* xs, const float* norm, const void*
         up_q8, (long long)streams, (long long)hidden, (long long)lowrank, lo_buf, xn_buf, mixed);
   }
   ck(cudaGetLastError(), "hc_gate_mixed(q8) launch");
+}
+
+void gpu_hc_read_q8_batch(const float* const* stacks_dev, const float* norm, const void* up_q8,
+                          const void* down_q8, const void* inject_q8, std::int64_t streams,
+                          std::int64_t hidden, std::int64_t lowrank, float offset, float eps,
+                          std::int64_t ntok, float* mixed_b, float* xn_b, float* lo_b,
+                          float* inject_b, void* stream) {
+  if (ntok <= 0 || ntok > 8 || streams <= 0 || hidden <= 0 || lowrank <= 0) {
+    throw Error(Error::Code::InvalidArgument, "gpu_hc_read_q8_batch: invalid geometry");
+  }
+  if (((streams * hidden) % 32) != 0 || (lowrank % 32) != 0) {
+    throw Error(Error::Code::InvalidArgument,
+                "gpu_hc_read_q8_batch: Q8_0 rows require width/lowrank multiples of 32");
+  }
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const bool has_inject = (inject_q8 != nullptr && inject_b != nullptr);
+  const dim3 xn_grid((unsigned)streams, (unsigned)ntok);
+  hc_xn_batch_kernel<<<xn_grid, kThreads, 0, s>>>(stacks_dev, norm, (long long)streams,
+                                                  (long long)hidden, offset, eps, xn_b);
+  ck(cudaGetLastError(), "hc_xn_batch(q8) launch");
+  const int lo_grid = (int)(lowrank + (has_inject ? streams : 0));
+  const int g_grid = (int)((hidden + 7) / 8);
+  const void* inj_ptr = has_inject ? inject_q8 : nullptr;
+  float* inj_out = has_inject ? inject_b : nullptr;
+#define PT10_LAUNCH_HC_Q8_BATCH(NT)                                                                \
+  hc_lo_inject_q8_batch_kernel<NT><<<lo_grid, kThreads, 0, s>>>(                                   \
+      down_q8, inj_ptr, (long long)streams, (long long)hidden, (long long)lowrank, xn_b, lo_b,     \
+      inj_out);                                                                                    \
+  ck(cudaGetLastError(), "hc_lo_inject_batch(q8) launch");                                         \
+  if (lowrank == 256) {                                                                            \
+    hc_gate_mixed_q8_warp256_batch_kernel<NT><<<g_grid, kThreads, 0, s>>>(                         \
+        up_q8, (long long)streams, (long long)hidden, lo_b, xn_b, mixed_b);                        \
+    ck(cudaGetLastError(), "hc_gate_mixed_batch(q8) launch");                                      \
+  } else {                                                                                         \
+    for (int t = 0; t < NT; ++t) {                                                                 \
+      hc_gate_mixed_q8_kernel<<<(int)hidden, kThreads, 0, s>>>(                                    \
+          up_q8, (long long)streams, (long long)hidden, (long long)lowrank, lo_b + t * lowrank,    \
+          xn_b + t * streams * hidden, mixed_b + t * hidden);                                      \
+    }                                                                                              \
+    ck(cudaGetLastError(), "hc_gate_mixed_batch_gen(q8) launch");                                  \
+  }
+  switch (ntok) {
+    case 1: PT10_LAUNCH_HC_Q8_BATCH(1); break;
+    case 2: PT10_LAUNCH_HC_Q8_BATCH(2); break;
+    case 3: PT10_LAUNCH_HC_Q8_BATCH(3); break;
+    case 4: PT10_LAUNCH_HC_Q8_BATCH(4); break;
+    case 5: PT10_LAUNCH_HC_Q8_BATCH(5); break;
+    case 6: PT10_LAUNCH_HC_Q8_BATCH(6); break;
+    case 7: PT10_LAUNCH_HC_Q8_BATCH(7); break;
+    case 8: PT10_LAUNCH_HC_Q8_BATCH(8); break;
+    default: break;
+  }
+#undef PT10_LAUNCH_HC_Q8_BATCH
 }
 
 void gpu_embedding_lookup(const float* tok_emb, const int32_t* tokens, std::int64_t n,

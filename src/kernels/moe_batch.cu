@@ -1760,4 +1760,114 @@ void gpu_devroute_down_accum(const std::int32_t* sel_expert, const float* sel_we
   ck(cudaGetLastError(), "gpu_devroute_down_accum launch");
 }
 
+__global__ __launch_bounds__(kThreads) void devroute_gate_up_silu_batch_kernel(
+    const std::int32_t* __restrict__ sel_expert_b, const std::uint64_t* __restrict__ ptr_table,
+    const GpuDevRouteMeta* __restrict__ meta, long long layer, long long n_experts,
+    long long top_k, long long exp_w, long long hidden, long long ntok,
+    const float* __restrict__ x_b, float* __restrict__ prod_b,
+    std::int32_t* __restrict__ error_flag) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const long long row = (long long)blockIdx.x * kWarpsPerBlock + warp;
+  const long long slot = blockIdx.y;
+  const long long t = blockIdx.z;
+  if (row >= exp_w || slot >= top_k || t >= ntok) return;
+  const int e = sel_expert_b[t * top_k + slot];
+  if ((long long)e >= n_experts) {
+    if (lane == 0 && row == 0 && error_flag != nullptr) *error_flag = 1;
+    return;
+  }
+  if (e < 0) return;
+  const long long base = (layer * n_experts + (long long)e) * 3;
+  const std::uint64_t pg = ptr_table[base + 0];
+  const std::uint64_t pu = ptr_table[base + 1];
+  if (pg == 0 || pu == 0) return;
+  const GpuDevRouteMeta mg = meta[layer * 3 + 0];
+  const GpuDevRouteMeta mu = meta[layer * 3 + 1];
+  const float* x = x_b + t * hidden;
+  const float graw = devroute_detail::row_dot_raw(
+      mg.dtype, reinterpret_cast<const std::uint8_t*>(pg), mg, row, x, lane);
+  const float gsum = warp_reduce_sum(graw);
+  const float uraw = devroute_detail::row_dot_raw(
+      mu.dtype, reinterpret_cast<const std::uint8_t*>(pu), mu, row, x, lane);
+  const float usum = warp_reduce_sum(uraw);
+  if (lane == 0) {
+    const float g = gsum;
+    const float silu = g / (1.0f + expf(-g));
+    prod_b[(t * top_k + slot) * exp_w + row] = silu * usum;
+  }
+}
+
+__global__ __launch_bounds__(kThreads) void devroute_down_accum_batch_kernel(
+    const std::int32_t* __restrict__ sel_expert_b, const float* __restrict__ sel_weight_b,
+    const std::uint64_t* __restrict__ ptr_table, const GpuDevRouteMeta* __restrict__ meta,
+    long long layer, long long n_experts, long long top_k, long long exp_w, long long hidden,
+    long long ntok, const float* __restrict__ prod_b, float* __restrict__ out_b,
+    int add_shared_now, const float* __restrict__ sh_b, const float* __restrict__ sgate_b) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const long long row = (long long)blockIdx.x * kWarpsPerBlock + warp;
+  const long long t = blockIdx.y;
+  if (row >= hidden || t >= ntok) return;
+  const std::int32_t* sel_expert = sel_expert_b + t * top_k;
+  const float* sel_weight = sel_weight_b + t * top_k;
+  const float* prod = prod_b + t * top_k * exp_w;
+  const GpuDevRouteMeta md = meta[layer * 3 + 2];
+  float acc = 0.0f;
+  for (long long slot = 0; slot < top_k; ++slot) {
+    const int e = sel_expert[slot];
+    if (e < 0 || (long long)e >= n_experts) continue;
+    const long long base = (layer * n_experts + (long long)e) * 3;
+    const std::uint64_t pd = ptr_table[base + 2];
+    if (pd == 0) continue;
+    const float raw = devroute_detail::row_dot_raw(
+        md.dtype, reinterpret_cast<const std::uint8_t*>(pd), md, row, prod + slot * exp_w, lane);
+    const float y = warp_reduce_sum(raw);
+    if (lane == 0) acc = __fmaf_rn(sel_weight[slot], y, acc);
+  }
+  if (lane == 0) {
+    if (add_shared_now != 0 && sh_b != nullptr && sgate_b != nullptr) {
+      acc = __fmaf_rn(sgate_b[t], sh_b[t * hidden + row], acc);
+    }
+    out_b[t * hidden + row] = acc;
+  }
+}
+
+void gpu_devroute_gate_up_silu_batch(const std::int32_t* sel_expert,
+                                     const std::uint64_t* ptr_table, const GpuDevRouteMeta* meta,
+                                     std::int64_t layer, std::int64_t n_experts,
+                                     std::int64_t top_k, std::int64_t exp_w, std::int64_t hidden,
+                                     std::int64_t ntok, const float* x_b, float* prod_b,
+                                     std::int32_t* error_flag, void* stream) {
+  if (ntok <= 0 || top_k <= 0 || exp_w <= 0 || hidden <= 0 || n_experts <= 0 || layer < 0) {
+    throw Error(Error::Code::InvalidArgument, "gpu_devroute_gate_up_silu_batch: invalid geometry");
+  }
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const long long row_blocks = (exp_w + kWarpsPerBlock - 1) / kWarpsPerBlock;
+  dim3 grid((unsigned)row_blocks, (unsigned)top_k, (unsigned)ntok);
+  devroute_gate_up_silu_batch_kernel<<<grid, kThreads, 0, s>>>(
+      sel_expert, ptr_table, meta, (long long)layer, (long long)n_experts, (long long)top_k,
+      (long long)exp_w, (long long)hidden, (long long)ntok, x_b, prod_b, error_flag);
+  ck(cudaGetLastError(), "gpu_devroute_gate_up_silu_batch launch");
+}
+
+void gpu_devroute_down_accum_batch(const std::int32_t* sel_expert, const float* sel_weight,
+                                   const std::uint64_t* ptr_table, const GpuDevRouteMeta* meta,
+                                   std::int64_t layer, std::int64_t n_experts, std::int64_t top_k,
+                                   std::int64_t exp_w, std::int64_t hidden, std::int64_t ntok,
+                                   const float* prod_b, float* out_b, int add_shared_now,
+                                   const float* sh_b, const float* sgate_b, void* stream) {
+  if (ntok <= 0 || top_k <= 0 || exp_w <= 0 || hidden <= 0 || n_experts <= 0 || layer < 0) {
+    throw Error(Error::Code::InvalidArgument, "gpu_devroute_down_accum_batch: invalid geometry");
+  }
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const long long row_blocks = (hidden + kWarpsPerBlock - 1) / kWarpsPerBlock;
+  dim3 grid((unsigned)row_blocks, (unsigned)ntok);
+  devroute_down_accum_batch_kernel<<<grid, kThreads, 0, s>>>(
+      sel_expert, sel_weight, ptr_table, meta, (long long)layer, (long long)n_experts,
+      (long long)top_k, (long long)exp_w, (long long)hidden, (long long)ntok, prod_b, out_b,
+      add_shared_now, sh_b, sgate_b);
+  ck(cudaGetLastError(), "gpu_devroute_down_accum_batch launch");
+}
+
 }  // namespace pt10::kernels
