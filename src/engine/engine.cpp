@@ -31,6 +31,8 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
+#include <exception>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -195,6 +197,10 @@ class ForwardRunner {
   virtual std::uint64_t peak_device_bytes() const { return 0; }
   /// M16 (Track B): 是否支持 MTP blk.40 投机解码。
   virtual bool supports_mtp() const { return false; }
+  /// M20-3: 是否支持多请求常驻状态槽（Continuous Batching）。
+  virtual bool supports_slots() const { return false; }
+  virtual std::uint32_t max_slots() const { return 1; }
+  virtual void select_slot(std::uint32_t slot_id) { (void)slot_id; }
   virtual void mtp_prefill(const std::vector<int>& prompt_tokens, std::uint32_t k_draft,
                            int* first_token, std::vector<int>* draft_tokens) {
     (void)prompt_tokens;
@@ -339,7 +345,10 @@ class TpGpuRunner final : public ForwardRunner {
         topo_(topo),
         group_(std::move(group)) {
     geom_ = model::gpu_model_geom(profile_);
-    reset_gpu_state(profile_, geom_, state_);
+    states_.resize(static_cast<std::size_t>(model::kMaxTpSlots));
+    cur_slot_ = 0;
+    model::gpu_tp_select_slot(0);
+    reset_gpu_state(profile_, geom_, state_ref());
     arena_ = std::make_unique<DeviceArena>(topo_.device_ids[0], kTpArenaPoolBytes);
     parallel::RankRuntime::Options o;
     o.topology = topo_;
@@ -358,7 +367,7 @@ class TpGpuRunner final : public ForwardRunner {
   }
 
   void reset() override {
-    reset_gpu_state(profile_, geom_, state_);
+    reset_gpu_state(profile_, geom_, state_ref());
     if (monitor_) monitor_->reset_peak();
     if (!group_) return;
     const std::vector<std::uint32_t> positions = group_->reset_all();
@@ -371,20 +380,21 @@ class TpGpuRunner final : public ForwardRunner {
     }
   }
 
-  std::uint32_t position() const override { return state_.position; }
+  std::uint32_t position() const override { return state_ref().position; }
 
   void step(const std::vector<int>& tokens, std::uint32_t start_pos,
             std::vector<float>* last_hidden, std::vector<float>* logits) override {
-    if (start_pos != state_.position) {
+    auto& st = state_ref();
+    if (start_pos != st.position) {
       throw Error(Error::Code::Contract, "engine: gpu forward position mismatch",
-                  std::to_string(start_pos) + " vs " + std::to_string(state_.position));
+                  std::to_string(start_pos) + " vs " + std::to_string(st.position));
     }
     if (!group_) {
       throw Error(Error::Code::Contract, "engine: tp worker group is not available");
     }
     group_->send_step(tokens, start_pos);
     try {
-      model::gpu_forward_hc_tp(geom_, profile_, *weights_, tokens, state_, last_hidden, logits,
+      model::gpu_forward_hc_tp(geom_, profile_, *weights_, tokens, st, last_hidden, logits,
                                *pv_, *rt_);
     } catch (...) {
       // worker 可能仍阻塞在集合通信里；强制回收，避免残留进程/显存。
@@ -393,21 +403,22 @@ class TpGpuRunner final : public ForwardRunner {
     }
     const std::vector<std::uint32_t> positions = group_->wait_step_replies();
     for (std::uint32_t p : positions) {
-      if (p != state_.position) {
+      if (p != st.position) {
         (void)group_->terminate(nullptr);
         throw Error(Error::Code::Contract, "engine: tp worker position mismatch",
-                    std::to_string(p) + " vs " + std::to_string(state_.position));
+                    std::to_string(p) + " vs " + std::to_string(st.position));
       }
     }
   }
 
   std::uint64_t kv_state_bytes() const override {
+    const auto& st = state_ref();
     std::uint64_t bytes = 0;
-    for (const auto& layer : state_.full) {
+    for (const auto& layer : st.full) {
       bytes += (layer.keys.size() + layer.values.size() + layer.indexer_keys.size()) *
                sizeof(float);
     }
-    for (const auto& layer : state_.gdn) {
+    for (const auto& layer : st.gdn) {
       bytes += (layer.conv_hist.size() + layer.ssm.size()) * sizeof(float);
     }
     return bytes;
@@ -424,15 +435,32 @@ class TpGpuRunner final : public ForwardRunner {
   }
 
   bool supports_mtp() const override { return group_ != nullptr; }
+  bool supports_slots() const override { return group_ != nullptr; }
+  std::uint32_t max_slots() const override {
+    return static_cast<std::uint32_t>(model::kMaxTpSlots);
+  }
+  void select_slot(std::uint32_t slot_id) override {
+    if (slot_id >= states_.size()) {
+      throw Error(Error::Code::InvalidArgument, "engine: tp slot_id out of range",
+                  std::to_string(slot_id));
+    }
+    if (slot_id == cur_slot_) return;
+    cur_slot_ = slot_id;
+    model::gpu_tp_select_slot(static_cast<int>(slot_id));
+    if (group_) {
+      (void)group_->select_slot_all(slot_id);
+    }
+  }
 
   void mtp_prefill(const std::vector<int>& prompt_tokens, std::uint32_t k_draft, int* first_token,
                    std::vector<int>* draft_tokens) override {
     if (!group_) {
       throw Error(Error::Code::Contract, "engine: tp worker group is not available");
     }
+    auto& st = state_ref();
     group_->send_mtp_prefill(prompt_tokens, k_draft);
     try {
-      model::gpu_mtp_prefill_tp(geom_, profile_, *weights_, prompt_tokens, k_draft, state_,
+      model::gpu_mtp_prefill_tp(geom_, profile_, *weights_, prompt_tokens, k_draft, st,
                                 first_token, draft_tokens, *pv_, *rt_);
     } catch (...) {
       (void)group_->terminate(nullptr);
@@ -440,10 +468,10 @@ class TpGpuRunner final : public ForwardRunner {
     }
     const std::vector<std::uint32_t> positions = group_->wait_step_replies();
     for (std::uint32_t p : positions) {
-      if (p != state_.position) {
+      if (p != st.position) {
         (void)group_->terminate(nullptr);
         throw Error(Error::Code::Contract, "engine: tp worker mtp_prefill position mismatch",
-                    std::to_string(p) + " vs " + std::to_string(state_.position));
+                    std::to_string(p) + " vs " + std::to_string(st.position));
       }
     }
   }
@@ -452,9 +480,10 @@ class TpGpuRunner final : public ForwardRunner {
                 std::uint32_t k_draft, std::vector<int>* out_tokens,
                 std::vector<int>* next_drafts, std::uint32_t* accepted_out,
                 double* verify_ms_out, double* rollback_ms_out, double* draft_ms_out) override {
-    if (start_pos != state_.position) {
+    auto& st = state_ref();
+    if (start_pos != st.position) {
       throw Error(Error::Code::Contract, "engine: gpu mtp_step position mismatch",
-                  std::to_string(start_pos) + " vs " + std::to_string(state_.position));
+                  std::to_string(start_pos) + " vs " + std::to_string(st.position));
     }
     if (!group_) {
       throw Error(Error::Code::Contract, "engine: tp worker group is not available");
@@ -463,7 +492,7 @@ class TpGpuRunner final : public ForwardRunner {
     group_->send_mtp_step(verify_tokens, packed);
     model::GpuTpMtpStats st_local;
     try {
-      model::gpu_mtp_step_tp(geom_, profile_, *weights_, verify_tokens, k_draft, state_,
+      model::gpu_mtp_step_tp(geom_, profile_, *weights_, verify_tokens, k_draft, st,
                              out_tokens, next_drafts, accepted_out, *pv_, *rt_, &st_local);
     } catch (...) {
       (void)group_->terminate(nullptr);
@@ -471,10 +500,10 @@ class TpGpuRunner final : public ForwardRunner {
     }
     const std::vector<std::uint32_t> positions = group_->wait_step_replies();
     for (std::uint32_t p : positions) {
-      if (p != state_.position) {
+      if (p != st.position) {
         (void)group_->terminate(nullptr);
         throw Error(Error::Code::Contract, "engine: tp worker mtp_step position mismatch",
-                    std::to_string(p) + " vs " + std::to_string(state_.position));
+                    std::to_string(p) + " vs " + std::to_string(st.position));
       }
     }
     if (verify_ms_out != nullptr) *verify_ms_out = st_local.verify_ms;
@@ -483,11 +512,15 @@ class TpGpuRunner final : public ForwardRunner {
   }
 
  private:
+  model::GpuModelState& state_ref() { return states_[cur_slot_]; }
+  const model::GpuModelState& state_ref() const { return states_[cur_slot_]; }
+
   arch::Profile profile_;
   std::unique_ptr<model::WeightTable> weights_;
   parallel::Topology topo_;
   model::GpuModelGeom geom_;
-  model::GpuModelState state_;
+  std::vector<model::GpuModelState> states_;
+  std::uint32_t cur_slot_ = 0;
   std::unique_ptr<DeviceArena> arena_;
   std::unique_ptr<parallel::RankRuntime> rt_;
   std::unique_ptr<parallel::TpWeightProvider> pv_;
@@ -523,57 +556,72 @@ int gpu_worker_main(std::uint32_t rank, int ctrl_fd, const RealEngineOptions& op
     auto rt = parallel::RankRuntime::bootstrap(ro, arena);
     rt->attach_profile(profile);
     parallel::TpWeightProvider pv(*rt);
-    model::GpuModelState state;
-    reset_gpu_state(profile, geom, state);
+    std::vector<model::GpuModelState> states(static_cast<std::size_t>(model::kMaxTpSlots));
+    std::uint32_t cur_slot = 0;
+    model::gpu_tp_select_slot(0);
+    reset_gpu_state(profile, geom, states[0]);
     DeviceMemoryMonitor monitor(topo.device_ids[rank]);
     std::string rerr;
-    if (!tp::send_ready_frame(ctrl_fd, rank, state.position, &rerr)) {
+    if (!tp::send_ready_frame(ctrl_fd, rank, states[0].position, &rerr)) {
       std::fprintf(stderr, "[pt10 tp worker %u] failed to send READY: %s\n", rank,
                    rerr.c_str());
       return 1;
     }
     tp::WorkerOps ops;
+    ops.select_slot = [&](std::uint32_t slot_id) -> std::uint32_t {
+      if (slot_id >= states.size()) {
+        throw Error(Error::Code::InvalidArgument, "engine: tp worker slot_id out of range",
+                    std::to_string(slot_id));
+      }
+      cur_slot = slot_id;
+      model::gpu_tp_select_slot(static_cast<int>(slot_id));
+      return states[cur_slot].position;
+    };
     ops.reset = [&]() -> std::uint32_t {
-      reset_gpu_state(profile, geom, state);
+      auto& st = states[cur_slot];
+      reset_gpu_state(profile, geom, st);
       monitor.reset_peak();
-      return state.position;
+      return st.position;
     };
     std::vector<float> worker_hidden;
     std::vector<float> worker_logits;
     ops.step = [&](std::uint32_t start_pos, const std::vector<int>& tokens) -> std::uint32_t {
-      if (start_pos != state.position) {
+      auto& st = states[cur_slot];
+      if (start_pos != st.position) {
         throw Error(Error::Code::Contract, "engine: tp worker forward position mismatch",
                     "rank " + std::to_string(rank) + ": " + std::to_string(start_pos) + " vs " +
-                        std::to_string(state.position));
+                        std::to_string(st.position));
       }
       // 所有 rank 都以非空输出指针进入，保证集合通信代码路径一致（避免条件分支死锁）。
       // 复用 worker_hidden/worker_logits 避免每 decode 步重复分配/释放 1 MiB。
       // M15.5：后台 monitor 线程每 10ms 采样 + finalize 查 peak_device_bytes，不再在每步同步调 cudaMemGetInfo。
-      model::gpu_forward_hc_tp(geom, profile, *table, tokens, state, &worker_hidden,
+      model::gpu_forward_hc_tp(geom, profile, *table, tokens, st, &worker_hidden,
                                &worker_logits, pv, *rt);
-      return state.position;
+      return st.position;
     };
     ops.mtp_prefill = [&](std::uint32_t k_draft, const std::vector<int>& tokens) -> std::uint32_t {
+      auto& st = states[cur_slot];
       int first_tok = 0;
       std::vector<int> drafts;
-      model::gpu_mtp_prefill_tp(geom, profile, *table, tokens, k_draft, state, &first_tok, &drafts,
+      model::gpu_mtp_prefill_tp(geom, profile, *table, tokens, k_draft, st, &first_tok, &drafts,
                                 pv, *rt);
-      return state.position;
+      return st.position;
     };
     ops.mtp_step = [&](std::uint32_t packed, const std::vector<int>& tokens) -> std::uint32_t {
+      auto& st = states[cur_slot];
       const std::uint32_t start_pos = packed & 0x00FFFFFFu;
       const std::uint32_t k_draft = (packed >> 24) & 0xFFu;
-      if (start_pos != state.position) {
+      if (start_pos != st.position) {
         throw Error(Error::Code::Contract, "engine: tp worker mtp_step position mismatch",
                     "rank " + std::to_string(rank) + ": " + std::to_string(start_pos) + " vs " +
-                        std::to_string(state.position));
+                        std::to_string(st.position));
       }
       std::vector<int> out_toks;
       std::vector<int> next_drafts;
       std::uint32_t acc = 0;
-      model::gpu_mtp_step_tp(geom, profile, *table, tokens, k_draft, state, &out_toks,
+      model::gpu_mtp_step_tp(geom, profile, *table, tokens, k_draft, st, &out_toks,
                              &next_drafts, &acc, pv, *rt, nullptr);
-      return state.position;
+      return st.position;
     };
     ops.peak_device_bytes = [&monitor]() -> std::uint64_t { return monitor.peak_bytes(); };
     return tp::run_worker_loop(ctrl_fd, ops);
@@ -650,8 +698,24 @@ class ReferenceEngine final : public Engine {
     return out;
   }
 
+  ~ReferenceEngine() override {
+    {
+      std::lock_guard<std::mutex> lk(cb_mu_);
+      cb_stop_ = true;
+    }
+    cb_cv_.notify_all();
+    if (cb_thread_.joinable()) cb_thread_.join();
+  }
+
   std::string generate(const std::vector<int>& prompt_tokens, const SamplingParams& params,
                        const TokenSink& sink, std::atomic<bool>* cancel_flag) override {
+    // M20-3: Iteration-Level Continuous Batching（opt-in PT10_CONTINUOUS_BATCH=1 且
+    // max_concurrency > 1 且后端支持多常驻状态槽）。多请求并发提交至调度队列，按 iteration
+    // 准入/预填/交替解码/即刻释放槽位，消除长解码造成的队头阻塞（head-of-line blocking）。
+    if (continuous_batch_enabled() && max_concurrency_ > 1 && backend_ != nullptr &&
+        backend_->supports_slots()) {
+      return generate_continuous_batch(prompt_tokens, params, sink, cancel_flag);
+    }
     // M5-2：Engine 后端状态（GpuModelState/GPU 缓存/TP worker 组）只能被一个 forward 在飞；
     // 即使 max_concurrency > 1（ModelRegistry::lease 允许多个请求线程进入）也在这里串行化。
     std::lock_guard<std::mutex> gen_lk(generate_mu_);
@@ -1112,6 +1176,355 @@ class ReferenceEngine final : public Engine {
     last_telemetry_ = tel;
   }
 
+  static bool continuous_batch_enabled() {
+    static const bool enabled = []() {
+      const char* v = std::getenv("PT10_CONTINUOUS_BATCH");
+      return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return enabled;
+  }
+
+  struct CbJob {
+    const std::vector<int>* prompt = nullptr;
+    SamplingParams params;
+    TokenSink sink;
+    std::atomic<bool>* cancel_flag = nullptr;
+    Clock::time_point t_start;
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    std::string result;
+    std::exception_ptr ex;
+  };
+
+  struct CbActive {
+    std::shared_ptr<CbJob> job;
+    std::uint32_t slot_id = 0;
+    std::uint32_t max_new = 0;
+    std::uint32_t completion = 0;
+    std::uint32_t pos = 0;
+    bool use_mtp = false;
+    std::uint32_t mtp_k = 2;
+    int cur_token = 0;
+    std::vector<int> drafts;
+    SamplerBuffer sampler_buf;
+    std::vector<float> logits;
+    std::mt19937_64 rng;
+    std::string decoded_all;
+    std::vector<int> carry;
+    std::size_t emitted = 0;
+    std::size_t max_stop_len = 0;
+    Clock::time_point t_prefill;
+    double ttft_ms = 0.0;
+    bool ttft_recorded = false;
+    bool cancelled = false;
+    bool stopped = false;
+    std::string stop_result;
+    Usage usage;
+    RequestTelemetry tel;
+    std::uint64_t tp_bytes_start = 0;
+    bool finished = false;
+  };
+
+  bool cb_emit_token(CbActive& a, std::uint32_t token) {
+    if (a.job->cancel_flag != nullptr && a.job->cancel_flag->load()) {
+      a.usage.finish_reason = "cancelled";
+      a.cancelled = true;
+      a.finished = true;
+      return false;
+    }
+    if (a.completion >= a.max_new) {
+      a.usage.finish_reason = "length";
+      a.finished = true;
+      return false;
+    }
+    if (is_eos(token)) {
+      a.usage.finish_reason = "stop";
+      a.finished = true;
+      return false;
+    }
+    ++a.completion;
+    if (!a.use_mtp && static_cast<std::uint64_t>(token) < profile_.vocab) {
+      a.sampler_buf.observe(token);
+    }
+    const std::string piece = decode_piece(static_cast<int>(token), a.carry);
+    a.decoded_all.append(piece);
+    if (!a.ttft_recorded) {
+      a.ttft_ms = ms_since(a.job->t_start);
+      a.ttft_recorded = true;
+    }
+    if (!a.job->params.stop.empty()) {
+      for (const std::string& sw : a.job->params.stop) {
+        if (sw.empty()) continue;
+        const std::size_t pos_s = a.decoded_all.find(sw);
+        if (pos_s != std::string::npos) {
+          a.stop_result = a.decoded_all.substr(0, pos_s);
+          a.stopped = true;
+          a.usage.finish_reason = "stop";
+          a.finished = true;
+          return false;
+        }
+      }
+    }
+    if (a.job->sink) {
+      const std::size_t hold = a.max_stop_len > 1 ? (a.max_stop_len - 1) : 0;
+      const std::size_t safe = a.decoded_all.size() > hold ? (a.decoded_all.size() - hold) : 0;
+      if (safe > a.emitted) {
+        if (!a.job->sink(std::string_view(a.decoded_all.data() + a.emitted, safe - a.emitted))) {
+          a.usage.finish_reason = "cancelled";
+          a.cancelled = true;
+          a.finished = true;
+          return false;
+        }
+        a.emitted = safe;
+      }
+    }
+    if (a.completion >= a.max_new) {
+      a.usage.finish_reason = "length";
+      a.finished = true;
+      return false;
+    }
+    return true;
+  }
+
+  void cb_finish_active(CbActive& a) {
+    std::string res = a.stopped ? a.stop_result : a.decoded_all;
+    if (a.job->sink && !a.cancelled && a.emitted < res.size()) {
+      if (!a.job->sink(std::string_view(res.data() + a.emitted, res.size() - a.emitted))) {
+        a.usage.finish_reason = "cancelled";
+      }
+    }
+    a.usage.completion_tokens = a.completion;
+    const std::uint64_t tp_end = backend_->tp_exchange_bytes();
+    const std::uint64_t tp_delta = tp_end >= a.tp_bytes_start ? (tp_end - a.tp_bytes_start) : 0;
+    {
+      std::lock_guard<std::mutex> lk(generate_mu_);
+      finalize(a.usage, a.tel, a.job->t_start, a.t_prefill, a.ttft_ms, a.ttft_recorded, tp_delta);
+    }
+    {
+      std::lock_guard<std::mutex> jlk(a.job->mu);
+      a.job->result = std::move(res);
+      a.job->done = true;
+    }
+    a.job->cv.notify_one();
+  }
+
+  void cb_loop() {
+    const std::uint32_t max_slots =
+        std::max<std::uint32_t>(1u, std::min<std::uint32_t>(max_concurrency_, backend_->max_slots()));
+    std::vector<bool> slot_busy(max_slots, false);
+    std::vector<CbActive> active;
+    active.reserve(max_slots);
+
+    for (;;) {
+      // 1. 准入阶段：只要有空闲槽位与待调度请求，立即预填并吐出首 token（消除队头阻塞）
+      for (;;) {
+        std::shared_ptr<CbJob> next_job;
+        {
+          std::unique_lock<std::mutex> lk(cb_mu_);
+          if (active.empty()) {
+            cb_cv_.wait(lk, [&]() { return cb_stop_ || !cb_queue_.empty(); });
+            if (cb_stop_ && cb_queue_.empty()) return;
+          }
+          if (active.size() >= max_slots || cb_queue_.empty()) break;
+          next_job = std::move(cb_queue_.front());
+          cb_queue_.pop_front();
+        }
+
+        // 查找空闲槽位
+        std::uint32_t sid = 0;
+        while (sid < max_slots && slot_busy[sid]) ++sid;
+        slot_busy[sid] = true;
+
+        try {
+          CbActive a;
+          a.job = next_job;
+          a.slot_id = sid;
+          const auto& prompt = *next_job->prompt;
+          const std::uint32_t prompt_len = static_cast<std::uint32_t>(prompt.size());
+          const std::uint32_t context = profile_.context_train;
+          a.usage.prompt_tokens = prompt_len;
+          a.tel.prompt_tokens = prompt_len;
+          a.max_new = next_job->params.max_tokens == 0 ? (context - prompt_len)
+                                                       : next_job->params.max_tokens;
+          a.max_new = std::min(a.max_new, context - prompt_len);
+          a.usage.finish_reason = "length";
+          for (const auto& sw : next_job->params.stop) {
+            if (sw.size() > a.max_stop_len) a.max_stop_len = sw.size();
+          }
+          const std::uint32_t seed =
+              next_job->params.seed != 0 ? next_job->params.seed
+                                         : (sampling_seed_ != 0 ? sampling_seed_ : 1234u);
+          a.rng.seed(seed);
+
+          if (next_job->cancel_flag != nullptr && next_job->cancel_flag->load()) {
+            a.usage.finish_reason = "cancelled";
+            a.cancelled = true;
+            a.t_prefill = Clock::now();
+            cb_finish_active(a);
+            slot_busy[sid] = false;
+            continue;
+          }
+
+          backend_->select_slot(sid);
+          backend_->reset();
+          a.tp_bytes_start = backend_->tp_exchange_bytes();
+
+          if (const char* me = std::getenv("PT10_GPU_TP_MTP")) {
+            if (me[0] == '1' && me[1] == '\0' && backend_->supports_mtp() &&
+                next_job->params.greedy() && next_job->params.repetition_penalty == 1.0f) {
+              a.use_mtp = true;
+              a.mtp_k = 2;
+              if (const char* ke = std::getenv("PT10_GPU_TP_MTP_K")) {
+                if (ke[0] != '\0') {
+                  const long kv = std::strtol(ke, nullptr, 10);
+                  if (kv >= 1) a.mtp_k = static_cast<std::uint32_t>(kv > 6 ? 6 : kv);
+                }
+              }
+            }
+          }
+
+          if (a.use_mtp) {
+            int first_tok = 0;
+            const std::uint32_t init_k =
+                a.max_new > 1 ? std::min<std::uint32_t>(a.mtp_k, a.max_new - 1) : 0u;
+            backend_->mtp_prefill(prompt, init_k, &first_tok, &a.drafts);
+            a.t_prefill = Clock::now();
+            a.usage.prefill_ms =
+                std::max(std::chrono::duration<double, std::milli>(a.t_prefill - next_job->t_start)
+                             .count(),
+                         1.0e-6);
+            a.pos = backend_->position();
+            a.cur_token = first_tok;
+            cb_emit_token(a, static_cast<std::uint32_t>(first_tok));
+          } else {
+            a.sampler_buf.ensure(profile_.vocab);
+            for (int id : prompt) {
+              if (id >= 0 && static_cast<std::uint64_t>(id) < profile_.vocab) {
+                a.sampler_buf.observe(static_cast<std::uint32_t>(id));
+              }
+            }
+            backend_->step(prompt, 0, nullptr, &a.logits);
+            a.t_prefill = Clock::now();
+            a.usage.prefill_ms =
+                std::max(std::chrono::duration<double, std::milli>(a.t_prefill - next_job->t_start)
+                             .count(),
+                         1.0e-6);
+            a.pos = backend_->position();
+            const std::uint32_t tok =
+                sample_token(a.logits, next_job->params, a.sampler_buf, a.rng);
+            a.cur_token = static_cast<int>(tok);
+            cb_emit_token(a, tok);
+          }
+
+          if (a.finished) {
+            cb_finish_active(a);
+            slot_busy[sid] = false;
+          } else {
+            active.push_back(std::move(a));
+          }
+        } catch (...) {
+          slot_busy[sid] = false;
+          {
+            std::lock_guard<std::mutex> jlk(next_job->mu);
+            next_job->ex = std::current_exception();
+            next_job->done = true;
+          }
+          next_job->cv.notify_one();
+        }
+      }
+
+      if (active.empty()) continue;
+
+      // 2. Iteration-level 解码轮询：每轮对每个活跃槽推进一步并即时流式输出/回收槽位
+      for (std::size_t i = 0; i < active.size();) {
+        auto& a = active[i];
+        try {
+          backend_->select_slot(a.slot_id);
+          if (a.use_mtp) {
+            std::vector<int> vtoks;
+            vtoks.reserve(1 + a.drafts.size());
+            vtoks.push_back(a.cur_token);
+            for (int d : a.drafts) vtoks.push_back(d);
+            const std::uint32_t rem = a.max_new > a.completion ? (a.max_new - a.completion) : 0u;
+            const std::uint32_t next_k =
+                rem > 1 ? std::min<std::uint32_t>(a.mtp_k, rem - 1) : 0u;
+            std::vector<int> out_toks;
+            std::vector<int> next_drafts;
+            std::uint32_t accepted = 0;
+            backend_->mtp_step(vtoks, a.pos, next_k, &out_toks, &next_drafts, &accepted,
+                               nullptr, nullptr, nullptr);
+            a.pos = backend_->position();
+            for (int ot : out_toks) {
+              a.cur_token = ot;
+              if (!cb_emit_token(a, static_cast<std::uint32_t>(ot))) break;
+            }
+            a.drafts = std::move(next_drafts);
+          } else {
+            backend_->step({a.cur_token}, a.pos, nullptr, &a.logits);
+            a.pos = backend_->position();
+            const std::uint32_t tok =
+                sample_token(a.logits, a.job->params, a.sampler_buf, a.rng);
+            a.cur_token = static_cast<int>(tok);
+            cb_emit_token(a, tok);
+          }
+
+          if (a.finished) {
+            const std::uint32_t freed = a.slot_id;
+            cb_finish_active(a);
+            slot_busy[freed] = false;
+            active.erase(active.begin() + static_cast<std::ptrdiff_t>(i));
+          } else {
+            ++i;
+          }
+        } catch (...) {
+          const std::uint32_t freed = a.slot_id;
+          auto j = a.job;
+          slot_busy[freed] = false;
+          active.erase(active.begin() + static_cast<std::ptrdiff_t>(i));
+          {
+            std::lock_guard<std::mutex> jlk(j->mu);
+            j->ex = std::current_exception();
+            j->done = true;
+          }
+          j->cv.notify_one();
+        }
+      }
+    }
+  }
+
+  std::string generate_continuous_batch(const std::vector<int>& prompt_tokens,
+                                        const SamplingParams& params, const TokenSink& sink,
+                                        std::atomic<bool>* cancel_flag) {
+    if (prompt_tokens.empty()) {
+      throw Error(Error::Code::InvalidArgument, "engine: generate called with empty prompt");
+    }
+    if (prompt_tokens.size() > profile_.context_train) {
+      throw Error(Error::Code::Capacity, "engine: prompt exceeds context",
+                  std::to_string(prompt_tokens.size()) + " > " +
+                      std::to_string(profile_.context_train));
+    }
+    auto job = std::make_shared<CbJob>();
+    job->prompt = &prompt_tokens;
+    job->params = params;
+    job->sink = sink;
+    job->cancel_flag = cancel_flag;
+    job->t_start = Clock::now();
+    {
+      std::lock_guard<std::mutex> lk(cb_mu_);
+      if (!cb_started_) {
+        cb_started_ = true;
+        cb_thread_ = std::thread([this]() { cb_loop(); });
+      }
+      cb_queue_.push_back(job);
+    }
+    cb_cv_.notify_one();
+    std::unique_lock<std::mutex> jlk(job->mu);
+    job->cv.wait(jlk, [&]() { return job->done; });
+    if (job->ex) std::rethrow_exception(job->ex);
+    return std::move(job->result);
+  }
+
   arch::Profile profile_;
   std::string model_name_;
   std::string topology_;
@@ -1123,6 +1536,12 @@ class ReferenceEngine final : public Engine {
   mutable std::mutex generate_mu_;  ///< 串行化 generate() 与 last_usage()/last_telemetry() 读
   Usage last_usage_;
   RequestTelemetry last_telemetry_;
+  std::mutex cb_mu_;
+  std::condition_variable cb_cv_;
+  std::deque<std::shared_ptr<CbJob>> cb_queue_;
+  bool cb_started_ = false;
+  bool cb_stop_ = false;
+  std::thread cb_thread_;
 };
 
 #ifdef PT10_ENGINE_HAS_TP

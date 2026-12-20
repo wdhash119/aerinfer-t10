@@ -31,9 +31,11 @@
 
 #include "full_attn_batch.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 
 #include "pt10/types.hpp"
@@ -280,6 +282,293 @@ __global__ __launch_bounds__(kAttnThreads) void full_attn_batch_fast_kernel(
   }
 }
 
+// ---- M20-1: FlashAttention-2 风格 sm_75 Tensor Core (mma.sync m16n8k8) 分块核 ----
+// 每 CTA = 4 warps (128 线程)，处理 Br = 64 个 query token × 1 个 head；
+// KV 以 Bc = 32 分块加载进 shared memory (half)，Q 常驻寄存器，S/P/在线 softmax 全程
+// 寄存器内 4 线程 butterfly 归约（零 S/P shared 写出、零 softmax 同步），O 累加器在
+// FP32 寄存器中按 row0/row1 直接缩放，消除旧核的 O(N^2) HBM 重复读取与标量 FMA 瓶颈。
+__device__ __forceinline__ std::uint32_t pack_h2_u32(__half lo, __half hi) {
+  __half2 h2 = __halves2half2(lo, hi);
+  return *reinterpret_cast<const std::uint32_t*>(&h2);
+}
+
+__device__ __forceinline__ void mma_m16n8k8_f32_f16(
+    float& d0, float& d1, float& d2, float& d3, std::uint32_t a0, std::uint32_t a1,
+    std::uint32_t b0, float c0, float c1, float c2, float c3) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+  asm volatile(
+      "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+      "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+      : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+      : "r"(a0), "r"(a1), "r"(b0), "f"(c0), "f"(c1), "f"(c2), "f"(c3));
+#else
+  (void)a0;
+  (void)a1;
+  (void)b0;
+  d0 = c0;
+  d1 = c1;
+  d2 = c2;
+  d3 = c3;
+#endif
+}
+
+template <int HD>
+__global__ __launch_bounds__(128) void full_attn_flash_tc_kernel(
+    const float* __restrict__ q_batch, long long q_stride, const float* __restrict__ keys,
+    const float* __restrict__ values, long long kv_stride, long long n_heads,
+    long long n_kv_heads, const float* __restrict__ gates, long long gate_stride,
+    float* __restrict__ ys, long long y_stride, long long ntok, long long pos_base) {
+  constexpr int kBr = 64;
+  constexpr int kBc = 32;
+  constexpr int kPad = 8;
+  constexpr int kLdm = HD + kPad;
+  constexpr int kNBlocks = kBc / 8;  // 4
+  constexpr int kDBlocks = HD / 8;   // 16 (HD=128) or 32 (HD=256)
+
+  __shared__ __align__(16) __half sh_kv[kBc * kLdm];
+
+  const long long q_tile = (long long)blockIdx.x;
+  const long long h = (long long)blockIdx.y;
+  const long long q_start = q_tile * kBr;
+  if (q_start >= ntok) return;
+
+  const int tid = (int)threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int gid = lane >> 2;    // 0..7
+  const int tid_g = lane & 3;   // 0..3
+
+  const long long kh = h / (n_heads / n_kv_heads);
+  const float* __restrict__ kbase = keys + kh * HD;
+  const float* __restrict__ vbase = values + kh * HD;
+
+  const long long row0 = q_start + warp * 16 + gid;
+  const long long row1 = row0 + 8;
+  const bool valid0 = (row0 < ntok);
+  const bool valid1 = (row1 < ntok);
+  const long long q_pos0 = pos_base + row0;
+  const long long q_pos1 = pos_base + row1;
+
+  // 1. 将本 warp 负责的 16 行 Q 直接加载为 FP16 寄存器操作数 (a0, a1)
+  std::uint32_t q_a0[kDBlocks];
+  std::uint32_t q_a1[kDBlocks];
+  const float* __restrict__ qptr0 = valid0 ? (q_batch + row0 * q_stride + h * HD) : nullptr;
+  const float* __restrict__ qptr1 = valid1 ? (q_batch + row1 * q_stride + h * HD) : nullptr;
+#pragma unroll
+  for (int kd = 0; kd < kDBlocks; ++kd) {
+    const int c = kd * 8 + 2 * tid_g;
+    if (valid0) {
+      const float2 f2 = *reinterpret_cast<const float2*>(qptr0 + c);
+      q_a0[kd] = pack_h2_u32(__float2half(f2.x), __float2half(f2.y));
+    } else {
+      q_a0[kd] = 0u;
+    }
+    if (valid1) {
+      const float2 f2 = *reinterpret_cast<const float2*>(qptr1 + c);
+      q_a1[kd] = pack_h2_u32(__float2half(f2.x), __float2half(f2.y));
+    } else {
+      q_a1[kd] = 0u;
+    }
+  }
+
+  float o[kDBlocks][4];
+#pragma unroll
+  for (int nd = 0; nd < kDBlocks; ++nd) {
+    o[nd][0] = 0.0f;
+    o[nd][1] = 0.0f;
+    o[nd][2] = 0.0f;
+    o[nd][3] = 0.0f;
+  }
+  float m0 = -INFINITY;
+  float m1 = -INFINITY;
+  float l0 = 0.0f;
+  float l1 = 0.0f;
+
+  const float scale = rsqrtf((float)HD);
+  const long long last_q = (q_start + kBr - 1 < ntok) ? (q_start + kBr - 1) : (ntok - 1);
+  const long long max_kv = pos_base + last_q + 1;
+  constexpr int kVecPerRow = HD / 4;
+  constexpr int kTotalVec = kBc * kVecPerRow;
+
+  for (long long kv_start = 0; kv_start < max_kv; kv_start += kBc) {
+    // 2. 协作加载 K tile [kBc, HD] 到 sh_kv (half)
+#pragma unroll
+    for (int idx = tid; idx < kTotalVec; idx += 128) {
+      const int r = idx / kVecPerRow;
+      const int c4 = idx - r * kVecPerRow;
+      const long long kv_pos = kv_start + r;
+      __half2* dst = reinterpret_cast<__half2*>(sh_kv + r * kLdm + c4 * 4);
+      if (kv_pos < max_kv) {
+        const float4 fv = *reinterpret_cast<const float4*>(kbase + kv_pos * kv_stride + c4 * 4);
+        dst[0] = __floats2half2_rn(fv.x, fv.y);
+        dst[1] = __floats2half2_rn(fv.z, fv.w);
+      } else {
+        dst[0] = __floats2half2_rn(0.0f, 0.0f);
+        dst[1] = __floats2half2_rn(0.0f, 0.0f);
+      }
+    }
+    __syncthreads();
+
+    // 3. Tensor Core 计算 S = Q * K^T [16, 32]
+    float s[kNBlocks][4];
+#pragma unroll
+    for (int nb = 0; nb < kNBlocks; ++nb) {
+      s[nb][0] = 0.0f;
+      s[nb][1] = 0.0f;
+      s[nb][2] = 0.0f;
+      s[nb][3] = 0.0f;
+    }
+#pragma unroll
+    for (int kd = 0; kd < kDBlocks; ++kd) {
+      const std::uint32_t a0 = q_a0[kd];
+      const std::uint32_t a1 = q_a1[kd];
+      const int k_off = kd * 8 + 2 * tid_g;
+#pragma unroll
+      for (int nb = 0; nb < kNBlocks; ++nb) {
+        const int r_kv = nb * 8 + gid;
+        const std::uint32_t b0 =
+            *reinterpret_cast<const std::uint32_t*>(sh_kv + r_kv * kLdm + k_off);
+        mma_m16n8k8_f32_f16(s[nb][0], s[nb][1], s[nb][2], s[nb][3], a0, a1, b0,
+                            s[nb][0], s[nb][1], s[nb][2], s[nb][3]);
+      }
+    }
+
+    // 4. 在线 Softmax（纯寄存器 4 线程 butterfly 归约）+ 打包 P 操作数
+    const bool need_mask = (kv_start + kBc - 1 > pos_base + q_start);
+    float m0_loc = -INFINITY;
+    float m1_loc = -INFINITY;
+#pragma unroll
+    for (int nb = 0; nb < kNBlocks; ++nb) {
+      if (need_mask) {
+        const long long col0 = kv_start + nb * 8 + 2 * tid_g;
+        const long long col1 = col0 + 1;
+        s[nb][0] = (col0 <= q_pos0) ? (s[nb][0] * scale) : -INFINITY;
+        s[nb][1] = (col1 <= q_pos0) ? (s[nb][1] * scale) : -INFINITY;
+        s[nb][2] = (col0 <= q_pos1) ? (s[nb][2] * scale) : -INFINITY;
+        s[nb][3] = (col1 <= q_pos1) ? (s[nb][3] * scale) : -INFINITY;
+      } else {
+        s[nb][0] *= scale;
+        s[nb][1] *= scale;
+        s[nb][2] *= scale;
+        s[nb][3] *= scale;
+      }
+      m0_loc = fmaxf(m0_loc, fmaxf(s[nb][0], s[nb][1]));
+      m1_loc = fmaxf(m1_loc, fmaxf(s[nb][2], s[nb][3]));
+    }
+    m0_loc = fmaxf(m0_loc, __shfl_xor_sync(0xffffffffu, m0_loc, 1));
+    m0_loc = fmaxf(m0_loc, __shfl_xor_sync(0xffffffffu, m0_loc, 2));
+    m1_loc = fmaxf(m1_loc, __shfl_xor_sync(0xffffffffu, m1_loc, 1));
+    m1_loc = fmaxf(m1_loc, __shfl_xor_sync(0xffffffffu, m1_loc, 2));
+
+    const float m0_new = fmaxf(m0, m0_loc);
+    const float m1_new = fmaxf(m1, m1_loc);
+    const float alpha0 = (m0 == -INFINITY) ? 0.0f : expf(m0 - m0_new);
+    const float alpha1 = (m1 == -INFINITY) ? 0.0f : expf(m1 - m1_new);
+
+    float l0_loc = 0.0f;
+    float l1_loc = 0.0f;
+    std::uint32_t p_a0[kNBlocks];
+    std::uint32_t p_a1[kNBlocks];
+#pragma unroll
+    for (int nb = 0; nb < kNBlocks; ++nb) {
+      const float p0 = (s[nb][0] == -INFINITY) ? 0.0f : expf(s[nb][0] - m0_new);
+      const float p1 = (s[nb][1] == -INFINITY) ? 0.0f : expf(s[nb][1] - m0_new);
+      const float p2 = (s[nb][2] == -INFINITY) ? 0.0f : expf(s[nb][2] - m1_new);
+      const float p3 = (s[nb][3] == -INFINITY) ? 0.0f : expf(s[nb][3] - m1_new);
+      l0_loc += p0 + p1;
+      l1_loc += p2 + p3;
+      p_a0[nb] = pack_h2_u32(__float2half(p0), __float2half(p1));
+      p_a1[nb] = pack_h2_u32(__float2half(p2), __float2half(p3));
+    }
+    l0_loc += __shfl_xor_sync(0xffffffffu, l0_loc, 1);
+    l0_loc += __shfl_xor_sync(0xffffffffu, l0_loc, 2);
+    l1_loc += __shfl_xor_sync(0xffffffffu, l1_loc, 1);
+    l1_loc += __shfl_xor_sync(0xffffffffu, l1_loc, 2);
+
+    l0 = l0 * alpha0 + l0_loc;
+    l1 = l1 * alpha1 + l1_loc;
+    m0 = m0_new;
+    m1 = m1_new;
+
+#pragma unroll
+    for (int nd = 0; nd < kDBlocks; ++nd) {
+      o[nd][0] *= alpha0;
+      o[nd][1] *= alpha0;
+      o[nd][2] *= alpha1;
+      o[nd][3] *= alpha1;
+    }
+
+    __syncthreads();
+
+    // 5. 协作加载 V tile [kBc, HD] 到 sh_kv (half)
+#pragma unroll
+    for (int idx = tid; idx < kTotalVec; idx += 128) {
+      const int r = idx / kVecPerRow;
+      const int c4 = idx - r * kVecPerRow;
+      const long long kv_pos = kv_start + r;
+      __half2* dst = reinterpret_cast<__half2*>(sh_kv + r * kLdm + c4 * 4);
+      if (kv_pos < max_kv) {
+        const float4 fv = *reinterpret_cast<const float4*>(vbase + kv_pos * kv_stride + c4 * 4);
+        dst[0] = __floats2half2_rn(fv.x, fv.y);
+        dst[1] = __floats2half2_rn(fv.z, fv.w);
+      } else {
+        dst[0] = __floats2half2_rn(0.0f, 0.0f);
+        dst[1] = __floats2half2_rn(0.0f, 0.0f);
+      }
+    }
+    __syncthreads();
+
+    // 6. Tensor Core 累加 O += P * V
+#pragma unroll
+    for (int nb = 0; nb < kNBlocks; ++nb) {
+      const std::uint32_t pa0 = p_a0[nb];
+      const std::uint32_t pa1 = p_a1[nb];
+      const int r0 = nb * 8 + 2 * tid_g;
+      const int r1 = r0 + 1;
+#pragma unroll
+      for (int nd = 0; nd < kDBlocks; ++nd) {
+        const int col = nd * 8 + gid;
+        const std::uint32_t b0 = pack_h2_u32(sh_kv[r0 * kLdm + col], sh_kv[r1 * kLdm + col]);
+        mma_m16n8k8_f32_f16(o[nd][0], o[nd][1], o[nd][2], o[nd][3], pa0, pa1, b0,
+                            o[nd][0], o[nd][1], o[nd][2], o[nd][3]);
+      }
+    }
+    __syncthreads();
+  }
+
+  // 7. 归一化 + Sigmoid Gate 写出
+  if (valid0) {
+    const float inv_l0 = 1.0f / l0;
+    const float* __restrict__ g0 = gates + row0 * gate_stride + h * HD;
+    float* __restrict__ y0 = ys + row0 * y_stride + h * HD;
+#pragma unroll
+    for (int nd = 0; nd < kDBlocks; ++nd) {
+      const int c = nd * 8 + 2 * tid_g;
+      y0[c] = (o[nd][0] * inv_l0) / (1.0f + expf(-g0[c]));
+      y0[c + 1] = (o[nd][1] * inv_l0) / (1.0f + expf(-g0[c + 1]));
+    }
+  }
+  if (valid1) {
+    const float inv_l1 = 1.0f / l1;
+    const float* __restrict__ g1 = gates + row1 * gate_stride + h * HD;
+    float* __restrict__ y1 = ys + row1 * y_stride + h * HD;
+#pragma unroll
+    for (int nd = 0; nd < kDBlocks; ++nd) {
+      const int c = nd * 8 + 2 * tid_g;
+      y1[c] = (o[nd][2] * inv_l1) / (1.0f + expf(-g1[c]));
+      y1[c + 1] = (o[nd][3] * inv_l1) / (1.0f + expf(-g1[c + 1]));
+    }
+  }
+}
+
+bool prefill_flash_attn_enabled() {
+  static const bool enabled = []() {
+    const char* v = std::getenv("PT10_PREFILL_FLASH_ATTN");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+  }();
+  return enabled;
+}
+
 }  // namespace
 
 void gpu_full_attn_batch_dense(const float* q_batch, std::int64_t q_stride, const float* keys,
@@ -312,10 +601,31 @@ void gpu_full_attn_batch_dense(const float* q_batch, std::int64_t q_stride, cons
   if (ntok > 0x7fffffffLL / n_heads) {
     throw Error(Error::Code::InvalidArgument, "gpu_full_attn_batch_dense: grid overflow");
   }
-  const dim3 grid((unsigned)(ntok * n_heads));
-  const dim3 block(kAttnThreads);
   cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
   const long long pos_base_ll = (long long)pos_base;
+  if (prefill_flash_attn_enabled() && ntok >= 64 && (head_dim == 128 || head_dim == 256) &&
+      (q_stride % 4 == 0) && (kv_stride % 4 == 0) &&
+      ((reinterpret_cast<std::uintptr_t>(q_batch) & 15u) == 0) &&
+      ((reinterpret_cast<std::uintptr_t>(keys) & 15u) == 0) &&
+      ((reinterpret_cast<std::uintptr_t>(values) & 15u) == 0)) {
+    const dim3 fgrid((unsigned)((ntok + 63) / 64), (unsigned)n_heads);
+    const dim3 fblock(128);
+    if (head_dim == 128) {
+      full_attn_flash_tc_kernel<128><<<fgrid, fblock, 0, s>>>(
+          q_batch, (long long)q_stride, keys, values, (long long)kv_stride, (long long)n_heads,
+          (long long)n_kv_heads, gates, (long long)gate_stride, ys, (long long)y_stride,
+          (long long)ntok, pos_base_ll);
+    } else {
+      full_attn_flash_tc_kernel<256><<<fgrid, fblock, 0, s>>>(
+          q_batch, (long long)q_stride, keys, values, (long long)kv_stride, (long long)n_heads,
+          (long long)n_kv_heads, gates, (long long)gate_stride, ys, (long long)y_stride,
+          (long long)ntok, pos_base_ll);
+    }
+    ck(cudaGetLastError(), "gpu_full_attn_batch_dense flash_tc launch");
+    return;
+  }
+  const dim3 grid((unsigned)(ntok * n_heads));
+  const dim3 block(kAttnThreads);
   if (head_dim <= 128) {
     if (head_dim == 128) {
       full_attn_batch_fast_kernel<1, true><<<grid, block, 0, s>>>(

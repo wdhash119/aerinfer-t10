@@ -96,6 +96,26 @@ int run_worker_loop(int ctrl_fd, WorkerOps& ops) {
         }
         break;
       }
+      case FrameType::kSelectSlot: {
+        StepPayload sp;
+        std::string perr;
+        if (!parse_step_payload(frame.payload, &sp, &perr)) {
+          return send_err(ctrl_fd, Error::Code::InvalidArgument,
+                          "bad SELECT_SLOT frame: " + perr);
+        }
+        try {
+          const std::uint32_t pos = ops.select_slot ? ops.select_slot(sp.start_pos) : last_pos;
+          last_pos = pos;
+          if (send_ok(ctrl_fd, pos, current_peak()) != 0) return 1;
+        } catch (const Error& e) {
+          return send_err(ctrl_fd, e.code(), e.what());
+        } catch (const std::exception& e) {
+          return send_err(ctrl_fd, Error::Code::Internal, e.what());
+        } catch (...) {
+          return send_err(ctrl_fd, Error::Code::Internal, "unknown worker error");
+        }
+        break;
+      }
       case FrameType::kShutdown: {
         (void)write_frame_fd(ctrl_fd, make_ok_frame(last_pos, current_peak()));
         return 0;
@@ -471,6 +491,18 @@ void TpWorkerGroup::send_mtp_step(const std::vector<int>& tokens, std::uint32_t 
       fail("tp: failed to send MTP_STEP to worker rank " + std::to_string(c.rank), err);
     }
   }
+}
+
+std::vector<std::uint32_t> TpWorkerGroup::select_slot_all(std::uint32_t slot_id) {
+  check_workers_alive("before SELECT_SLOT");
+  const Frame frame = make_select_slot_frame(slot_id);
+  for (auto& c : channels_) {
+    std::string err;
+    if (write_frame_fd(c.fd, frame, &err) != FrameIo::kOk) {
+      fail("tp: failed to send SELECT_SLOT to worker rank " + std::to_string(c.rank), err);
+    }
+  }
+  return wait_step_replies();
 }
 
 std::vector<std::uint32_t> TpWorkerGroup::wait_step_replies() {

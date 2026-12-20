@@ -45,6 +45,12 @@ class TpWeightProvider;
 
 namespace pt10::model {
 
+/// M20-3: 多请求 Continuous Batching 每卡常驻状态槽上限。
+constexpr int kMaxTpSlots = 8;
+
+/// M20-3: 切换当前进程的 TP 设备驻留状态槽（state/decode_graph/verify_graph/mtp_runtime/mtp_graph）。
+void gpu_tp_select_slot(int slot_id);
+
 /// TP 设备驻留整模型前向（gpu_forward_hc_tp 的实现，M4-1）。
 void gpu_forward_hc_tp_fast(const GpuModelGeom& g, const arch::Profile& p, const WeightTable& w,
                             const std::vector<int>& tokens, GpuModelState& st,

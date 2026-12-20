@@ -20,7 +20,9 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <mutex>
 
 #include "pt10/types.hpp"
@@ -626,6 +628,433 @@ __global__ void gdn_state_gen_kernel(const float* __restrict__ q, const float* _
   }
 }
 
+// ---- M20-2: GDN Chunkwise Parallel WY-Representation (C=32, HDK=128, HDV=128) ----
+// 将 1900 步串行递推拆为 60 块（每块 32 token）：
+//   Kernel 1 (gdn_chunk_wy_kernel): 跨所有 (chunk, hv) 完全并行（60×8=480 blocks），
+//     计算 M = tril(beta*Gamma*(K@K^T))、原地前代求逆 A = (I+M)^{-1}、WY 矩阵 W/U 及块内 QK。
+//   Kernel 2 (gdn_chunk_scan_kernel): 跨 (hv, dv_tile) 并行（8×8=64 blocks 满载 56 SM），
+//     每线程寄存器常驻 S[dv][16]，仅步进 n_chunks=60 次，全程 FP32 保持长上下文数值精度。
+struct GdnChunkCtx {
+  std::mutex mu;
+  int dev = -1;
+  float* d_w = nullptr;
+  std::size_t w_cap = 0;
+  float* d_u = nullptr;
+  std::size_t u_cap = 0;
+  float* d_qk = nullptr;
+  std::size_t qk_cap = 0;
+  float* d_g = nullptr;
+  std::size_t g_cap = 0;
+
+  void ensure_dev(int d) {
+    if (dev != d) {
+      if (d_w) cudaFree(d_w);
+      if (d_u) cudaFree(d_u);
+      if (d_qk) cudaFree(d_qk);
+      if (d_g) cudaFree(d_g);
+      d_w = d_u = d_qk = d_g = nullptr;
+      w_cap = u_cap = qk_cap = g_cap = 0;
+      dev = d;
+    }
+  }
+
+  static float* ensure_f32(float*& ptr, std::size_t& cap, std::size_t need, const char* tag) {
+    if (need > cap) {
+      if (ptr) cudaFree(ptr);
+      ptr = nullptr;
+      cap = 0;
+      ck(cudaMalloc(&ptr, need * sizeof(float)), tag);
+      cap = need;
+    }
+    return ptr;
+  }
+
+  ~GdnChunkCtx() {
+    if (d_w) cudaFree(d_w);
+    if (d_u) cudaFree(d_u);
+    if (d_qk) cudaFree(d_qk);
+    if (d_g) cudaFree(d_g);
+  }
+};
+
+GdnChunkCtx& gdn_chunk_ctx() {
+  thread_local GdnChunkCtx ctx;
+  return ctx;
+}
+
+bool prefill_gdn_chunk_enabled() {
+  static const bool enabled = []() {
+    const char* v = std::getenv("PT10_PREFILL_GDN_CHUNK");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+  }();
+  return enabled;
+}
+
+__global__ __launch_bounds__(128) void gdn_chunk_wy_kernel(
+    const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
+    long long v_offset, long long q_stride, long long k_stride, long long v_stride,
+    long long k_heads, const float* __restrict__ alpha, const float* __restrict__ beta,
+    long long v_heads, long long ntok, long long n_chunks, int tiled_v,
+    float* __restrict__ d_w, float* __restrict__ d_u, float* __restrict__ d_qk,
+    float* __restrict__ d_g) {
+  constexpr int kC = 32;
+  constexpr int kD = 128;
+  __shared__ __align__(16) float sh_k[kC][kD];
+  __shared__ __align__(16) float sh_qv[kC][kD];
+  __shared__ __align__(16) float sh_a[kC][kC];
+  __shared__ float sh_g[kC];
+  __shared__ float sh_beta[kC];
+
+  const long long c = (long long)blockIdx.x;
+  const long long hv = (long long)blockIdx.y;
+  const int tid = (int)threadIdx.x;
+  const long long t0 = c * kC;
+  const int L = (t0 + kC <= ntok) ? kC : (int)(ntok - t0);
+  const long long hk = tiled_v ? (hv % k_heads) : (hv / (v_heads / k_heads));
+
+  // 1. 加载 K 和 Q 到 shared memory，同时加载 alpha/beta
+  for (int i = 0; i < L; ++i) {
+    sh_k[i][tid] = k[(t0 + i) * k_stride + hk * kD + tid];
+    sh_qv[i][tid] = q[(t0 + i) * q_stride + hk * kD + tid];
+  }
+  if (tid < L) {
+    const float a = alpha[(t0 + tid) * v_heads + hv];
+    sh_g[tid] = logf(fmaxf(a, 1e-30f));
+    sh_beta[tid] = beta[(t0 + tid) * v_heads + hv];
+  }
+  __syncthreads();
+
+  // 2. 块内累计对数衰减 G[i] = sum_{m=0..i} log(alpha[m])
+  if (tid == 0) {
+    float acc = 0.0f;
+    for (int i = 0; i < L; ++i) {
+      acc += sh_g[i];
+      sh_g[i] = acc;
+    }
+  }
+  __syncthreads();
+  if (tid < L) {
+    d_g[hv * ntok + t0 + tid] = sh_g[tid];
+  }
+
+  // 3. 并行计算严格下三角 M[i][j] 与因果 QK[i][j]（1024 对 / 128 线程 = 8 对/线程）
+  float* __restrict__ qk_out = d_qk + (hv * n_chunks + c) * (kC * kC);
+#pragma unroll
+  for (int idx = tid; idx < kC * kC; idx += 128) {
+    const int i = idx >> 5;
+    const int j = idx & 31;
+    if (i < L && j <= i) {
+      const float decay = expf(sh_g[i] - sh_g[j]);
+      float qk_dot = 0.0f;
+      float kk_dot = 0.0f;
+      const float4* __restrict__ qi4 = reinterpret_cast<const float4*>(sh_qv[i]);
+      const float4* __restrict__ ki4 = reinterpret_cast<const float4*>(sh_k[i]);
+      const float4* __restrict__ kj4 = reinterpret_cast<const float4*>(sh_k[j]);
+#pragma unroll
+      for (int d4 = 0; d4 < kD / 4; ++d4) {
+        const float4 qv4 = qi4[d4];
+        const float4 kvj = kj4[d4];
+        qk_dot = __fmaf_rn(qv4.x, kvj.x, qk_dot);
+        qk_dot = __fmaf_rn(qv4.y, kvj.y, qk_dot);
+        qk_dot = __fmaf_rn(qv4.z, kvj.z, qk_dot);
+        qk_dot = __fmaf_rn(qv4.w, kvj.w, qk_dot);
+        if (i > j) {
+          const float4 kvi = ki4[d4];
+          kk_dot = __fmaf_rn(kvi.x, kvj.x, kk_dot);
+          kk_dot = __fmaf_rn(kvi.y, kvj.y, kk_dot);
+          kk_dot = __fmaf_rn(kvi.z, kvj.z, kk_dot);
+          kk_dot = __fmaf_rn(kvi.w, kvj.w, kk_dot);
+        }
+      }
+      qk_out[idx] = decay * qk_dot;
+      sh_a[i][j] = (i > j) ? (sh_beta[i] * decay * kk_dot) : 0.0f;
+    } else {
+      qk_out[idx] = 0.0f;
+      sh_a[i][j] = 0.0f;
+    }
+  }
+  __syncthreads();
+
+  // 4. 单 warp 原地前代求逆 A = (I + M)^{-1}
+  if (tid < 32) {
+    if (tid < L) sh_a[tid][tid] = 1.0f;
+    __syncwarp();
+    for (int i = 1; i < L; ++i) {
+      float sum = 0.0f;
+      if (tid < i) {
+        for (int m = tid; m < i; ++m) {
+          sum = __fmaf_rn(sh_a[i][m], sh_a[m][tid], sum);
+        }
+      }
+      __syncwarp();
+      if (tid < i) sh_a[i][tid] = -sum;
+      __syncwarp();
+    }
+  }
+  __syncthreads();
+
+  // 5. 计算 W = A @ (beta * exp(G) * K) 与 U = A @ (beta * V)（每线程负责 1 列 d = tid）
+  for (int m = 0; m < L; ++m) {
+    sh_k[m][tid] *= sh_beta[m] * expf(sh_g[m]);
+    sh_qv[m][tid] = v[(t0 + m) * v_stride + v_offset + hv * kD + tid] * sh_beta[m];
+  }
+  for (int i = 0; i < L; ++i) {
+    float w_val = 0.0f;
+    float u_val = 0.0f;
+    for (int m = 0; m <= i; ++m) {
+      const float aim = sh_a[i][m];
+      w_val = __fmaf_rn(aim, sh_k[m][tid], w_val);
+      u_val = __fmaf_rn(aim, sh_qv[m][tid], u_val);
+    }
+    d_w[(hv * ntok + t0 + i) * kD + tid] = w_val;
+    d_u[(hv * ntok + t0 + i) * kD + tid] = u_val;
+  }
+}
+
+__device__ __forceinline__ std::uint32_t gdn_pack_h2(__half lo, __half hi) {
+  __half2 h2 = __halves2half2(lo, hi);
+  return *reinterpret_cast<const std::uint32_t*>(&h2);
+}
+
+__device__ __forceinline__ void gdn_mma_m16n8k8(
+    float& d0, float& d1, float& d2, float& d3, std::uint32_t a0, std::uint32_t a1,
+    std::uint32_t b0, float c0, float c1, float c2, float c3) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+  asm volatile(
+      "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+      "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+      : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+      : "r"(a0), "r"(a1), "r"(b0), "f"(c0), "f"(c1), "f"(c2), "f"(c3));
+#else
+  (void)a0;
+  (void)a1;
+  (void)b0;
+  d0 = c0;
+  d1 = c1;
+  d2 = c2;
+  d3 = c3;
+#endif
+}
+
+__global__ __launch_bounds__(128) void gdn_chunk_scan_kernel(
+    const float* __restrict__ q, const float* __restrict__ k, long long q_stride,
+    long long k_stride, long long k_heads, const float* __restrict__ d_w,
+    const float* __restrict__ d_u, const float* __restrict__ d_qk,
+    const float* __restrict__ d_g, float* __restrict__ ssm, long long v_heads,
+    long long ntok, long long n_chunks, int tiled_v, float* __restrict__ out,
+    long long out_stride) {
+  constexpr int kC = 32;
+  constexpr int kD = 128;
+  constexpr int kMatLdm = kD + 8;  // 136 (half)
+  constexpr int kQkLdm = kC + 8;   // 40 (half)
+  __shared__ __align__(16) __half sh_mat[kC * kMatLdm];
+  __shared__ __align__(16) __half sh_qk[kC * kQkLdm];
+  __shared__ __align__(16) __half sh_delta[kC][16];
+  __shared__ __align__(16) float sh_red[4][16][kC];
+  __shared__ float sh_g[kC];
+
+  const long long hv = (long long)blockIdx.x;
+  const int dv_tile = (int)blockIdx.y;  // 0..7
+  const int tid = (int)threadIdx.x;     // 0..127
+  const int warp = tid >> 5;            // 0..3 (每 warp 负责 32 维 dk)
+  const int lane = tid & 31;
+  const int gid = lane >> 2;            // 0..7
+  const int tid_g = lane & 3;           // 0..3
+  const long long hk = tiled_v ? (hv % k_heads) : (hv / (v_heads / k_heads));
+
+  // 加载 S[dv_tile*16 .. +15][warp*32 .. +31] 到 FP32 寄存器 (m16n8 布局: 4 个 16×8 块)
+  const int dv0 = dv_tile * 16 + gid;
+  const int dv1 = dv0 + 8;
+  float* __restrict__ s_ptr0 = ssm + hv * (kD * kD) + dv0 * kD + warp * 32;
+  float* __restrict__ s_ptr1 = ssm + hv * (kD * kD) + dv1 * kD + warp * 32;
+  float s_reg[4][4];
+#pragma unroll
+  for (int nk = 0; nk < 4; ++nk) {
+    const int c = nk * 8 + 2 * tid_g;
+    const float2 f0 = *reinterpret_cast<const float2*>(s_ptr0 + c);
+    const float2 f1 = *reinterpret_cast<const float2*>(s_ptr1 + c);
+    s_reg[nk][0] = f0.x;
+    s_reg[nk][1] = f0.y;
+    s_reg[nk][2] = f1.x;
+    s_reg[nk][3] = f1.y;
+  }
+
+  for (long long c = 0; c < n_chunks; ++c) {
+    const long long t0 = c * kC;
+    const int L = (t0 + kC <= ntok) ? kC : (int)(ntok - t0);
+
+    // 1. 加载 G[0..L-1] 与 W[0..L-1][0..127] (转 half 进 sh_mat)
+    if (tid < L) sh_g[tid] = d_g[hv * ntok + t0 + tid];
+    for (int i = 0; i < kC; ++i) {
+      sh_mat[i * kMatLdm + tid] =
+          (i < L) ? __float2half(d_w[(hv * ntok + t0 + i) * kD + tid]) : __float2half(0.0f);
+    }
+    __syncthreads();
+
+    // 2. Tensor Core: WS[16, 32] = S[16, 32] @ W^T[32, 32] (每 warp 累加其 32 维 dk)
+    float ws[4][4];
+#pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+      ws[ni][0] = ws[ni][1] = ws[ni][2] = ws[ni][3] = 0.0f;
+    }
+#pragma unroll
+    for (int nk = 0; nk < 4; ++nk) {
+      const std::uint32_t a0 = gdn_pack_h2(__float2half(s_reg[nk][0]), __float2half(s_reg[nk][1]));
+      const std::uint32_t a1 = gdn_pack_h2(__float2half(s_reg[nk][2]), __float2half(s_reg[nk][3]));
+      const int k_off = warp * 32 + nk * 8 + 2 * tid_g;
+#pragma unroll
+      for (int ni = 0; ni < 4; ++ni) {
+        const int r_i = ni * 8 + gid;
+        const std::uint32_t b0 =
+            *reinterpret_cast<const std::uint32_t*>(sh_mat + r_i * kMatLdm + k_off);
+        gdn_mma_m16n8k8(ws[ni][0], ws[ni][1], ws[ni][2], ws[ni][3], a0, a1, b0,
+                        ws[ni][0], ws[ni][1], ws[ni][2], ws[ni][3]);
+      }
+    }
+#pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+      const int col = ni * 8 + 2 * tid_g;
+      sh_red[warp][gid][col] = ws[ni][0];
+      sh_red[warp][gid][col + 1] = ws[ni][1];
+      sh_red[warp][gid + 8][col] = ws[ni][2];
+      sh_red[warp][gid + 8][col + 1] = ws[ni][3];
+    }
+    __syncthreads();
+
+    // 规约 4 warp → sh_delta[i][dv_loc] = half(U[i][dv] - sum_w sh_red[w][dv_loc][i])
+    for (int idx = tid; idx < 16 * kC; idx += 128) {
+      const int dl = idx >> 5;
+      const int i = idx & 31;
+      if (i < L) {
+        const float sum = sh_red[0][dl][i] + sh_red[1][dl][i] +
+                          sh_red[2][dl][i] + sh_red[3][dl][i];
+        const float u_val = d_u[(hv * ntok + t0 + i) * kD + dv_tile * 16 + dl];
+        sh_delta[i][dl] = __float2half(u_val - sum);
+      } else {
+        sh_delta[i][dl] = __float2half(0.0f);
+      }
+    }
+
+    // 3. 加载 Q_scaled[i] = exp(G[i]) * Q[i] 到 sh_mat 及 QK[c] 到 sh_qk
+    const float* __restrict__ qk_src = d_qk + (hv * n_chunks + c) * (kC * kC);
+#pragma unroll
+    for (int idx = tid; idx < kC * kC; idx += 128) {
+      sh_qk[(idx >> 5) * kQkLdm + (idx & 31)] = __float2half(qk_src[idx]);
+    }
+    for (int i = 0; i < kC; ++i) {
+      if (i < L) {
+        const float gi = expf(sh_g[i]);
+        sh_mat[i * kMatLdm + tid] = __float2half(q[(t0 + i) * q_stride + hk * kD + tid] * gi);
+      } else {
+        sh_mat[i * kMatLdm + tid] = __float2half(0.0f);
+      }
+    }
+    __syncthreads();
+
+    // 4. Tensor Core: O[16, 32] = S @ Q_scaled^T + Delta^T @ QK^T（块内项按 warp 分摊 K=8）
+    float o_acc[4][4];
+#pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+      o_acc[ni][0] = o_acc[ni][1] = o_acc[ni][2] = o_acc[ni][3] = 0.0f;
+    }
+#pragma unroll
+    for (int nk = 0; nk < 4; ++nk) {
+      const std::uint32_t a0 = gdn_pack_h2(__float2half(s_reg[nk][0]), __float2half(s_reg[nk][1]));
+      const std::uint32_t a1 = gdn_pack_h2(__float2half(s_reg[nk][2]), __float2half(s_reg[nk][3]));
+      const int k_off = warp * 32 + nk * 8 + 2 * tid_g;
+#pragma unroll
+      for (int ni = 0; ni < 4; ++ni) {
+        const int r_i = ni * 8 + gid;
+        const std::uint32_t b0 =
+            *reinterpret_cast<const std::uint32_t*>(sh_mat + r_i * kMatLdm + k_off);
+        gdn_mma_m16n8k8(o_acc[ni][0], o_acc[ni][1], o_acc[ni][2], o_acc[ni][3], a0, a1, b0,
+                        o_acc[ni][0], o_acc[ni][1], o_acc[ni][2], o_acc[ni][3]);
+      }
+    }
+    // 块内项: Delta^T[16, 8] (j = warp*8 .. +7) @ QK^T[8, 32]
+    {
+      const int j0 = warp * 8 + 2 * tid_g;
+      const int j1 = j0 + 1;
+      const std::uint32_t da0 = gdn_pack_h2(sh_delta[j0][gid], sh_delta[j1][gid]);
+      const std::uint32_t da1 = gdn_pack_h2(sh_delta[j0][gid + 8], sh_delta[j1][gid + 8]);
+#pragma unroll
+      for (int ni = 0; ni < 4; ++ni) {
+        const int r_i = ni * 8 + gid;
+        const std::uint32_t qb0 =
+            *reinterpret_cast<const std::uint32_t*>(sh_qk + r_i * kQkLdm + j0);
+        gdn_mma_m16n8k8(o_acc[ni][0], o_acc[ni][1], o_acc[ni][2], o_acc[ni][3], da0, da1, qb0,
+                        o_acc[ni][0], o_acc[ni][1], o_acc[ni][2], o_acc[ni][3]);
+      }
+    }
+#pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+      const int col = ni * 8 + 2 * tid_g;
+      sh_red[warp][gid][col] = o_acc[ni][0];
+      sh_red[warp][gid][col + 1] = o_acc[ni][1];
+      sh_red[warp][gid + 8][col] = o_acc[ni][2];
+      sh_red[warp][gid + 8][col + 1] = o_acc[ni][3];
+    }
+    __syncthreads();
+
+    // 写出 O[i][dv]
+    for (int idx = tid; idx < 16 * kC; idx += 128) {
+      const int dl = idx >> 5;
+      const int i = idx & 31;
+      if (i < L) {
+        const float sum = sh_red[0][dl][i] + sh_red[1][dl][i] +
+                          sh_red[2][dl][i] + sh_red[3][dl][i];
+        out[(t0 + i) * out_stride + hv * kD + dv_tile * 16 + dl] = sum;
+      }
+    }
+
+    // 5. 加载 K_scaled[i] = exp(G[L-1] - G[i]) * K[i] 到 sh_mat
+    const float g_last = sh_g[L - 1];
+    for (int i = 0; i < kC; ++i) {
+      if (i < L) {
+        const float sc = expf(g_last - sh_g[i]);
+        sh_mat[i * kMatLdm + tid] = __float2half(k[(t0 + i) * k_stride + hk * kD + tid] * sc);
+      } else {
+        sh_mat[i * kMatLdm + tid] = __float2half(0.0f);
+      }
+    }
+    __syncthreads();
+
+    // 6. Tensor Core 块尾状态更新: S = exp(G[L-1]) * S + Delta^T[16, 32] @ K_scaled[32, 32]
+    const float decay_last = expf(g_last);
+#pragma unroll
+    for (int nk = 0; nk < 4; ++nk) {
+      s_reg[nk][0] *= decay_last;
+      s_reg[nk][1] *= decay_last;
+      s_reg[nk][2] *= decay_last;
+      s_reg[nk][3] *= decay_last;
+    }
+#pragma unroll
+    for (int kc = 0; kc < 4; ++kc) {
+      const int i0 = kc * 8 + 2 * tid_g;
+      const int i1 = i0 + 1;
+      const std::uint32_t da0 = gdn_pack_h2(sh_delta[i0][gid], sh_delta[i1][gid]);
+      const std::uint32_t da1 = gdn_pack_h2(sh_delta[i0][gid + 8], sh_delta[i1][gid + 8]);
+#pragma unroll
+      for (int nk = 0; nk < 4; ++nk) {
+        const int col = warp * 32 + nk * 8 + gid;
+        const std::uint32_t kb0 =
+            gdn_pack_h2(sh_mat[i0 * kMatLdm + col], sh_mat[i1 * kMatLdm + col]);
+        gdn_mma_m16n8k8(s_reg[nk][0], s_reg[nk][1], s_reg[nk][2], s_reg[nk][3], da0, da1, kb0,
+                        s_reg[nk][0], s_reg[nk][1], s_reg[nk][2], s_reg[nk][3]);
+      }
+    }
+    __syncthreads();
+  }
+
+  // 写回最终 S
+#pragma unroll
+  for (int nk = 0; nk < 4; ++nk) {
+    const int c = nk * 8 + 2 * tid_g;
+    *reinterpret_cast<float2*>(s_ptr0 + c) = make_float2(s_reg[nk][0], s_reg[nk][1]);
+    *reinterpret_cast<float2*>(s_ptr1 + c) = make_float2(s_reg[nk][2], s_reg[nk][3]);
+  }
+}
+
 __global__ void gdn_out_norm_batch_kernel(const float* __restrict__ v_out, long long v_stride,
                                           const float* __restrict__ z, long long z_offset,
                                           long long z_stride, const float* __restrict__ ssm_norm,
@@ -931,6 +1360,41 @@ void gdn_state_step_batch(const float* q, const float* k, const float* v, long l
   cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
   const char* ae = std::getenv("PT10_QWEN4_GGUF_ALIGN");
   const int tiled_v = (ae != nullptr && ae[0] != '\0' && ae[0] != '0') ? 1 : 0;
+  if (prefill_gdn_chunk_enabled() && hd_k == 128 && hd_v == 128 && ntok >= 64) {
+    const long long n_chunks = (ntok + 31) / 32;
+    int cur_dev = 0;
+    ck(cudaGetDevice(&cur_dev), "gdn_state_step_batch getDevice");
+    auto& ctx = gdn_chunk_ctx();
+    float* d_w = nullptr;
+    float* d_u = nullptr;
+    float* d_qk = nullptr;
+    float* d_g = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(ctx.mu);
+      ctx.ensure_dev(cur_dev);
+      const std::size_t n_wu =
+          static_cast<std::size_t>(v_heads) * static_cast<std::size_t>(ntok) * 128u;
+      const std::size_t n_qk =
+          static_cast<std::size_t>(v_heads) * static_cast<std::size_t>(n_chunks) * 1024u;
+      const std::size_t n_g =
+          static_cast<std::size_t>(v_heads) * static_cast<std::size_t>(ntok);
+      d_w = GdnChunkCtx::ensure_f32(ctx.d_w, ctx.w_cap, n_wu, "gdn_chunk d_w malloc");
+      d_u = GdnChunkCtx::ensure_f32(ctx.d_u, ctx.u_cap, n_wu, "gdn_chunk d_u malloc");
+      d_qk = GdnChunkCtx::ensure_f32(ctx.d_qk, ctx.qk_cap, n_qk, "gdn_chunk d_qk malloc");
+      d_g = GdnChunkCtx::ensure_f32(ctx.d_g, ctx.g_cap, n_g, "gdn_chunk d_g malloc");
+    }
+    const dim3 wy_grid((unsigned)n_chunks, (unsigned)v_heads);
+    gdn_chunk_wy_kernel<<<wy_grid, 128, 0, s>>>(q, k, v, v_offset, q_stride, k_stride, v_stride,
+                                                k_heads, alpha, beta, v_heads, ntok, n_chunks,
+                                                tiled_v, d_w, d_u, d_qk, d_g);
+    ck(cudaGetLastError(), "gdn_chunk_wy_kernel launch");
+    const dim3 scan_grid((unsigned)v_heads, 8u);
+    gdn_chunk_scan_kernel<<<scan_grid, 128, 0, s>>>(q, k, q_stride, k_stride, k_heads, d_w, d_u,
+                                                    d_qk, d_g, ssm, v_heads, ntok, n_chunks,
+                                                    tiled_v, out, out_stride);
+    ck(cudaGetLastError(), "gdn_chunk_scan_kernel launch");
+    return;
+  }
   const dim3 grid((unsigned)v_heads);
   const dim3 block((unsigned)hd_v);
   switch (hd_k) {

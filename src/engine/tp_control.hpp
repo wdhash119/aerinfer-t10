@@ -30,6 +30,8 @@ struct WorkerOps {
   std::function<std::uint32_t(std::uint32_t start_pos, const std::vector<int>& tokens)> mtp_prefill;
   /// M16：MTP 校验 + 回滚 + 下轮草稿，返回回滚提交后的 position。
   std::function<std::uint32_t(std::uint32_t start_pos, const std::vector<int>& tokens)> mtp_step;
+  /// M20-3：切换多请求连续批处理状态槽，返回该槽当前 position。
+  std::function<std::uint32_t(std::uint32_t slot_id)> select_slot;
   /// 可选：返回 worker 本地设备自上次 reset 以来的显存采样峰值（字节）；空/抛错时上报 0。
   std::function<std::uint64_t()> peak_device_bytes;
 };
@@ -72,6 +74,9 @@ class TpWorkerGroup {
   /// M16：发送 MTP_PREFILL / MTP_STEP 帧（用 wait_step_replies 收 OK）。
   void send_mtp_prefill(const std::vector<int>& tokens, std::uint32_t start_pos);
   void send_mtp_step(const std::vector<int>& tokens, std::uint32_t start_pos);
+
+  /// M20-3：广播 SELECT_SLOT 并等全部 OK。
+  std::vector<std::uint32_t> select_slot_all(std::uint32_t slot_id);
 
   /// 收集 STEP 的 OK 回复；失败终止组并抛 Error{Parallel}。
   std::vector<std::uint32_t> wait_step_replies();

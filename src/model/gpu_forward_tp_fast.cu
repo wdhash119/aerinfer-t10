@@ -1284,9 +1284,16 @@ struct TpStateCache {
   std::uint64_t alloc_gen = 0;
 };
 
+inline int& active_tp_slot_ref() {
+  static int slot = 0;
+  return slot;
+}
+
 inline TpStateCache& tp_state_cache() {
-  static TpStateCache* c = new TpStateCache();
-  return *c;
+  static TpStateCache* slots[kMaxTpSlots] = {};
+  const int s = active_tp_slot_ref();
+  if (slots[s] == nullptr) slots[s] = new TpStateCache();
+  return *slots[s];
 }
 
 inline void tp_state_cache_free_buffers(TpStateCache& c, int cur_dev) {
@@ -1798,8 +1805,10 @@ struct TpDecodeGraphCache {
 };
 
 inline TpDecodeGraphCache& tp_decode_graph_cache() {
-  static TpDecodeGraphCache* c = new TpDecodeGraphCache();
-  return *c;
+  static TpDecodeGraphCache* slots[kMaxTpSlots] = {};
+  const int s = active_tp_slot_ref();
+  if (slots[s] == nullptr) slots[s] = new TpDecodeGraphCache();
+  return *slots[s];
 }
 
 // ---------------------------------------------------------------------------
@@ -1909,8 +1918,10 @@ struct TpVerifyGraphCache {
 };
 
 inline TpVerifyGraphCache& tp_verify_graph_cache() {
-  static TpVerifyGraphCache* c = new TpVerifyGraphCache();
-  return *c;
+  static TpVerifyGraphCache* slots[kMaxTpSlots] = {};
+  const int s = active_tp_slot_ref();
+  if (slots[s] == nullptr) slots[s] = new TpVerifyGraphCache();
+  return *slots[s];
 }
 
 // ---------------------------------------------------------------------------
@@ -2120,8 +2131,10 @@ struct TpMtpRuntime {
 };
 
 inline TpMtpRuntime& tp_mtp_runtime() {
-  static TpMtpRuntime* r = new TpMtpRuntime();
-  return *r;
+  static TpMtpRuntime* slots[kMaxTpSlots] = {};
+  const int s = active_tp_slot_ref();
+  if (slots[s] == nullptr) slots[s] = new TpMtpRuntime();
+  return *slots[s];
 }
 
 // M18-4：Draft blk.40 CUDA Graph 缓存（同时缓存 kv_exec 与 full_exec，消除每轮 eh_proj +
@@ -2234,8 +2247,10 @@ struct TpMtpGraphCache {
 };
 
 inline TpMtpGraphCache& tp_mtp_graph_cache() {
-  static TpMtpGraphCache* c = new TpMtpGraphCache();
-  return *c;
+  static TpMtpGraphCache* slots[kMaxTpSlots] = {};
+  const int s = active_tp_slot_ref();
+  if (slots[s] == nullptr) slots[s] = new TpMtpGraphCache();
+  return *slots[s];
 }
 
 struct RawExps {
@@ -8909,6 +8924,14 @@ void gpu_mtp_step_tp(const GpuModelGeom& g, const arch::Profile& p, const Weight
     cudaStreamSynchronize(0);
     throw;
   }
+}
+
+void gpu_tp_select_slot(int slot_id) {
+  if (slot_id < 0 || slot_id >= kMaxTpSlots) {
+    throw Error(Error::Code::InvalidArgument, "gpu_tp_select_slot: slot_id out of range",
+                std::to_string(slot_id));
+  }
+  active_tp_slot_ref() = slot_id;
 }
 
 }  // namespace pt10::model
