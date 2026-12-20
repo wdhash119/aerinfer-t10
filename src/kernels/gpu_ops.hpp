@@ -64,6 +64,11 @@ void gpu_rope_partial_neox(float* q, float* k, std::int64_t q_rows, std::int64_t
                            std::int64_t head_dim, std::int64_t rotary_dim, float theta,
                            std::int64_t position, void* stream = nullptr);
 
+/// M15: 设备端位置指针版 partial RoPE（*d_pos 为当前 token 绝对位置），供 CUDA Graph 回放。
+void gpu_rope_partial_neox_dpos(float* q, float* k, std::int64_t q_rows, std::int64_t k_rows,
+                                std::int64_t head_dim, std::int64_t rotary_dim, float theta,
+                                const std::int32_t* d_pos, void* stream = nullptr);
+
 // ---------------------------------------------------------------------------
 // 逐层算子
 // ---------------------------------------------------------------------------
@@ -122,6 +127,14 @@ void gpu_full_attn(const float* q, const float* keys, const float* values, std::
                    float* out, const float* gate, float* y, const unsigned char* pos_mask = nullptr,
                    void* stream = nullptr);
 
+/// M15: 设备端位置指针版 FullAttention（n_pos = *d_pos + 1），供 CUDA Graph 回放；
+/// use_fast 控制是否走 fast_kernel（与 gpu_full_attn 的 n_pos>8 条件逐位一致）。
+void gpu_full_attn_dpos(const float* q, const float* keys, const float* values,
+                        const std::int32_t* d_pos, std::int64_t n_heads, std::int64_t n_kv_heads,
+                        std::int64_t head_dim, float* out, const float* gate, float* y,
+                        const unsigned char* pos_mask = nullptr, bool use_fast = true,
+                        void* stream = nullptr);
+
 /// MoE 路由：router_logits[n_experts] -> top-k (expert, weight)（按权重降序、同权按
 /// expert 升序），softmax 或 sigmoid 打分，可选 group 约束与 renormalize。
 /// 结果写入 sel_expert[k] / sel_weight[k]。
@@ -150,6 +163,17 @@ void gpu_qsa_select_blocks(const float* q_heads, const float* k_cache, std::int6
 /// compress <= 0、n_pos < 0、n_blocks < 0、必要指针为空抛 Error{InvalidArgument}。
 void gpu_qsa_expand_mask(const int* picked, std::int64_t n_blocks, std::int64_t compress,
                          std::int64_t n_pos, unsigned char* mask_out, void* stream = nullptr);
+
+/// M15: 设备端位置指针版 QSA block 选择与 mask 展开（pos=*d_pos, n_pos=pos+1），供 CUDA Graph 回放。
+void gpu_qsa_select_blocks_dpos(const float* q_heads, const float* k_cache,
+                                const std::int32_t* d_pos, std::int64_t max_blocks,
+                                std::int64_t index_heads, std::int64_t index_dim,
+                                std::int64_t compress_ratio, std::int64_t block_budget,
+                                float* scores, int* picked, std::int64_t* out_count,
+                                void* stream = nullptr);
+void gpu_qsa_expand_mask_dpos(const int* picked, std::int64_t compress, const std::int32_t* d_pos,
+                              std::int64_t max_pos, unsigned char* mask_out,
+                              void* stream = nullptr);
 
 /// HC 读（hyper-connection read）：残差流 xs [streams, hidden] -> xn [streams, hidden]。
 /// xn = xs / rms * (offset + norm)；lo = silu(down·xn / n)；gate = sigmoid(up·lo)；

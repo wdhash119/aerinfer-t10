@@ -138,7 +138,7 @@ __global__ void rope_kernel(float* __restrict__ q, float* __restrict__ k, long l
                             long long k_rows, long long head_dim, long long rotary_dim, float theta,
                             long long position) {
   const long long total = q_rows + k_rows;
-  const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  const long long idx = (long long)blockIdx.x;
   if (idx >= total) return;
   float* head;
   if (idx < q_rows) {
@@ -148,8 +148,36 @@ __global__ void rope_kernel(float* __restrict__ q, float* __restrict__ k, long l
   }
   const long long half = rotary_dim / 2;
   if (rotary_dim < 2 || rotary_dim > head_dim) return;
-  // 每个线程处理自己那个 head 的所有旋转对（j 在 [0, half)）。
-  for (long long j = 0; j < half; ++j) {
+  // M15-3：每 block 处理一个 head，线程并行处理旋转对 j（各 j 独立，100% 逐位一致）。
+  for (long long j = (long long)threadIdx.x; j < half; j += (long long)blockDim.x) {
+    const float exponent = 2.0f * (float)j / (float)(half * 2);
+    const float inv_freq = 1.0f / powf(theta, exponent);
+    const float angle = (float)position * inv_freq;
+    const float c = cosf(angle);
+    const float s = sinf(angle);
+    const float a = head[j];
+    const float b = head[j + half];
+    head[j] = a * c - b * s;
+    head[j + half] = b * c + a * s;
+  }
+}
+
+__global__ void rope_dpos_kernel(float* __restrict__ q, float* __restrict__ k, long long q_rows,
+                                 long long k_rows, long long head_dim, long long rotary_dim,
+                                 float theta, const std::int32_t* __restrict__ d_pos) {
+  const long long total = q_rows + k_rows;
+  const long long idx = (long long)blockIdx.x;
+  if (idx >= total) return;
+  float* head;
+  if (idx < q_rows) {
+    head = q + idx * head_dim;
+  } else {
+    head = k + (idx - q_rows) * head_dim;
+  }
+  const long long half = rotary_dim / 2;
+  if (rotary_dim < 2 || rotary_dim > head_dim) return;
+  const long long position = static_cast<long long>(*d_pos);
+  for (long long j = (long long)threadIdx.x; j < half; j += (long long)blockDim.x) {
     const float exponent = 2.0f * (float)j / (float)(half * 2);
     const float inv_freq = 1.0f / powf(theta, exponent);
     const float angle = (float)position * inv_freq;
@@ -272,6 +300,66 @@ __global__ void gdn_state_grouped_kernel(const float* __restrict__ q, const floa
   out[hv * hd_v + dv] = o;
 }
 
+// M15-3：GDN grouped warp-per-row 高带宽版本（hd_k % 32 == 0 && hd_k <= 256）。
+// 每 block 4 个 warp（128 线程），每个 warp 负责一个 (hv, dv) 行；lane 0..31 合并读取
+// S[dv*hd_k + dk] 并常驻寄存器（单次读、单次写回），grid=(v_heads, ceil(hd_v/4)) 满载 SM。
+__global__ void gdn_state_grouped_warp_kernel(const float* __restrict__ q,
+                                              const float* __restrict__ k,
+                                              const float* __restrict__ v,
+                                              const float* __restrict__ alpha,
+                                              const float* __restrict__ beta,
+                                              float* __restrict__ ssm, long long v_heads,
+                                              long long k_heads, long long hd_v, long long hd_k,
+                                              float* __restrict__ out) {
+  const long long hv = (long long)blockIdx.x;
+  const long long warp_id = (long long)(threadIdx.x >> 5);
+  const long long lane = (long long)(threadIdx.x & 31);
+  const long long dv = (long long)blockIdx.y * 4 + warp_id;
+  if (hv >= v_heads || dv >= hd_v) return;
+
+  const long long hk = hv / (v_heads / k_heads);
+  const float* qh = q + hk * hd_k;
+  const float* kh = k + hk * hd_k;
+  const float* vh = v + hv * hd_v;
+  float* S_row = ssm + (hv * hd_v + dv) * hd_k;
+  const float a = alpha[hv];
+  const float b = beta[hv];
+  const int n_chunks = (int)(hd_k >> 5);
+
+  float s_reg[8];
+  float k_reg[8];
+  float pred = 0.0f;
+  for (int c = 0; c < n_chunks; ++c) {
+    const long long dk = (long long)c * 32 + lane;
+    const float sv = S_row[dk];
+    const float kv = kh[dk];
+    s_reg[c] = sv;
+    k_reg[c] = kv;
+    pred += sv * kv;
+  }
+  pred += __shfl_down_sync(0xffffffffu, pred, 16);
+  pred += __shfl_down_sync(0xffffffffu, pred, 8);
+  pred += __shfl_down_sync(0xffffffffu, pred, 4);
+  pred += __shfl_down_sync(0xffffffffu, pred, 2);
+  pred += __shfl_down_sync(0xffffffffu, pred, 1);
+  pred = __shfl_sync(0xffffffffu, pred, 0);
+
+  const float delta = b * (vh[dv] - a * pred);
+  float o = 0.0f;
+  for (int c = 0; c < n_chunks; ++c) {
+    const long long dk = (long long)c * 32 + lane;
+    const float val = a * s_reg[c] + delta * k_reg[c];
+    S_row[dk] = val;
+    o += val * qh[dk];
+  }
+  o += __shfl_down_sync(0xffffffffu, o, 16);
+  o += __shfl_down_sync(0xffffffffu, o, 8);
+  o += __shfl_down_sync(0xffffffffu, o, 4);
+  o += __shfl_down_sync(0xffffffffu, o, 2);
+  o += __shfl_down_sync(0xffffffffu, o, 1);
+  if (lane == 0) out[hv * hd_v + dv] = o;
+}
+
 // ---------------------------------------------------------------------------
 // GDN 输出 gated RMSNorm（model.cpp:271-275）
 // ---------------------------------------------------------------------------
@@ -374,6 +462,85 @@ __global__ void full_attn_generic_kernel(const float* __restrict__ q, const floa
   }
   if (!any_masked) {
     // 全遮罩回退：按稠密口径重算（与稠密路径逐位同构，避免 -inf/-inf = NaN）。
+    float m2 = -INFINITY;
+    for (long long pos = 0; pos < n_pos; ++pos) {
+      const float* kk = keys + (pos * n_kv_heads + kh) * head_dim;
+      float s = 0.0f;
+      for (long long dd = 0; dd < head_dim; ++dd) s += qh[dd] * kk[dd];
+      s *= rsqrtf((float)head_dim);
+      if (s > m2) m2 = s;
+    }
+    float d2 = 0.0f;
+    for (long long pos = 0; pos < n_pos; ++pos) {
+      const float* kk = keys + (pos * n_kv_heads + kh) * head_dim;
+      float s = 0.0f;
+      for (long long dd = 0; dd < head_dim; ++dd) s += qh[dd] * kk[dd];
+      s *= rsqrtf((float)head_dim);
+      d2 += expf(s - m2);
+    }
+    acc = 0.0f;
+    for (long long pos = 0; pos < n_pos; ++pos) {
+      const float* kk = keys + (pos * n_kv_heads + kh) * head_dim;
+      const float* vv = values + (pos * n_kv_heads + kh) * head_dim;
+      float s = 0.0f;
+      for (long long dd = 0; dd < head_dim; ++dd) s += qh[dd] * kk[dd];
+      s *= rsqrtf((float)head_dim);
+      acc += (expf(s - m2) / d2) * vv[d];
+    }
+  }
+  out[h * head_dim + d] = acc;
+  y[h * head_dim + d] = acc / (1.0f + expf(-gate[h * head_dim + d]));
+}
+
+__global__ void full_attn_generic_dpos_kernel(const float* __restrict__ q,
+                                              const float* __restrict__ keys,
+                                              const float* __restrict__ values,
+                                              const std::int32_t* __restrict__ d_pos,
+                                              long long n_heads, long long n_kv_heads,
+                                              long long head_dim,
+                                              const unsigned char* __restrict__ pos_mask,
+                                              float* __restrict__ out, const float* __restrict__ gate,
+                                              float* __restrict__ y) {
+  const long long n_pos = static_cast<long long>(*d_pos) + 1LL;
+  const long long h = (long long)blockIdx.x;
+  if (h >= n_heads) return;
+  const long long d = (long long)threadIdx.x;
+  if (d >= head_dim) return;
+  const long long kh = h / (n_heads / n_kv_heads);
+  const float* qh = q + h * head_dim;
+
+  bool any_masked = false;
+  float max_score = -INFINITY;
+  for (long long pos = 0; pos < n_pos; ++pos) {
+    if (pos_mask != nullptr && !pos_mask[pos]) continue;
+    const float* kk = keys + (pos * n_kv_heads + kh) * head_dim;
+    float s = 0.0f;
+    for (long long dd = 0; dd < head_dim; ++dd) s += qh[dd] * kk[dd];
+    s *= rsqrtf((float)head_dim);
+    if (s > max_score) max_score = s;
+  }
+  any_masked = (max_score > -INFINITY);
+  float denom = 0.0f;
+  for (long long pos = 0; pos < n_pos; ++pos) {
+    if (pos_mask != nullptr && !pos_mask[pos]) continue;
+    const float* kk = keys + (pos * n_kv_heads + kh) * head_dim;
+    float s = 0.0f;
+    for (long long dd = 0; dd < head_dim; ++dd) s += qh[dd] * kk[dd];
+    s *= rsqrtf((float)head_dim);
+    denom += expf(s - max_score);
+  }
+  float acc = 0.0f;
+  for (long long pos = 0; pos < n_pos; ++pos) {
+    if (pos_mask != nullptr && !pos_mask[pos]) continue;
+    const float* kk = keys + (pos * n_kv_heads + kh) * head_dim;
+    const float* vv = values + (pos * n_kv_heads + kh) * head_dim;
+    float s = 0.0f;
+    for (long long dd = 0; dd < head_dim; ++dd) s += qh[dd] * kk[dd];
+    s *= rsqrtf((float)head_dim);
+    const float prob = expf(s - max_score) / denom;
+    acc += prob * vv[d];
+  }
+  if (!any_masked) {
     float m2 = -INFINITY;
     for (long long pos = 0; pos < n_pos; ++pos) {
       const float* kk = keys + (pos * n_kv_heads + kh) * head_dim;
@@ -536,6 +703,147 @@ __global__ __launch_bounds__(kAttnThreads) void full_attn_fast_kernel(
       continue;
     }
     // ---- 合并 + 写 out / y（tid < head_dim）----
+    if (tid < (int)head_dim) {
+      const int d = tid;
+      float denom = 0.0f;
+      float numer = 0.0f;
+#pragma unroll
+      for (int w = 0; w < kAttnWarps; ++w) {
+        const float mw = sh_m[w];
+        if (mw == -INFINITY) continue;
+        const float f = expf(mw - gmax);
+        denom += sh_l[w] * f;
+        numer += sh_acc[w * kAttnShStride + d] * f;
+      }
+      const float res = numer / denom;
+      const long long off = h * head_dim + d;
+      out[off] = res;
+      y[off] = res / (1.0f + expf(-gate[off]));
+    }
+    break;
+  }
+}
+
+template <int VEC, bool FULL>
+__global__ __launch_bounds__(kAttnThreads) void full_attn_fast_dpos_kernel(
+    const float* __restrict__ q, const float* __restrict__ keys,
+    const float* __restrict__ values, const std::int32_t* __restrict__ d_pos, long long n_heads,
+    long long n_kv_heads, long long head_dim, const unsigned char* __restrict__ pos_mask,
+    float* __restrict__ out, const float* __restrict__ gate, float* __restrict__ y) {
+  constexpr int kVecDim = 4 * VEC;
+  const long long n_pos = static_cast<long long>(*d_pos) + 1LL;
+  const long long h = (long long)blockIdx.x;
+  if (h >= n_heads) return;
+  const int tid = (int)threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const long long kh = h / (n_heads / n_kv_heads);
+  const long long row_stride = n_kv_heads * head_dim;
+  const float* qh = q + h * head_dim;
+  const float* kbase = keys + kh * head_dim;
+  const float* vbase = values + kh * head_dim;
+  const int dim_base = lane * kVecDim;
+  const bool lane_full = FULL || (dim_base + kVecDim <= (int)head_dim);
+
+  float qreg[kVecDim];
+  if (lane_full) {
+#pragma unroll
+    for (int j = 0; j < VEC; ++j) {
+      const float4 t = *reinterpret_cast<const float4*>(qh + dim_base + 4 * j);
+      qreg[4 * j + 0] = t.x;
+      qreg[4 * j + 1] = t.y;
+      qreg[4 * j + 2] = t.z;
+      qreg[4 * j + 3] = t.w;
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < kVecDim; ++i) {
+      const int d = dim_base + i;
+      qreg[i] = (d < (int)head_dim) ? qh[d] : 0.0f;
+    }
+  }
+
+  __shared__ float sh_m[kAttnWarps];
+  __shared__ float sh_l[kAttnWarps];
+  __shared__ float sh_acc[kAttnWarps * kAttnShStride];
+
+  const float scale = rsqrtf((float)head_dim);
+  float m = -INFINITY;
+  float l = 0.0f;
+  float acc[kVecDim];
+#pragma unroll
+  for (int i = 0; i < kVecDim; ++i) acc[i] = 0.0f;
+  bool dense_only = (pos_mask == nullptr);
+  for (int pass = 0; pass < 2; ++pass) {
+    const bool use_mask = !dense_only;
+    for (long long pos = warp; pos < n_pos; pos += kAttnWarps) {
+      if (use_mask && !pos_mask[pos]) continue;
+      const float* kk = kbase + pos * row_stride;
+      float dot = 0.0f;
+      if (lane_full) {
+#pragma unroll
+        for (int j = 0; j < VEC; ++j) {
+          const float4 kv = *reinterpret_cast<const float4*>(kk + dim_base + 4 * j);
+          dot += qreg[4 * j + 0] * kv.x;
+          dot += qreg[4 * j + 1] * kv.y;
+          dot += qreg[4 * j + 2] * kv.z;
+          dot += qreg[4 * j + 3] * kv.w;
+        }
+      } else {
+#pragma unroll
+        for (int i = 0; i < kVecDim; ++i) {
+          const int d = dim_base + i;
+          if (d < (int)head_dim) dot += qreg[i] * kk[d];
+        }
+      }
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
+      const float s = dot * scale;
+      const float m_new = fmaxf(m, s);
+      const float alpha = (m == -INFINITY) ? 0.0f : expf(m - m_new);
+      const float p = expf(s - m_new);
+      l = l * alpha + p;
+      const float* vv = vbase + pos * row_stride;
+      if (lane_full) {
+#pragma unroll
+        for (int j = 0; j < VEC; ++j) {
+          const float4 vv4 = *reinterpret_cast<const float4*>(vv + dim_base + 4 * j);
+          acc[4 * j + 0] = acc[4 * j + 0] * alpha + p * vv4.x;
+          acc[4 * j + 1] = acc[4 * j + 1] * alpha + p * vv4.y;
+          acc[4 * j + 2] = acc[4 * j + 2] * alpha + p * vv4.z;
+          acc[4 * j + 3] = acc[4 * j + 3] * alpha + p * vv4.w;
+        }
+      } else {
+#pragma unroll
+        for (int i = 0; i < kVecDim; ++i) {
+          const int d = dim_base + i;
+          if (d < (int)head_dim) acc[i] = acc[i] * alpha + p * vv[d];
+        }
+      }
+      m = m_new;
+    }
+    if (lane == 0) {
+      sh_m[warp] = m;
+      sh_l[warp] = l;
+    }
+#pragma unroll
+    for (int i = 0; i < kVecDim; ++i) {
+      const int d = dim_base + i;
+      if (d < (int)head_dim) sh_acc[warp * kAttnShStride + d] = acc[i];
+    }
+    __syncthreads();
+    float gmax = -INFINITY;
+#pragma unroll
+    for (int w = 0; w < kAttnWarps; ++w) gmax = fmaxf(gmax, sh_m[w]);
+    if (gmax == -INFINITY && !dense_only) {
+      dense_only = true;
+      m = -INFINITY;
+      l = 0.0f;
+#pragma unroll
+      for (int i = 0; i < kVecDim; ++i) acc[i] = 0.0f;
+      __syncthreads();
+      continue;
+    }
     if (tid < (int)head_dim) {
       const int d = tid;
       float denom = 0.0f;
@@ -921,6 +1229,87 @@ __global__ void qsa_expand_mask_kernel(const int* __restrict__ picked, long long
   mask_out[pos] = (b < n_blocks && picked[b] != 0) ? (unsigned char)1 : (unsigned char)0;
 }
 
+__global__ void qsa_block_scores_dpos_kernel(const float* __restrict__ q_heads,
+                                             const float* __restrict__ k_cache,
+                                             const std::int32_t* __restrict__ d_pos,
+                                             long long index_heads, long long index_dim,
+                                             long long block, float* __restrict__ scores) {
+  if (threadIdx.x != 0) return;
+  const long long center_pos = static_cast<long long>(*d_pos);
+  const long long n_pos = center_pos + 1LL;
+  const long long n_blocks = center_pos / block + 1LL;
+  const long long b = (long long)blockIdx.x;
+  if (b >= n_blocks) return;
+  const long long begin = b * block;
+  const long long end = min(min((b + 1) * block, n_pos), center_pos + 1);
+  float best = -INFINITY;
+  for (long long pos = begin; pos < end; ++pos) {
+    const float* k = k_cache + pos * index_dim;
+    float s = 0.0f;
+    for (long long h = 0; h < index_heads; ++h) {
+      const float* q = q_heads + h * index_dim;
+      for (long long d = 0; d < index_dim; ++d) s += q[d] * k[d];
+    }
+    if (s > best) best = s;
+  }
+  scores[b] = best;
+}
+
+__global__ void qsa_pick_dpos_kernel(const float* __restrict__ scores,
+                                     const std::int32_t* __restrict__ d_pos, long long compress,
+                                     long long budget, int* __restrict__ picked,
+                                     long long* __restrict__ out_count) {
+  __shared__ float sh_scores[kQsaPickSharedScores];
+  const long long center_block = static_cast<long long>(*d_pos) / compress;
+  const long long n_blocks = center_block + 1LL;
+  const long long tid = threadIdx.x;
+  const bool use_shared = n_blocks <= (long long)kQsaPickSharedScores;
+  if (use_shared) {
+    for (long long b = tid; b < n_blocks; b += blockDim.x) sh_scores[b] = scores[b];
+    __syncthreads();
+  }
+  const float* sc = use_shared ? sh_scores : scores;
+  const bool all_selected = budget >= n_blocks;
+  for (long long b = tid; b < n_blocks; b += blockDim.x) {
+    int sel = 0;
+    if (all_selected || b == center_block) {
+      sel = 1;
+    } else {
+      const float sb = sc[b];
+      long long rank = 0;
+      for (long long bb = 0; bb < n_blocks; ++bb) {
+        const float sbb = sc[bb];
+        if (sbb > sb || (sbb == sb && bb < b)) ++rank;
+      }
+      const float sc_center = sc[center_block];
+      const long long center_before =
+          (sc_center > sb || (sc_center == sb && center_block < b)) ? 1 : 0;
+      const long long non_center_before = rank - center_before;
+      sel = (non_center_before < budget - 1) ? 1 : 0;
+    }
+    picked[b] = sel;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    long long c = 0;
+    for (long long b = 0; b < n_blocks; ++b) {
+      if (picked[b]) ++c;
+    }
+    *out_count = c;
+  }
+}
+
+__global__ void qsa_expand_mask_dpos_kernel(const int* __restrict__ picked, long long compress,
+                                            const std::int32_t* __restrict__ d_pos,
+                                            unsigned char* __restrict__ mask_out) {
+  const long long n_pos = static_cast<long long>(*d_pos) + 1LL;
+  const long long n_blocks = static_cast<long long>(*d_pos) / compress + 1LL;
+  const long long pos = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (pos >= n_pos) return;
+  const long long b = pos / compress;
+  mask_out[pos] = (b < n_blocks && picked[b] != 0) ? (unsigned char)1 : (unsigned char)0;
+}
+
 // ---------------------------------------------------------------------------
 // HC read（hyper_connection.cpp:42-100；offset=1，unit_offset=true）
 // xn = xs / rms * (offset + norm)；lo = silu(down·xn / n)；gate = sigmoid(up·lo)；
@@ -1110,18 +1499,70 @@ __global__ void hc_lo_inject_q8_kernel(const void* __restrict__ down_q8,
   __shared__ float red[kThreads];
   red[tid] = acc;
   __syncthreads();
-  for (int s = kThreads / 2; s > 0; s >>= 1) {
-    if (tid < s) red[tid] += red[tid + s];
-    __syncthreads();
-  }
-  if (tid == 0) {
-    const float v = red[0] / (float)streams;
-    if (is_lo) {
-      lo_buf[row] = v / (1.0f + expf(-v));
-    } else {
-      inject_out[row - lowrank] = 2.0f / (1.0f + expf(-v));
+  // M15-3：1 次 barrier + warp shuffle 复现完全相同的 256 路二叉树归约（100% 逐位一致）。
+  if (tid < 32) {
+    const float s0 = red[tid] + red[tid + 128];
+    const float s1 = red[tid + 32] + red[tid + 160];
+    const float s2 = red[tid + 64] + red[tid + 192];
+    const float s3 = red[tid + 96] + red[tid + 224];
+    float v = (s0 + s2) + (s1 + s3);
+    v += __shfl_down_sync(0xffffffffu, v, 16);
+    v += __shfl_down_sync(0xffffffffu, v, 8);
+    v += __shfl_down_sync(0xffffffffu, v, 4);
+    v += __shfl_down_sync(0xffffffffu, v, 2);
+    v += __shfl_down_sync(0xffffffffu, v, 1);
+    if (tid == 0) {
+      const float val = v / (float)streams;
+      if (is_lo) {
+        lo_buf[row] = val / (1.0f + expf(-val));
+      } else {
+        inject_out[row - lowrank] = 2.0f / (1.0f + expf(-val));
+      }
     }
   }
+}
+
+/// M15-3：lowrank == 256 专用 warp-per-col 融合核（8 warps/block，零循环内 barrier，100% 逐位一致）。
+/// 每 warp（32 线程）负责一个输出列 d，每线程串行读取该行 8 个 Q8_0 块（32×8=256），
+/// 按 ((a0+a4)+(a2+a6))+((a1+a5)+(a3+a7)) + __shfl_down_sync 复现旧核 256 路二叉树。
+__global__ void hc_gate_mixed_q8_warp256_kernel(const void* __restrict__ up_q8, long long streams,
+                                                long long hidden,
+                                                const float* __restrict__ lo_buf,
+                                                const float* __restrict__ xn_buf,
+                                                float* __restrict__ mixed) {
+  __shared__ float s_lo[256];
+  s_lo[threadIdx.x] = lo_buf[threadIdx.x];
+  __syncthreads();
+
+  const long long warp_id = (long long)(threadIdx.x >> 5);
+  const long long lane = (long long)(threadIdx.x & 31);
+  const long long d = (long long)blockIdx.x * 8 + warp_id;
+  if (d >= hidden) return;
+
+  constexpr std::size_t row_bytes = 8u * sizeof(BlockQ8_0);
+  float acc = 0.0f;
+  for (long long c = 0; c < streams; ++c) {
+    const BlockQ8_0* blks = reinterpret_cast<const BlockQ8_0*>(
+        static_cast<const uint8_t*>(up_q8) + (std::size_t)(c * hidden + d) * row_bytes);
+    float a[8];
+#pragma unroll
+    for (int b = 0; b < 8; ++b) {
+      const float dd = pt10_half_to_float(blks[b].d);
+      const float w = __fmul_rn(dd, (float)blks[b].qs[lane]);
+      a[b] = __fmaf_rn(w, s_lo[b * 32 + lane], 0.0f);
+    }
+    float v = ((a[0] + a[4]) + (a[2] + a[6])) + ((a[1] + a[5]) + (a[3] + a[7]));
+    v += __shfl_down_sync(0xffffffffu, v, 16);
+    v += __shfl_down_sync(0xffffffffu, v, 8);
+    v += __shfl_down_sync(0xffffffffu, v, 4);
+    v += __shfl_down_sync(0xffffffffu, v, 2);
+    v += __shfl_down_sync(0xffffffffu, v, 1);
+    if (lane == 0) {
+      const float g = 1.0f / (1.0f + expf(-v));
+      acc += g * xn_buf[c * hidden + d];
+    }
+  }
+  if (lane == 0) mixed[d] = acc / (float)streams;
 }
 
 /// 单 token：gate + mixed 融合（每 block 一个输出列 d，256 线程，逐 stream 顺序）。
@@ -1377,6 +1818,39 @@ void gpu_qsa_expand_mask(const int* picked, std::int64_t n_blocks, std::int64_t 
   ck(cudaGetLastError(), "gpu_qsa_expand_mask launch");
 }
 
+void gpu_qsa_select_blocks_dpos(const float* q_heads, const float* k_cache,
+                                const std::int32_t* d_pos, std::int64_t max_blocks,
+                                std::int64_t index_heads, std::int64_t index_dim,
+                                std::int64_t compress_ratio, std::int64_t block_budget,
+                                float* scores, int* picked, std::int64_t* out_count, void* stream) {
+  if (d_pos == nullptr || max_blocks <= 0 || index_heads <= 0 || index_dim <= 0 ||
+      compress_ratio <= 0) {
+    throw Error(Error::Code::InvalidArgument, "gpu_qsa_select_blocks_dpos: invalid geometry");
+  }
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const long long budget = block_budget > 0 ? block_budget : 1;
+  qsa_block_scores_dpos_kernel<<<(int)max_blocks, 32, 0, s>>>(
+      q_heads, k_cache, d_pos, (long long)index_heads, (long long)index_dim, compress_ratio,
+      scores);
+  ck(cudaGetLastError(), "gpu_qsa_select_blocks_dpos scores launch");
+  qsa_pick_dpos_kernel<<<1, kQsaPickThreads, 0, s>>>(scores, d_pos, compress_ratio, budget, picked,
+                                                     (long long*)out_count);
+  ck(cudaGetLastError(), "gpu_qsa_select_blocks_dpos pick launch");
+}
+
+void gpu_qsa_expand_mask_dpos(const int* picked, std::int64_t compress, const std::int32_t* d_pos,
+                              std::int64_t max_pos, unsigned char* mask_out, void* stream) {
+  if (d_pos == nullptr || max_pos <= 0 || compress <= 0 || picked == nullptr ||
+      mask_out == nullptr) {
+    throw Error(Error::Code::InvalidArgument, "gpu_qsa_expand_mask_dpos: invalid geometry");
+  }
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const long long grid = (max_pos + kThreads - 1) / kThreads;
+  qsa_expand_mask_dpos_kernel<<<(unsigned)grid, kThreads, 0, s>>>(picked, (long long)compress,
+                                                                  d_pos, mask_out);
+  ck(cudaGetLastError(), "gpu_qsa_expand_mask_dpos launch");
+}
+
 // ---------------------------------------------------------------------------
 // 公共 API
 // ---------------------------------------------------------------------------
@@ -1427,13 +1901,33 @@ void gpu_rope_partial_neox(float* q, float* k, std::int64_t q_rows, std::int64_t
   if (q_rows < 0 || k_rows < 0 || head_dim <= 0 || rotary_dim < 2 || rotary_dim > head_dim) {
     throw Error(Error::Code::InvalidArgument, "gpu_rope_partial_neox: invalid geometry");
   }
-  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
   const long long total = q_rows + k_rows;
-  const int grid = (int)((total + kThreads - 1) / kThreads);
-  rope_kernel<<<grid, kThreads, 0, s>>>(q, k, (long long)q_rows, (long long)k_rows,
-                                        (long long)head_dim, (long long)rotary_dim, theta,
-                                        (long long)position);
+  if (total == 0) return;
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const long long half = rotary_dim / 2;
+  const int threads = (int)(half < kThreads ? half : kThreads);
+  rope_kernel<<<(int)total, threads, 0, s>>>(q, k, (long long)q_rows, (long long)k_rows,
+                                             (long long)head_dim, (long long)rotary_dim, theta,
+                                             (long long)position);
   ck(cudaGetLastError(), "gpu_rope_partial_neox launch");
+}
+
+void gpu_rope_partial_neox_dpos(float* q, float* k, std::int64_t q_rows, std::int64_t k_rows,
+                                std::int64_t head_dim, std::int64_t rotary_dim, float theta,
+                                const std::int32_t* d_pos, void* stream) {
+  if (d_pos == nullptr || q_rows < 0 || k_rows < 0 || head_dim <= 0 || rotary_dim < 2 ||
+      rotary_dim > head_dim) {
+    throw Error(Error::Code::InvalidArgument, "gpu_rope_partial_neox_dpos: invalid geometry");
+  }
+  const long long total = q_rows + k_rows;
+  if (total == 0) return;
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const long long half = rotary_dim / 2;
+  const int threads = (int)(half < kThreads ? half : kThreads);
+  rope_dpos_kernel<<<(int)total, threads, 0, s>>>(q, k, (long long)q_rows, (long long)k_rows,
+                                                  (long long)head_dim, (long long)rotary_dim, theta,
+                                                  d_pos);
+  ck(cudaGetLastError(), "gpu_rope_partial_neox_dpos launch");
 }
 
 void gpu_causal_conv1d_silu(const float* x, const float* w, const float* bias, std::int64_t ch,
@@ -1488,9 +1982,16 @@ void gpu_gdn_state_step_grouped(const float* q, const float* k, const float* v,
     throw Error(Error::Code::InvalidArgument, "gpu_gdn_state_step_grouped: hd_v must be <= 256");
   }
   cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
-  gdn_state_grouped_kernel<<<(int)v_heads, (int)hd_v, 0, s>>>(
-      q, k, v, alpha, beta, ssm, (long long)v_heads, (long long)k_heads, (long long)hd_v,
-      (long long)hd_k, out);
+  if ((hd_k % 32) == 0 && hd_k <= 256) {
+    const dim3 grid((unsigned)v_heads, (unsigned)((hd_v + 3) / 4));
+    gdn_state_grouped_warp_kernel<<<grid, 128, 0, s>>>(
+        q, k, v, alpha, beta, ssm, (long long)v_heads, (long long)k_heads, (long long)hd_v,
+        (long long)hd_k, out);
+  } else {
+    gdn_state_grouped_kernel<<<(int)v_heads, (int)hd_v, 0, s>>>(
+        q, k, v, alpha, beta, ssm, (long long)v_heads, (long long)k_heads, (long long)hd_v,
+        (long long)hd_k, out);
+  }
   ck(cudaGetLastError(), "gpu_gdn_state_step_grouped launch");
 }
 
@@ -1558,6 +2059,56 @@ void gpu_full_attn(const float* q, const float* keys, const float* values, std::
     }
   }
   ck(cudaGetLastError(), "gpu_full_attn launch");
+}
+
+void gpu_full_attn_dpos(const float* q, const float* keys, const float* values,
+                        const std::int32_t* d_pos, std::int64_t n_heads, std::int64_t n_kv_heads,
+                        std::int64_t head_dim, float* out, const float* gate, float* y,
+                        const unsigned char* pos_mask, bool use_fast, void* stream) {
+  if (d_pos == nullptr || n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 ||
+      n_heads % n_kv_heads != 0) {
+    throw Error(Error::Code::InvalidArgument, "gpu_full_attn_dpos: invalid geometry");
+  }
+  if (head_dim > kThreads) {
+    throw Error(Error::Code::InvalidArgument, "gpu_full_attn_dpos: head_dim must be <= 256");
+  }
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const auto aligned16 = [](const void* p) {
+    return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0;
+  };
+  const bool fast_ok =
+      use_fast && (head_dim % 4 == 0) && aligned16(q) && aligned16(keys) && aligned16(values);
+  if (!fast_ok) {
+    full_attn_generic_dpos_kernel<<<(int)n_heads, (int)head_dim, 0, s>>>(
+        q, keys, values, d_pos, (long long)n_heads, (long long)n_kv_heads, (long long)head_dim,
+        pos_mask, out, gate, y);
+    ck(cudaGetLastError(), "gpu_full_attn_dpos launch");
+    return;
+  }
+  const dim3 grid((unsigned)n_heads);
+  const dim3 block(kAttnThreads);
+  if (head_dim <= 128) {
+    if (head_dim == 128) {
+      full_attn_fast_dpos_kernel<1, true><<<grid, block, 0, s>>>(
+          q, keys, values, d_pos, (long long)n_heads, (long long)n_kv_heads, (long long)head_dim,
+          pos_mask, out, gate, y);
+    } else {
+      full_attn_fast_dpos_kernel<1, false><<<grid, block, 0, s>>>(
+          q, keys, values, d_pos, (long long)n_heads, (long long)n_kv_heads, (long long)head_dim,
+          pos_mask, out, gate, y);
+    }
+  } else {
+    if (head_dim == 256) {
+      full_attn_fast_dpos_kernel<2, true><<<grid, block, 0, s>>>(
+          q, keys, values, d_pos, (long long)n_heads, (long long)n_kv_heads, (long long)head_dim,
+          pos_mask, out, gate, y);
+    } else {
+      full_attn_fast_dpos_kernel<2, false><<<grid, block, 0, s>>>(
+          q, keys, values, d_pos, (long long)n_heads, (long long)n_kv_heads, (long long)head_dim,
+          pos_mask, out, gate, y);
+    }
+  }
+  ck(cudaGetLastError(), "gpu_full_attn_dpos launch");
 }
 
 void gpu_moe_route(const float* router_logits, std::int64_t n_experts, std::int64_t top_k,
@@ -1672,8 +2223,14 @@ void gpu_hc_read_q8_with_scratch(const float* xs, const float* norm, const void*
                                                    has_inject ? inject_out : nullptr);
   ck(cudaGetLastError(), "hc_lo_inject(q8) launch");
   (void)width;
-  hc_gate_mixed_q8_kernel<<<(int)hidden, kThreads, 0, s>>>(
-      up_q8, (long long)streams, (long long)hidden, (long long)lowrank, lo_buf, xn_buf, mixed);
+  if (lowrank == 256) {
+    const int g_grid = (int)((hidden + 7) / 8);
+    hc_gate_mixed_q8_warp256_kernel<<<g_grid, kThreads, 0, s>>>(
+        up_q8, (long long)streams, (long long)hidden, lo_buf, xn_buf, mixed);
+  } else {
+    hc_gate_mixed_q8_kernel<<<(int)hidden, kThreads, 0, s>>>(
+        up_q8, (long long)streams, (long long)hidden, (long long)lowrank, lo_buf, xn_buf, mixed);
+  }
   ck(cudaGetLastError(), "hc_gate_mixed(q8) launch");
 }
 

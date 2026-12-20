@@ -58,4 +58,8 @@ bool timing_enabled();
 void timing_begin();
 double timing_end_us();
 
+// M15: 线程局部通信 stream（nullptr = 默认 stream 0），用于 CUDA Graph 捕获/回放。
+void set_comm_stream(void* stream);
+void* get_comm_stream();
+
 }  // namespace pt10::parallel::detail
