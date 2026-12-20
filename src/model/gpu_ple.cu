@@ -697,6 +697,33 @@ void GpuPleRuntime::inject_token_prepared(std::uint32_t layer, std::size_t token
   }
 }
 
+void GpuPleRuntime::inject_batch_prepared(std::uint32_t layer, float* const* dev_stacks_ptrs,
+                                          float* const* host_stacks_ptrs, std::size_t n_tokens) {
+  if (n_tokens == 0) return;
+  if (snap_count_ > 0 || n_tokens < 2 || dev_stacks_ptrs == nullptr) {
+    for (std::size_t t = 0; t < n_tokens; ++t) {
+      inject_token_prepared(layer, t, host_stacks_ptrs[t]);
+    }
+    return;
+  }
+  Layer* lp = find_layer(layer);
+  if (lp == nullptr) {
+    throw Error(Error::Code::Contract, "gpu_ple: inject_batch_prepared on non-PLE layer",
+                std::to_string(layer));
+  }
+  if (n_tokens > lp->prepared_tokens) {
+    throw Error(Error::Code::Contract, "gpu_ple: inject_batch_prepared token count not prepared",
+                "n_tokens=" + std::to_string(n_tokens) +
+                    " prepared=" + std::to_string(lp->prepared_tokens));
+  }
+  std::string err;
+  if (!lp->injector.inject_batch_ptrs(dev_stacks_ptrs,
+                                      static_cast<const float*>(lp->emb_batch.data()), n_tokens,
+                                      err)) {
+    throw Error(Error::Code::Device, "gpu_ple: PLE inject_batch_ptrs failed", err);
+  }
+}
+
 void GpuPleRuntime::inject_token(std::uint32_t layer, std::int32_t token, float* dev_stack) {
   const int tok = static_cast<int>(token);
   prepare_layer_tokens(layer, &tok, 1);

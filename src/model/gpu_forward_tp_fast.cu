@@ -417,7 +417,18 @@ void* tp_trackb_tc_buf(std::size_t bytes) {
   return b.p;
 }
 
-// M8-3：多 token 批量 gemv（X[m,cols] 行主 → Y[m,rows] 行主，M8-1 批量内核）。
+enum class PrefillCublasMode { Off, Fp32, Fp16 };
+
+PrefillCublasMode parse_prefill_cublas_mode() {
+  const char* e = std::getenv("PT10_PREFILL_CUBLAS");
+  if (e == nullptr || e[0] == '\0' || std::strcmp(e, "1") == 0 || std::strcmp(e, "fp32") == 0) {
+    return PrefillCublasMode::Fp32;
+  }
+  if (std::strcmp(e, "fp16") == 0) return PrefillCublasMode::Fp16;
+  return PrefillCublasMode::Off;
+}
+
+// M8-3：多 token 批量 gemv（X[m,cols] 行主 → Y[m,rows] 行主，M8-1 批量内核；M18-1 m>=32 走 cuBLAS）。
 void gemv_multi_dev(const DevWeight& w, const float* x, std::int64_t m, float* y,
                     cudaStream_t stream = nullptr) {
   if (g_tp_tc_on && w.raw != nullptr && w.dtype == DType::Q8_0 && m >= kTpTrackBTcMinM &&
@@ -435,6 +446,24 @@ void gemv_multi_dev(const DevWeight& w, const float* x, std::int64_t m, float* y
                                static_cast<std::int64_t>(w.cols), x, buf, m, y, stream);
     }
     return;
+  }
+  const PrefillCublasMode cublas_mode = parse_prefill_cublas_mode();
+  if (cublas_mode != PrefillCublasMode::Off && m >= 32 && w.rows > 0 && w.cols > 0) {
+    const bool use_fp16 = (cublas_mode == PrefillCublasMode::Fp16);
+    if (w.f32 != nullptr) {
+      prefill::cublas_gemm_nt(w.f32, static_cast<std::int64_t>(w.rows),
+                              static_cast<std::int64_t>(w.cols), x, m, y, use_fp16, stream);
+      return;
+    }
+    if (w.raw != nullptr && kernels::gemv_block_bytes(w.dtype) > 0) {
+      const std::size_t n_elems =
+          static_cast<std::size_t>(w.rows) * static_cast<std::size_t>(w.cols);
+      float* w_tmp = prefill::cublas_f32_scratch(n_elems);
+      kernels::dequant_row(w.raw, w.dtype, static_cast<std::int64_t>(n_elems), w_tmp, stream);
+      prefill::cublas_gemm_nt(w_tmp, static_cast<std::int64_t>(w.rows),
+                              static_cast<std::int64_t>(w.cols), x, m, y, use_fp16, stream);
+      return;
+    }
   }
   if (w.raw != nullptr) {
     kernels::gpu_gemv_quant_multi(w.raw, w.dtype, static_cast<std::int64_t>(w.rows),
@@ -3009,6 +3038,27 @@ void TpFastForward::slice_gemv(const RawExps& r, const void* dslice, const float
 
 void TpFastForward::slice_gemv_multi(const RawExps& r, const void* dslice, const float* x,
                                      std::int64_t m, float* y) const {
+  const PrefillCublasMode cublas_mode = parse_prefill_cublas_mode();
+  if (cublas_mode != PrefillCublasMode::Off && m >= 16 && r.rows_per_expert > 0 && r.cols > 0) {
+    // MoE SwiGLU 中间激活幅值动态范围较大，FP16 截断会引入贪心漂移，故专家 GEMM 统一走 FP32 SGEMM。
+    if (r.dtype == DType::F32) {
+      prefill::cublas_gemm_nt(static_cast<const float*>(dslice),
+                              static_cast<std::int64_t>(r.rows_per_expert),
+                              static_cast<std::int64_t>(r.cols), x, m, y, /*use_fp16=*/false,
+                              nullptr);
+      return;
+    }
+    if (kernels::gemv_block_bytes(r.dtype) > 0) {
+      const std::size_t n_elems =
+          static_cast<std::size_t>(r.rows_per_expert) * static_cast<std::size_t>(r.cols);
+      float* w_tmp = prefill::cublas_f32_scratch(n_elems);
+      kernels::dequant_row(dslice, r.dtype, static_cast<std::int64_t>(n_elems), w_tmp, nullptr);
+      prefill::cublas_gemm_nt(w_tmp, static_cast<std::int64_t>(r.rows_per_expert),
+                              static_cast<std::int64_t>(r.cols), x, m, y, /*use_fp16=*/false,
+                              nullptr);
+      return;
+    }
+  }
   if (r.dtype == DType::F32) {
     kernels::gpu_gemv_f32_multi(static_cast<const float*>(dslice),
                                 static_cast<std::int64_t>(r.rows_per_expert),
@@ -5689,11 +5739,10 @@ void TpFastForward::run_layer(std::uint32_t l) {
     // M12-1：预填批处理（HC/GDN/FullAttn 批核 + HC attn/ffn 批量读写 + 批量 MoE）。
     ensure_batch_buffers();
     if (ple_on_ && ple_.has_layer(l)) {
-      for (std::size_t t = 0; t < ntok_; ++t) {
-        ple_.inject_token_prepared(l, t, stacks_[t]);
-      }
+      ple_.inject_batch_prepared(l, stacks_dev_, stacks_.data(), ntok_);
     }
     const float hc_off = parse_hc_offset();
+    const PrefillCublasMode hc_cublas = parse_prefill_cublas_mode();
     if (hc_q8_a && ntok_ <= 8) {
       kernels::gpu_hc_read_q8_batch(stacks_dev_, nm_a, hc_up_q8[0], hc_di_q8[0], hc_inj_q8[0],
                                     streams, hidden, lowrank, hc_off, g_.eps,
@@ -5701,9 +5750,17 @@ void TpFastForward::run_layer(std::uint32_t l) {
                                     b_inject_a_, nullptr);
     } else {
       if (hc_q8_a) prep_hc_q8_scratch(0);
-      prefill::hc_read_batch(stacks_dev_, nm_a, hc_up_f32[0], hc_di_f32[0], hc_inj_f32[0], streams,
-                             hidden, lowrank, hc_off, g_.eps, static_cast<long long>(ntok_),
-                             b_mixed_, b_xn_, b_lo_, b_inject_a_, nullptr);
+      if (hc_cublas != PrefillCublasMode::Off && ntok_ >= 32) {
+        prefill::hc_read_batch_cublas(stacks_dev_, nm_a, hc_up_f32[0], hc_di_f32[0], hc_inj_f32[0],
+                                      streams, hidden, lowrank, hc_off, g_.eps,
+                                      static_cast<long long>(ntok_), b_mixed_, b_xn_, b_lo_,
+                                      b_inject_a_, hc_cublas == PrefillCublasMode::Fp16, nullptr);
+      } else {
+        prefill::hc_read_batch(stacks_dev_, nm_a, hc_up_f32[0], hc_di_f32[0], hc_inj_f32[0],
+                               streams, hidden, lowrank, hc_off, g_.eps,
+                               static_cast<long long>(ntok_), b_mixed_, b_xn_, b_lo_, b_inject_a_,
+                               nullptr);
+      }
     }
     if (cur_full_) {
       full_attn_batch_step(b_mixed_, b_mixer_out_);
@@ -5719,9 +5776,17 @@ void TpFastForward::run_layer(std::uint32_t l) {
                                     b_inject_f_, nullptr);
     } else {
       if (hc_q8_f) prep_hc_q8_scratch(1);
-      prefill::hc_read_batch(stacks_dev_, nm_f, hc_up_f32[1], hc_di_f32[1], hc_inj_f32[1], streams,
-                             hidden, lowrank, hc_off, g_.eps, static_cast<long long>(ntok_), b_xb_,
-                             b_xn_, b_lo_, b_inject_f_, nullptr);
+      if (hc_cublas != PrefillCublasMode::Off && ntok_ >= 32) {
+        prefill::hc_read_batch_cublas(stacks_dev_, nm_f, hc_up_f32[1], hc_di_f32[1], hc_inj_f32[1],
+                                      streams, hidden, lowrank, hc_off, g_.eps,
+                                      static_cast<long long>(ntok_), b_xb_, b_xn_, b_lo_,
+                                      b_inject_f_, hc_cublas == PrefillCublasMode::Fp16, nullptr);
+      } else {
+        prefill::hc_read_batch(stacks_dev_, nm_f, hc_up_f32[1], hc_di_f32[1], hc_inj_f32[1],
+                               streams, hidden, lowrank, hc_off, g_.eps,
+                               static_cast<long long>(ntok_), b_xb_, b_xn_, b_lo_, b_inject_f_,
+                               nullptr);
+      }
     }
     moe_batch_step(b_xb_, b_out_);
     lpool_peak_ = std::max(lpool_peak_, lpool_.total_bytes());

@@ -244,6 +244,14 @@ class PleGpuInjector {
   bool inject_tokens(float* dev_stacks, std::size_t stack_stride_floats, const float* dev_embs,
                      std::size_t emb_stride_floats, std::size_t n_tokens, std::string& err);
 
+  /// M18-3：多 token 批处理注入（指针数组版，适用于预填）：
+  /// dev_stacks_ptrs 为 device 端 float* 数组（长度 n_tokens，每项指向 [width] 残差栈），
+  /// dev_embs 为连续 [n_tokens, embed_dim] device 指针。
+  /// 用 cuBLAS SGEMM 批量完成 key/value 投影，并并行化 groupnorm/gate/conv 与 history 更新，
+  /// 语义与逐 token 调用 inject_token 等价。
+  bool inject_batch_ptrs(float* const* dev_stacks_ptrs, const float* dev_embs,
+                         std::size_t n_tokens, std::string& err);
+
   /// 组合便利：单 token 走 n-gram 查表（table/constants/context，embed_dim 必须等于
   /// constants.heads()*table.columns()）→ device emb（内部暂存）→ 注入 dev_stack。
   /// context 只在查表/注入成功路径推进（失败保持原值）。查表是同步的，注入是异步的。

@@ -13,12 +13,14 @@
 // 全部在 legacy default stream（0）上按序执行；不开 fast math；-ffp-contract=off。
 #include "ple_gpu.hpp"
 
+#include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -246,6 +248,188 @@ __global__ void conv_stack_history_kernel(const float* __restrict__ normalized,
     }
     history[(hist_len - 1) * width + ch] = normalized[ch];
   }
+}
+
+// ---------------------------------------------------------------------------
+// M18-3：PLE 预填批处理内核与 per-device cuBLAS handle
+// ---------------------------------------------------------------------------
+
+__global__ void decode_weight_to_f32_kernel(const void* __restrict__ w, int dtype, long long n,
+                                            float* __restrict__ out) {
+  const long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= n) return;
+  out[idx] = load_weight(w, dtype, idx);
+}
+
+__global__ void sum_squares_batch_kernel(const float* __restrict__ x, long long n,
+                                         float* __restrict__ out) {
+  __shared__ float smem[32];
+  const long long t = static_cast<long long>(blockIdx.x);
+  const float* xt = x + t * n;
+  float acc = 0.0f;
+  for (long long j = static_cast<long long>(threadIdx.x); j < n;
+       j += static_cast<long long>(blockDim.x)) {
+    const float v = xt[j];
+    acc += v * v;
+  }
+  acc = block_reduce_sum(acc, smem);
+  if (threadIdx.x == 0) out[t] = acc / static_cast<float>(n);
+}
+
+__global__ void groupnorm_batch_kernel(const float* __restrict__ x, const void* __restrict__ w,
+                                       int dtype, long long streams, long long hidden, float offset,
+                                       float eps, float* __restrict__ out) {
+  __shared__ float smem[32];
+  const long long c = static_cast<long long>(blockIdx.x);
+  const long long t = static_cast<long long>(blockIdx.y);
+  if (c >= streams) return;
+  const long long width = streams * hidden;
+  const long long base = c * hidden;
+  const float* xt = x + t * width;
+  float* yt = out + t * width;
+  float acc = 0.0f;
+  for (long long d = static_cast<long long>(threadIdx.x); d < hidden;
+       d += static_cast<long long>(blockDim.x)) {
+    const float v = xt[base + d];
+    acc += v * v;
+  }
+  acc = block_reduce_sum(acc, smem);
+  const float scale = 1.0f / sqrtf(acc / static_cast<float>(hidden) + eps);
+  for (long long d = static_cast<long long>(threadIdx.x); d < hidden;
+       d += static_cast<long long>(blockDim.x)) {
+    const long long idx = base + d;
+    yt[idx] = xt[idx] * scale * (offset + load_weight(w, dtype, idx));
+  }
+}
+
+__global__ void groupnorm_ptrs_batch_kernel(float* const* __restrict__ x_ptrs,
+                                            const void* __restrict__ w, int dtype,
+                                            long long streams, long long hidden, float offset,
+                                            float eps, float* __restrict__ out) {
+  __shared__ float smem[32];
+  const long long c = static_cast<long long>(blockIdx.x);
+  const long long t = static_cast<long long>(blockIdx.y);
+  if (c >= streams) return;
+  const long long width = streams * hidden;
+  const long long base = c * hidden;
+  const float* xt = x_ptrs[t];
+  float* yt = out + t * width;
+  float acc = 0.0f;
+  for (long long d = static_cast<long long>(threadIdx.x); d < hidden;
+       d += static_cast<long long>(blockDim.x)) {
+    const float v = xt[base + d];
+    acc += v * v;
+  }
+  acc = block_reduce_sum(acc, smem);
+  const float scale = 1.0f / sqrtf(acc / static_cast<float>(hidden) + eps);
+  for (long long d = static_cast<long long>(threadIdx.x); d < hidden;
+       d += static_cast<long long>(blockDim.x)) {
+    const long long idx = base + d;
+    yt[idx] = xt[idx] * scale * (offset + load_weight(w, dtype, idx));
+  }
+}
+
+__global__ void gate_norm_batch_kernel(const float* __restrict__ k, const float* __restrict__ q,
+                                       const float* __restrict__ value,
+                                       const void* __restrict__ norm_conv, int norm_dtype,
+                                       const float* __restrict__ vms, long long streams,
+                                       long long hidden, float offset, float eps,
+                                       float* __restrict__ gates, float* __restrict__ normalized) {
+  __shared__ float smem[32];
+  const long long c = static_cast<long long>(blockIdx.x);
+  const long long t = static_cast<long long>(blockIdx.y);
+  if (c >= streams) return;
+  const long long width = streams * hidden;
+  const long long base = c * hidden;
+  const float* kt = k + t * width;
+  const float* qt = q + t * width;
+  const float* vt = value + t * hidden;
+  float* nt = normalized + t * width;
+  float dot = 0.0f;
+  for (long long d = static_cast<long long>(threadIdx.x); d < hidden;
+       d += static_cast<long long>(blockDim.x)) {
+    dot += kt[base + d] * qt[base + d];
+  }
+  dot = block_reduce_sum(dot, smem);
+  const float s = dot / sqrtf(static_cast<float>(hidden));
+  const float sr = (s == 0.0f) ? 0.0f : copysignf(sqrtf(fmaxf(fabsf(s), 1e-6f)), s);
+  const float g = 1.0f / (1.0f + expf(-sr));
+  if (threadIdx.x == 0) gates[t * streams + c] = g;
+  const float vms_val = vms[t];
+  const float conv_scale = 1.0f / sqrtf(g * g * vms_val + eps);
+  for (long long d = static_cast<long long>(threadIdx.x); d < hidden;
+       d += static_cast<long long>(blockDim.x)) {
+    const long long idx = base + d;
+    nt[idx] = g * vt[d] * conv_scale * (offset + load_weight(norm_conv, norm_dtype, idx));
+  }
+}
+
+__global__ void conv_stack_batch_kernel(const float* __restrict__ normalized,
+                                        const float* __restrict__ value,
+                                        const float* __restrict__ gates,
+                                        const void* __restrict__ conv_w, int conv_dtype,
+                                        float* const* __restrict__ stack_ptrs,
+                                        const float* __restrict__ history, long long width,
+                                        long long streams, long long hidden, long long taps,
+                                        long long dilation, long long hist_len) {
+  const long long ch = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const long long t = static_cast<long long>(blockIdx.y);
+  if (ch >= width) return;
+  float sum = 0.0f;
+  for (long long j = 0; j < taps; ++j) {
+    float nval = 0.0f;
+    if (j + 1 == taps) {
+      nval = normalized[t * width + ch];
+    } else if (hist_len != 0) {
+      const long long src_t = t - (taps - 1 - j) * dilation;
+      if (src_t >= 0) {
+        nval = normalized[src_t * width + ch];
+      } else {
+        nval = history[(hist_len + src_t) * width + ch];
+      }
+    }
+    sum += load_weight(conv_w, conv_dtype, ch * taps + j) * nval;
+  }
+  const float silu = sum / (1.0f + expf(-sum));
+  const long long c = ch / hidden;
+  const long long d = ch % hidden;
+  const float gval = gates[t * streams + c] * value[t * hidden + d];
+  stack_ptrs[t][ch] += gval + silu;
+}
+
+__global__ void history_update_batch_kernel(const float* __restrict__ normalized,
+                                            float* __restrict__ history, long long width,
+                                            long long hist_len, long long m) {
+  const long long ch = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (ch >= width) return;
+  for (long long r = 0; r < hist_len; ++r) {
+    const long long src_h = r + m;
+    if (src_h < hist_len) {
+      history[r * width + ch] = history[src_h * width + ch];
+    } else {
+      history[r * width + ch] = normalized[(src_h - hist_len) * width + ch];
+    }
+  }
+}
+
+bool ple_cublas_handle(cublasHandle_t* out, std::string& err) {
+  int dev = 0;
+  cudaError_t ce = cudaGetDevice(&dev);
+  if (ce != cudaSuccess || dev < 0 || dev >= 16) {
+    return fail(err, "PleGpuInjector: cudaGetDevice failed for cuBLAS");
+  }
+  static std::mutex mu;
+  static cublasHandle_t handles[16] = {};
+  std::lock_guard<std::mutex> lk(mu);
+  if (handles[dev] == nullptr) {
+    cublasStatus_t st = cublasCreate(&handles[dev]);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+      return fail(err, "PleGpuInjector: cublasCreate failed");
+    }
+    cublasSetStream(handles[dev], nullptr);
+  }
+  *out = handles[dev];
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -1004,6 +1188,181 @@ bool PleGpuInjector::inject_tokens(float* dev_stacks, std::size_t stack_stride_f
       return false;
     }
   }
+  return true;
+}
+
+bool PleGpuInjector::inject_batch_ptrs(float* const* dev_stacks_ptrs, const float* dev_embs,
+                                       std::size_t n_tokens, std::string& err) {
+  err.clear();
+  last_error_.clear();
+  if (!configured_) return fail(err, "PleGpuInjector::inject_batch_ptrs: not configured");
+  if (n_tokens == 0) return true;
+  if (dev_stacks_ptrs == nullptr || dev_embs == nullptr) {
+    return fail(err, "PleGpuInjector::inject_batch_ptrs: null stacks/embs");
+  }
+  cublasHandle_t handle = nullptr;
+  if (!ple_cublas_handle(&handle, err)) {
+    last_error_ = err;
+    return false;
+  }
+
+  const long long width = static_cast<long long>(params_.streams) * params_.hidden;
+  const long long hidden = static_cast<long long>(params_.hidden);
+  const long long embed_dim = static_cast<long long>(params_.embed_dim);
+  const long long streams = static_cast<long long>(params_.streams);
+  const long long taps = static_cast<long long>(params_.taps);
+  const long long dilation = static_cast<long long>(params_.dilation);
+  const long long hist_len = static_cast<long long>(history_len_);
+  const float offset = params_.unit_offset ? 1.0f : 0.0f;
+  const float eps = params_.eps;
+  const int threads = kBlockThreads;
+
+  constexpr std::size_t kChunkMax = 256;
+  const std::size_t chunk_cap = std::min(n_tokens, kChunkMax);
+
+  // 临时显存（仅在预填批处理期间分配，返回前释放，decode 期零常驻开销）。
+  float* key_w_f32_owned = nullptr;
+  float* val_w_f32_owned = nullptr;
+  float* key_buf = nullptr;
+  float* val_buf = nullptr;
+  float* q_buf = nullptr;
+  float* norm_buf = nullptr;
+  float* gates_buf = nullptr;
+  float* vms_buf = nullptr;
+
+  auto cleanup = [&]() {
+    free_ptr(reinterpret_cast<void**>(&key_w_f32_owned));
+    free_ptr(reinterpret_cast<void**>(&val_w_f32_owned));
+    free_ptr(reinterpret_cast<void**>(&key_buf));
+    free_ptr(reinterpret_cast<void**>(&val_buf));
+    free_ptr(reinterpret_cast<void**>(&q_buf));
+    free_ptr(reinterpret_cast<void**>(&norm_buf));
+    free_ptr(reinterpret_cast<void**>(&gates_buf));
+    free_ptr(reinterpret_cast<void**>(&vms_buf));
+  };
+
+  const float* key_w_f32 = nullptr;
+  const float* val_w_f32 = nullptr;
+  if (weights_.key.dtype == PleGpuDType::F32) {
+    key_w_f32 = static_cast<const float*>(weights_.key.data);
+  } else {
+    const std::size_t key_elems = static_cast<std::size_t>(width) * embed_dim;
+    if (!alloc_floats(key_elems, &key_w_f32_owned, err, "batch_key_w")) {
+      cleanup();
+      last_error_ = err;
+      return false;
+    }
+    const unsigned int blk =
+        static_cast<unsigned int>((key_elems + kBlockThreads - 1) / kBlockThreads);
+    decode_weight_to_f32_kernel<<<blk, threads>>>(weights_.key.data,
+                                                  static_cast<int>(weights_.key.dtype),
+                                                  static_cast<long long>(key_elems),
+                                                  key_w_f32_owned);
+    key_w_f32 = key_w_f32_owned;
+  }
+  if (weights_.value.dtype == PleGpuDType::F32) {
+    val_w_f32 = static_cast<const float*>(weights_.value.data);
+  } else {
+    const std::size_t val_elems = static_cast<std::size_t>(hidden) * embed_dim;
+    if (!alloc_floats(val_elems, &val_w_f32_owned, err, "batch_val_w")) {
+      cleanup();
+      last_error_ = err;
+      return false;
+    }
+    const unsigned int blk =
+        static_cast<unsigned int>((val_elems + kBlockThreads - 1) / kBlockThreads);
+    decode_weight_to_f32_kernel<<<blk, threads>>>(weights_.value.data,
+                                                  static_cast<int>(weights_.value.dtype),
+                                                  static_cast<long long>(val_elems),
+                                                  val_w_f32_owned);
+    val_w_f32 = val_w_f32_owned;
+  }
+
+  bool ok = alloc_floats(chunk_cap * static_cast<std::size_t>(width), &key_buf, err, "batch_key") &&
+            alloc_floats(chunk_cap * static_cast<std::size_t>(hidden), &val_buf, err,
+                         "batch_val") &&
+            alloc_floats(chunk_cap * static_cast<std::size_t>(width), &q_buf, err, "batch_q") &&
+            alloc_floats(chunk_cap * static_cast<std::size_t>(width), &norm_buf, err,
+                         "batch_norm") &&
+            alloc_floats(chunk_cap * static_cast<std::size_t>(streams), &gates_buf, err,
+                         "batch_gates") &&
+            alloc_floats(chunk_cap, &vms_buf, err, "batch_vms");
+  if (!ok) {
+    cleanup();
+    last_error_ = err;
+    return false;
+  }
+
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
+  const unsigned int width_blocks =
+      static_cast<unsigned int>((width + kBlockThreads - 1) / kBlockThreads);
+
+  for (std::size_t off = 0; off < n_tokens; off += chunk_cap) {
+    const std::size_t m = std::min(chunk_cap, n_tokens - off);
+    const float* emb_chunk = dev_embs + off * static_cast<std::size_t>(embed_dim);
+    float* const* stacks_chunk = dev_stacks_ptrs + off;
+
+    // 1) key_buf[m, width] = emb_chunk[m, embed_dim] @ key_w_f32[width, embed_dim]^T
+    cublasStatus_t cst = cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(width),
+                                     static_cast<int>(m), static_cast<int>(embed_dim), &alpha,
+                                     key_w_f32, static_cast<int>(embed_dim), emb_chunk,
+                                     static_cast<int>(embed_dim), &beta, key_buf,
+                                     static_cast<int>(width));
+    if (cst != CUBLAS_STATUS_SUCCESS) {
+      cleanup();
+      return fail(err, "PleGpuInjector::inject_batch_ptrs: cublasSgemm(key) failed");
+    }
+    // 2) val_buf[m, hidden] = emb_chunk[m, embed_dim] @ val_w_f32[hidden, embed_dim]^T
+    cst = cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(hidden),
+                      static_cast<int>(m), static_cast<int>(embed_dim), &alpha, val_w_f32,
+                      static_cast<int>(embed_dim), emb_chunk, static_cast<int>(embed_dim), &beta,
+                      val_buf, static_cast<int>(hidden));
+    if (cst != CUBLAS_STATUS_SUCCESS) {
+      cleanup();
+      return fail(err, "PleGpuInjector::inject_batch_ptrs: cublasSgemm(value) failed");
+    }
+
+    // 3) sum_squares(value)
+    sum_squares_batch_kernel<<<static_cast<unsigned int>(m), threads>>>(val_buf, hidden, vms_buf);
+
+    // 4) groupnorm(key) in-place on key_buf, groupnorm(stack) -> q_buf
+    const dim3 gn_grid(static_cast<unsigned int>(streams), static_cast<unsigned int>(m));
+    groupnorm_batch_kernel<<<gn_grid, threads>>>(key_buf, weights_.norm_key.data,
+                                                 static_cast<int>(weights_.norm_key.dtype), streams,
+                                                 hidden, offset, eps, key_buf);
+    groupnorm_ptrs_batch_kernel<<<gn_grid, threads>>>(
+        stacks_chunk, weights_.norm_query.data, static_cast<int>(weights_.norm_query.dtype),
+        streams, hidden, offset, eps, q_buf);
+
+    // 5) gate + normalized G
+    gate_norm_batch_kernel<<<gn_grid, threads>>>(
+        key_buf, q_buf, val_buf, weights_.norm_conv.data,
+        static_cast<int>(weights_.norm_conv.dtype), vms_buf, streams, hidden, offset, eps,
+        gates_buf, norm_buf);
+
+    // 6) parallel causal dilated conv + SiLU + stack update
+    const dim3 conv_grid(width_blocks, static_cast<unsigned int>(m));
+    conv_stack_batch_kernel<<<conv_grid, threads>>>(
+        norm_buf, val_buf, gates_buf, weights_.conv.data, static_cast<int>(weights_.conv.dtype),
+        stacks_chunk, history_, width, streams, hidden, taps, dilation, hist_len);
+
+    // 7) history update for next chunk / decode
+    if (hist_len != 0) {
+      history_update_batch_kernel<<<width_blocks, threads>>>(norm_buf, history_, width, hist_len,
+                                                             static_cast<long long>(m));
+    }
+
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+      cleanup();
+      return fail(err, std::string("PleGpuInjector::inject_batch_ptrs launch: ") +
+                           cudaGetErrorString(e));
+    }
+  }
+
+  // cudaFree 会在释放前隐式同步 default stream，保证所有 chunk kernel 已消费完临时缓冲。
+  cleanup();
   return true;
 }
 

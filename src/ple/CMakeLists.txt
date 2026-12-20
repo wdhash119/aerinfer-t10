@@ -5,7 +5,8 @@ add_library(pt10_ple STATIC
   ple_cuda.cu
   ple_gpu.cu
 )
-target_link_libraries(pt10_ple PUBLIC pt10_api)
+find_package(CUDAToolkit REQUIRED)
+target_link_libraries(pt10_ple PUBLIC pt10_api PRIVATE CUDA::cublas)
 # ple_table.cpp 的 open_from_bundle 依赖 pt10_gguf 的 GgufBundle 符号；显式声明依赖顺序，
 # 供 pt10_model 等下游静态库正确链接（M4-5）。
 if(TARGET pt10_gguf)

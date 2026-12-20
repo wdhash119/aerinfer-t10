@@ -90,6 +90,10 @@ class GpuPleRuntime {
   void prepare_layer_tokens(std::uint32_t layer, const int* tokens, std::size_t n_tokens);
   /// M5-1：用 prepare_layer_tokens 已解码的第 token_index 个 emb 注入 dev_stack。
   void inject_token_prepared(std::uint32_t layer, std::size_t token_index, float* dev_stack);
+  /// M18-3：批量注入已准备的 n_tokens 个 token（无快照且 n_tokens>=2 时走批处理路径，
+  /// 否则自动回退逐 token inject_token_prepared）。
+  void inject_batch_prepared(std::uint32_t layer, float* const* dev_stacks_ptrs,
+                             float* const* host_stacks_ptrs, std::size_t n_tokens);
 
   /// finish 成功后调用：把 device history D2H 并写入 st.ple（含 ngram_previous）。
   void commit_to_state(GpuModelState& st);

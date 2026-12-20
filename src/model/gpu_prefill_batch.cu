@@ -15,9 +15,13 @@
 //     多次 kernel 调用的顺序语义相同），最终 conv_hist / ssm 与旧路径逐位相同。
 #include "gpu_prefill_batch.hpp"
 
+#include <cublas_v2.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <mutex>
 
 #include "pt10/types.hpp"
 
@@ -1050,5 +1054,212 @@ void gather_rows_f32_unchecked(const float* x, long long n_rows, long long cols,
         x, cols, reinterpret_cast<const int*>(idx), y);
   }
   ck(cudaGetLastError(), "prefill::gather_rows_f32_unchecked launch");
+}
+
+// ---------------------------------------------------------------------------
+// M18-1：cuBLAS 预填 GEMM 与 HC 批处理加速
+// ---------------------------------------------------------------------------
+namespace {
+
+inline void ck_blas(cublasStatus_t st, const char* what) {
+  if (st != CUBLAS_STATUS_SUCCESS) {
+    throw Error(Error::Code::Device, what, "cublas error=" + std::to_string(static_cast<int>(st)));
+  }
+}
+
+__global__ void f32_to_f16_kernel(const float* __restrict__ src, __half* __restrict__ dst,
+                                  std::size_t n) {
+  const std::size_t idx = (std::size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < n) dst[idx] = __float2half_rn(src[idx]);
+}
+
+__global__ void hc_lo_epilogue_kernel(float* __restrict__ lo, std::size_t n, float inv_streams) {
+  const std::size_t idx = (std::size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < n) {
+    const float v = lo[idx] * inv_streams;
+    lo[idx] = v / (1.0f + expf(-v));
+  }
+}
+
+__global__ void hc_inject_epilogue_kernel(float* __restrict__ inj, std::size_t n,
+                                          float inv_streams) {
+  const std::size_t idx = (std::size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < n) {
+    const float v = inj[idx] * inv_streams;
+    inj[idx] = 2.0f / (1.0f + expf(-v));
+  }
+}
+
+__global__ void hc_gate_mixed_epilogue_kernel(const float* __restrict__ gate_raw,
+                                              const float* __restrict__ xn,
+                                              float* __restrict__ mixed, long long streams,
+                                              long long hidden, long long bt) {
+  const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  const long long total = bt * hidden;
+  if (idx >= total) return;
+  const long long t = idx / hidden;
+  const long long d = idx - t * hidden;
+  const long long width = streams * hidden;
+  float acc = 0.0f;
+  for (long long c = 0; c < streams; ++c) {
+    const long long off = t * width + c * hidden + d;
+    const float g = 1.0f / (1.0f + expf(-gate_raw[off]));
+    acc += g * xn[off];
+  }
+  mixed[idx] = acc / (float)streams;
+}
+
+struct CublasDevCtx {
+  std::mutex mu;
+  int dev = -1;
+  cublasHandle_t handle = nullptr;
+  float* w_f32 = nullptr;
+  std::size_t w_f32_cap = 0;
+  __half* w_f16 = nullptr;
+  std::size_t w_f16_cap = 0;
+  __half* x_f16 = nullptr;
+  std::size_t x_f16_cap = 0;
+  float* hc_gate = nullptr;
+  std::size_t hc_gate_cap = 0;
+
+  void ensure_dev(int cur_dev) {
+    if (dev == cur_dev && handle != nullptr) return;
+    if (handle != nullptr) {
+      cublasDestroy(handle);
+      handle = nullptr;
+    }
+    if (w_f32) { cudaFree(w_f32); w_f32 = nullptr; w_f32_cap = 0; }
+    if (w_f16) { cudaFree(w_f16); w_f16 = nullptr; w_f16_cap = 0; }
+    if (x_f16) { cudaFree(x_f16); x_f16 = nullptr; x_f16_cap = 0; }
+    if (hc_gate) { cudaFree(hc_gate); hc_gate = nullptr; hc_gate_cap = 0; }
+    dev = cur_dev;
+    ck_blas(cublasCreate(&handle), "cublasCreate");
+  }
+
+  template <typename T>
+  T* ensure_buf(T*& ptr, std::size_t& cap, std::size_t need, const char* what) {
+    if (need <= cap && ptr != nullptr) return ptr;
+    if (ptr != nullptr) {
+      cudaFree(ptr);
+      ptr = nullptr;
+      cap = 0;
+    }
+    const std::size_t alloc_n = std::max<std::size_t>(need, 4096);
+    ck(cudaMalloc(reinterpret_cast<void**>(&ptr), alloc_n * sizeof(T)), what);
+    cap = alloc_n;
+    return ptr;
+  }
+};
+
+CublasDevCtx& cublas_ctx() {
+  static auto* ctx = new CublasDevCtx();
+  return *ctx;
+}
+
+}  // namespace
+
+float* cublas_f32_scratch(std::size_t n_floats) {
+  int cur_dev = 0;
+  ck(cudaGetDevice(&cur_dev), "cublas_f32_scratch getDevice");
+  auto& ctx = cublas_ctx();
+  std::lock_guard<std::mutex> lk(ctx.mu);
+  ctx.ensure_dev(cur_dev);
+  return ctx.ensure_buf(ctx.w_f32, ctx.w_f32_cap, n_floats, "cublas_f32_scratch malloc");
+}
+
+void cublas_gemm_nt(const float* w_f32, std::int64_t rows, std::int64_t cols, const float* x_f32,
+                    std::int64_t m, float* y_f32, bool use_fp16, void* stream) {
+  if (rows <= 0 || cols <= 0 || m <= 0) return;
+  int cur_dev = 0;
+  ck(cudaGetDevice(&cur_dev), "cublas_gemm_nt getDevice");
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  auto& ctx = cublas_ctx();
+  std::lock_guard<std::mutex> lk(ctx.mu);
+  ctx.ensure_dev(cur_dev);
+  ck_blas(cublasSetStream(ctx.handle, s), "cublasSetStream");
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
+  if (!use_fp16) {
+    ck_blas(cublasSgemm(ctx.handle, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(rows),
+                        static_cast<int>(m), static_cast<int>(cols), &alpha, w_f32,
+                        static_cast<int>(cols), x_f32, static_cast<int>(cols), &beta, y_f32,
+                        static_cast<int>(rows)),
+            "cublasSgemm");
+  } else {
+    const std::size_t nw = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
+    const std::size_t nx = static_cast<std::size_t>(m) * static_cast<std::size_t>(cols);
+    __half* wf = ctx.ensure_buf(ctx.w_f16, ctx.w_f16_cap, nw, "cublas w_f16 malloc");
+    __half* xf = ctx.ensure_buf(ctx.x_f16, ctx.x_f16_cap, nx, "cublas x_f16 malloc");
+    f32_to_f16_kernel<<<static_cast<unsigned>((nw + kThreads - 1) / kThreads), kThreads, 0, s>>>(
+        w_f32, wf, nw);
+    f32_to_f16_kernel<<<static_cast<unsigned>((nx + kThreads - 1) / kThreads), kThreads, 0, s>>>(
+        x_f32, xf, nx);
+    ck(cudaGetLastError(), "f32_to_f16_kernel launch");
+    ck_blas(cublasGemmEx(ctx.handle, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(rows),
+                         static_cast<int>(m), static_cast<int>(cols), &alpha, wf, CUDA_R_16F,
+                         static_cast<int>(cols), xf, CUDA_R_16F, static_cast<int>(cols), &beta,
+                         y_f32, CUDA_R_32F, static_cast<int>(rows), CUBLAS_COMPUTE_32F,
+                         CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+            "cublasGemmEx");
+  }
+}
+
+void hc_read_batch_cublas(const float* const* stacks_dev, const float* norm, const float* up,
+                          const float* down, const float* inject_rows, long long streams,
+                          long long hidden, long long lowrank, float offset, float eps,
+                          long long ntok, float* mixed, float* xn, float* lo, float* inject_out,
+                          bool use_fp16, void* stream) {
+  if (ntok <= 0) return;
+  if (streams <= 0 || hidden <= 0 || lowrank <= 0) {
+    throw Error(Error::Code::InvalidArgument, "prefill::hc_read_batch_cublas: invalid geometry");
+  }
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const long long width = streams * hidden;
+  const float inv_streams = 1.0f / static_cast<float>(streams);
+
+  // 1) xn[ntok, width]
+  hc_xn_batch_kernel<<<grid_ceil(ntok * streams, 8), kThreads, 0, s>>>(
+      stacks_dev, norm, streams, hidden, offset, eps, ntok, xn);
+  ck(cudaGetLastError(), "hc_xn_batch launch");
+
+  // 2) lo[ntok, lowrank] = silu((xn @ down^T) / streams)
+  cublas_gemm_nt(down, lowrank, width, xn, ntok, lo, use_fp16, stream);
+  const std::size_t n_lo = static_cast<std::size_t>(ntok) * static_cast<std::size_t>(lowrank);
+  hc_lo_epilogue_kernel<<<static_cast<unsigned>((n_lo + kThreads - 1) / kThreads), kThreads, 0,
+                          s>>>(lo, n_lo, inv_streams);
+  ck(cudaGetLastError(), "hc_lo_epilogue launch");
+
+  // 3) inject_out[ntok, streams] = 2 * sigmoid((xn @ inject_rows^T) / streams)
+  if (inject_rows != nullptr && inject_out != nullptr) {
+    cublas_gemm_nt(inject_rows, streams, width, xn, ntok, inject_out, use_fp16, stream);
+    const std::size_t n_inj = static_cast<std::size_t>(ntok) * static_cast<std::size_t>(streams);
+    hc_inject_epilogue_kernel<<<static_cast<unsigned>((n_inj + kThreads - 1) / kThreads), kThreads,
+                                0, s>>>(inject_out, n_inj, inv_streams);
+    ck(cudaGetLastError(), "hc_inject_epilogue launch");
+  }
+
+  // 4) 分块 gate_raw[bt, width] = lo[bt, lowrank] @ up[width, lowrank]^T → fused sigmoid_mix
+  constexpr long long kChunk = 512;
+  const long long chunk_max = std::min(ntok, kChunk);
+  float* gate_raw = nullptr;
+  {
+    int cur_dev = 0;
+    ck(cudaGetDevice(&cur_dev), "hc_read_batch_cublas getDevice");
+    auto& ctx = cublas_ctx();
+    std::lock_guard<std::mutex> lk(ctx.mu);
+    ctx.ensure_dev(cur_dev);
+    gate_raw = ctx.ensure_buf(ctx.hc_gate, ctx.hc_gate_cap,
+                              static_cast<std::size_t>(chunk_max) * static_cast<std::size_t>(width),
+                              "cublas hc_gate malloc");
+  }
+  for (long long t0 = 0; t0 < ntok; t0 += kChunk) {
+    const long long bt = std::min(kChunk, ntok - t0);
+    cublas_gemm_nt(up, width, lowrank, lo + t0 * lowrank, bt, gate_raw, use_fp16, stream);
+    const long long total = bt * hidden;
+    hc_gate_mixed_epilogue_kernel<<<static_cast<unsigned>((total + kThreads - 1) / kThreads),
+                                    kThreads, 0, s>>>(
+        gate_raw, xn + t0 * width, mixed + t0 * hidden, streams, hidden, bt);
+    ck(cudaGetLastError(), "hc_gate_mixed_epilogue launch");
+  }
 }
 }  // namespace pt10::model::prefill

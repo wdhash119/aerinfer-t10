@@ -53,6 +53,8 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/gpu_model.cu)
     target_sources(pt10_model PRIVATE gpu_ple.cu)
   endif()
   target_link_libraries(pt10_model PUBLIC pt10_kernels)
+  find_package(CUDAToolkit REQUIRED)
+  target_link_libraries(pt10_model PUBLIC CUDA::cublas)
   # T-9（M2-3 Phase B）：gpu_model 的 TP 入口用 TpWeightProvider/tp_allreduce_sum/tp_allgather_rows。
   if(TARGET pt10_parallel)
     target_link_libraries(pt10_model PUBLIC pt10_parallel)

@@ -86,6 +86,23 @@ void deinterleave_qgate_batch(const float* src, long long src_stride, float* q, 
                               long long q_stride, long long heads, long long head_dim,
                               long long ntok, void* stream);
 
+/// M18-1：cuBLAS 预填 GEMM（行主 Y[m, rows] = X[m, cols] * W[rows, cols]^T）。
+/// use_fp16=false 走 FP32 cublasSgemm；use_fp16=true 走 FP16 Tensor Core + FP32 累加。
+void cublas_gemm_nt(const float* w_f32, std::int64_t rows, std::int64_t cols, const float* x_f32,
+                    std::int64_t m, float* y_f32, bool use_fp16, void* stream);
+
+/// M18-1：返回当前设备可复用的 F32 临时显存（用于量化权重整块反量化后喂 cublas_gemm_nt）。
+float* cublas_f32_scratch(std::size_t n_floats);
+
+/// M18-1：cuBLAS 加速的预填批量 HC read（ntok >= 32）。
+/// 与 hc_read_batch 同签名/语义，内部用 cublas_gemm_nt 替代 lo+inject 与 gate 标量 GEMM，
+/// 并按 512-token 分块限制 gate_raw 临时显存（<= 16 MiB）。
+void hc_read_batch_cublas(const float* const* stacks_dev, const float* norm, const float* up,
+                          const float* down, const float* inject_rows, long long streams,
+                          long long hidden, long long lowrank, float offset, float eps,
+                          long long ntok, float* mixed, float* xn, float* lo, float* inject_out,
+                          bool use_fp16, void* stream);
+
 }  // namespace pt10::model::prefill
 
 #endif  // PT10_MODEL_GPU_PREFILL_BATCH_HPP
