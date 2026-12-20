@@ -1283,6 +1283,8 @@ class ReferenceEngine final : public Engine {
     Usage usage;
     RequestTelemetry tel;
     std::uint64_t tp_bytes_start = 0;
+    std::uint32_t prefill_done = 0;
+    bool prefilling = false;
     bool finished = false;
   };
 
@@ -1372,6 +1374,12 @@ class ReferenceEngine final : public Engine {
   void cb_loop() {
     const std::uint32_t max_slots =
         std::max<std::uint32_t>(1u, std::min<std::uint32_t>(max_concurrency_, backend_->max_slots()));
+    const std::uint32_t prefill_chunk = []() -> std::uint32_t {
+      const char* e = std::getenv("PT10_CB_PREFILL_CHUNK");
+      if (e == nullptr || e[0] == '\0') return 0u;
+      const long v = std::strtol(e, nullptr, 10);
+      return v >= 32 ? static_cast<std::uint32_t>(v) : 0u;
+    }();
     std::vector<bool> slot_busy(max_slots, false);
     std::vector<CbActive> active;
     active.reserve(max_slots);
@@ -1464,24 +1472,36 @@ class ReferenceEngine final : public Engine {
                 a.sampler_buf.observe(static_cast<std::uint32_t>(id));
               }
             }
-            backend_->step(prompt, 0, nullptr, &a.logits);
-            a.t_prefill = Clock::now();
-            a.usage.prefill_ms =
-                std::max(std::chrono::duration<double, std::milli>(a.t_prefill - next_job->t_start)
-                             .count(),
-                         1.0e-6);
-            a.pos = backend_->position();
-            const std::uint32_t tok =
-                sample_token(a.logits, next_job->params, a.sampler_buf, a.rng);
-            a.cur_token = static_cast<int>(tok);
-            cb_emit_token(a, tok);
+            if (prefill_chunk > 0 && prompt_len > prefill_chunk) {
+              // M22-2 Chunked Prefill：先预填首块 [0, prefill_chunk)；
+              // 传 &a.logits 保持 TP rank0 与 worker 集合通信协议严格对齐（仅末 token 算 lm_head，开销 <0.5ms）。
+              std::vector<int> chunk(prompt.begin(), prompt.begin() + prefill_chunk);
+              backend_->step(chunk, 0, nullptr, &a.logits);
+              a.pos = backend_->position();
+              a.prefill_done = prefill_chunk;
+              a.prefilling = true;
+            } else {
+              backend_->step(prompt, 0, nullptr, &a.logits);
+              a.t_prefill = Clock::now();
+              a.usage.prefill_ms =
+                  std::max(std::chrono::duration<double, std::milli>(a.t_prefill - next_job->t_start)
+                               .count(),
+                           1.0e-6);
+              a.pos = backend_->position();
+              const std::uint32_t tok =
+                  sample_token(a.logits, next_job->params, a.sampler_buf, a.rng);
+              a.cur_token = static_cast<int>(tok);
+              cb_emit_token(a, tok);
+            }
           }
 
           if (a.finished) {
             cb_finish_active(a);
             slot_busy[sid] = false;
           } else {
+            const bool chunked_admit = a.prefilling;
             active.push_back(std::move(a));
+            if (chunked_admit && active.size() > 1) break;
           }
         } catch (...) {
           slot_busy[sid] = false;
@@ -1503,11 +1523,12 @@ class ReferenceEngine final : public Engine {
         const char* e = std::getenv("PT10_CB_BATCH_DECODE");
         return e != nullptr && e[0] == '1' && e[1] == '\0';
       }();
+      bool ran_batch_decode = false;
       if (want_batch_decode && backend_->supports_decode_batch()) {
         std::vector<std::size_t> batch_idx;
         bool all_greedy = true;
         for (std::size_t i = 0; i < active.size(); ++i) {
-          if (!active[i].use_mtp) {
+          if (!active[i].use_mtp && !active[i].prefilling) {
             batch_idx.push_back(i);
             if (!active[i].job->params.greedy() ||
                 active[i].job->params.repetition_penalty != 1.0f) {
@@ -1516,6 +1537,7 @@ class ReferenceEngine final : public Engine {
           }
         }
         if (batch_idx.size() >= 2) {
+          ran_batch_decode = true;
           std::vector<int> sids, toks;
           std::vector<std::uint32_t> poss;
           sids.reserve(batch_idx.size());
@@ -1567,21 +1589,11 @@ class ReferenceEngine final : public Engine {
               ++i;
             }
           }
-          // 若全部活跃槽都已通过批解码推进，本轮直接进入下一迭代（检查新到达请求）
-          bool any_mtp = false;
-          for (const auto& a : active) {
-            if (a.use_mtp) {
-              any_mtp = true;
-              break;
-            }
-          }
-          if (!any_mtp) continue;
         }
       }
       for (std::size_t i = 0; i < active.size();) {
         auto& a = active[i];
-        if (want_batch_decode && backend_->supports_decode_batch() && !a.use_mtp &&
-            active.size() >= 2) {
+        if (a.prefilling || (ran_batch_decode && !a.use_mtp)) {
           ++i;
           continue;
         }
@@ -1634,6 +1646,68 @@ class ReferenceEngine final : public Engine {
             j->done = true;
           }
           j->cv.notify_one();
+        }
+      }
+
+      // 3. M22-2 Chunked Prefill 推进：每轮解码后推进至多 1 个预填中槽位的下一块，
+      // 保证活跃解码槽与长提示预填交错执行，不阻塞流式首包/帧间隔。
+      if (prefill_chunk > 0) {
+        for (std::size_t i = 0; i < active.size(); ++i) {
+          auto& a = active[i];
+          if (!a.prefilling) continue;
+          try {
+            if (a.job->cancel_flag != nullptr && a.job->cancel_flag->load()) {
+              a.usage.finish_reason = "cancelled";
+              a.cancelled = true;
+              a.prefilling = false;
+              a.t_prefill = Clock::now();
+              const std::uint32_t freed = a.slot_id;
+              cb_finish_active(a);
+              slot_busy[freed] = false;
+              active.erase(active.begin() + static_cast<std::ptrdiff_t>(i));
+              break;
+            }
+            const auto& prompt = *a.job->prompt;
+            const std::uint32_t prompt_len = static_cast<std::uint32_t>(prompt.size());
+            const std::uint32_t end =
+                std::min<std::uint32_t>(prompt_len, a.prefill_done + prefill_chunk);
+            const bool is_last = (end >= prompt_len);
+            std::vector<int> chunk(prompt.begin() + a.prefill_done, prompt.begin() + end);
+            backend_->select_slot(a.slot_id);
+            backend_->step(chunk, a.pos, nullptr, &a.logits);
+            a.pos = backend_->position();
+            a.prefill_done = end;
+            if (is_last) {
+              a.prefilling = false;
+              a.t_prefill = Clock::now();
+              a.usage.prefill_ms =
+                  std::max(std::chrono::duration<double, std::milli>(a.t_prefill - a.job->t_start)
+                               .count(),
+                           1.0e-6);
+              const std::uint32_t tok =
+                  sample_token(a.logits, a.job->params, a.sampler_buf, a.rng);
+              a.cur_token = static_cast<int>(tok);
+              cb_emit_token(a, tok);
+              if (a.finished) {
+                const std::uint32_t freed = a.slot_id;
+                cb_finish_active(a);
+                slot_busy[freed] = false;
+                active.erase(active.begin() + static_cast<std::ptrdiff_t>(i));
+              }
+            }
+          } catch (...) {
+            const std::uint32_t freed = a.slot_id;
+            auto j = a.job;
+            slot_busy[freed] = false;
+            active.erase(active.begin() + static_cast<std::ptrdiff_t>(i));
+            {
+              std::lock_guard<std::mutex> jlk(j->mu);
+              j->ex = std::current_exception();
+              j->done = true;
+            }
+            j->cv.notify_one();
+          }
+          break;
         }
       }
     }
