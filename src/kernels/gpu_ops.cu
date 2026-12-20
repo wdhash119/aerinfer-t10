@@ -1229,6 +1229,78 @@ __global__ void qsa_expand_mask_kernel(const int* __restrict__ picked, long long
   mask_out[pos] = (b < n_blocks && picked[b] != 0) ? (unsigned char)1 : (unsigned char)0;
 }
 
+__global__ void qsa_block_scores_batch_kernel(const float* __restrict__ q_heads_batch,
+                                              long long q_stride, const float* __restrict__ k_cache,
+                                              long long ntok, long long pos_base,
+                                              long long max_blocks, long long index_heads,
+                                              long long index_dim, long long block,
+                                              float* __restrict__ scores_batch) {
+  const long long t = (long long)blockIdx.y;
+  const long long b = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= ntok) return;
+  const long long center_pos = pos_base + t;
+  const long long n_blocks = center_pos / block + 1LL;
+  if (b >= n_blocks) return;
+  const long long begin = b * block;
+  const long long end = min((b + 1LL) * block, center_pos + 1LL);
+  const float* q_t = q_heads_batch + t * q_stride;
+  float best = -INFINITY;
+  for (long long pos = begin; pos < end; ++pos) {
+    const float* k = k_cache + pos * index_dim;
+    float s = 0.0f;
+    for (long long h = 0; h < index_heads; ++h) {
+      const float* q = q_t + h * index_dim;
+      for (long long d = 0; d < index_dim; ++d) s += q[d] * k[d];
+    }
+    if (s > best) best = s;
+  }
+  scores_batch[t * max_blocks + b] = best;
+}
+
+__global__ void qsa_pick_batch_kernel(const float* __restrict__ scores_batch, long long ntok,
+                                      long long pos_base, long long max_blocks, long long compress,
+                                      long long budget,
+                                      unsigned char* __restrict__ picked_batch) {
+  __shared__ float sh_scores[kQsaPickSharedScores];
+  const long long t = (long long)blockIdx.x;
+  if (t >= ntok) return;
+  const long long center_block = (pos_base + t) / compress;
+  const long long n_blocks = center_block + 1LL;
+  const float* scores = scores_batch + t * max_blocks;
+  unsigned char* picked = picked_batch + t * max_blocks;
+  const long long tid = threadIdx.x;
+  const bool use_shared = n_blocks <= (long long)kQsaPickSharedScores;
+  if (use_shared) {
+    for (long long b = tid; b < n_blocks; b += blockDim.x) sh_scores[b] = scores[b];
+    __syncthreads();
+  }
+  const float* sc = use_shared ? sh_scores : scores;
+  const bool all_selected = budget >= n_blocks;
+  for (long long b = tid; b < max_blocks; b += blockDim.x) {
+    if (b >= n_blocks) {
+      picked[b] = 0;
+      continue;
+    }
+    unsigned char sel = 0;
+    if (all_selected || b == center_block) {
+      sel = 1;
+    } else {
+      const float sb = sc[b];
+      long long rank = 0;
+      for (long long bb = 0; bb < n_blocks; ++bb) {
+        const float sbb = sc[bb];
+        if (sbb > sb || (sbb == sb && bb < b)) ++rank;
+      }
+      const float sc_center = sc[center_block];
+      const long long center_before =
+          (sc_center > sb || (sc_center == sb && center_block < b)) ? 1 : 0;
+      const long long non_center_before = rank - center_before;
+      sel = (non_center_before < budget - 1) ? 1 : 0;
+    }
+    picked[b] = sel;
+  }
+}
+
 __global__ void qsa_block_scores_dpos_kernel(const float* __restrict__ q_heads,
                                              const float* __restrict__ k_cache,
                                              const std::int32_t* __restrict__ d_pos,
@@ -2078,6 +2150,32 @@ void gpu_qsa_select_blocks_dpos(const float* q_heads, const float* k_cache,
   qsa_pick_dpos_kernel<<<1, kQsaPickThreads, 0, s>>>(scores, d_pos, compress_ratio, budget, picked,
                                                      (long long*)out_count);
   ck(cudaGetLastError(), "gpu_qsa_select_blocks_dpos pick launch");
+}
+
+void gpu_qsa_select_blocks_batch(const float* q_heads_batch, std::int64_t q_stride,
+                                 const float* k_cache, std::int64_t ntok, std::int64_t pos_base,
+                                 std::int64_t max_blocks, std::int64_t index_heads,
+                                 std::int64_t index_dim, std::int64_t compress_ratio,
+                                 std::int64_t block_budget, float* scores_batch,
+                                 unsigned char* picked_batch, void* stream) {
+  if (ntok <= 0) return;
+  if (q_heads_batch == nullptr || k_cache == nullptr || scores_batch == nullptr ||
+      picked_batch == nullptr || pos_base < 0 || max_blocks <= 0 || index_heads <= 0 ||
+      index_dim <= 0 || compress_ratio <= 0 || q_stride < index_heads * index_dim) {
+    throw Error(Error::Code::InvalidArgument, "gpu_qsa_select_blocks_batch: invalid geometry");
+  }
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const long long budget = block_budget > 0 ? block_budget : 1;
+  const dim3 sgrid((unsigned)((max_blocks + 63) / 64), (unsigned)ntok);
+  qsa_block_scores_batch_kernel<<<sgrid, 64, 0, s>>>(
+      q_heads_batch, (long long)q_stride, k_cache, (long long)ntok, (long long)pos_base,
+      (long long)max_blocks, (long long)index_heads, (long long)index_dim,
+      (long long)compress_ratio, scores_batch);
+  ck(cudaGetLastError(), "gpu_qsa_select_blocks_batch scores launch");
+  qsa_pick_batch_kernel<<<(unsigned)ntok, kQsaPickThreads, 0, s>>>(
+      scores_batch, (long long)ntok, (long long)pos_base, (long long)max_blocks,
+      (long long)compress_ratio, budget, picked_batch);
+  ck(cudaGetLastError(), "gpu_qsa_select_blocks_batch pick launch");
 }
 
 void gpu_qsa_expand_mask_dpos(const int* picked, std::int64_t compress, const std::int32_t* d_pos,

@@ -194,6 +194,17 @@ void gpu_qsa_expand_mask_dpos(const int* picked, std::int64_t compress, const st
                               std::int64_t max_pos, unsigned char* mask_out,
                               void* stream = nullptr);
 
+/// M25-2: 批量 QSA block 选择（Prefill 长上下文 pos >= qsa_topk 专用）：
+/// q_heads_batch [ntok, q_stride]（每行 index_heads * index_dim），k_cache [n_pos_max, index_dim]；
+/// 对 t ∈ [0, ntok)，center_pos = pos_base + t, n_blocks_t = center_pos / compress_ratio + 1；
+/// 输出 picked_batch [ntok, max_blocks]（unsigned char 0/1；越界块置 0），scores_batch [ntok, max_blocks]。
+void gpu_qsa_select_blocks_batch(const float* q_heads_batch, std::int64_t q_stride,
+                                 const float* k_cache, std::int64_t ntok, std::int64_t pos_base,
+                                 std::int64_t max_blocks, std::int64_t index_heads,
+                                 std::int64_t index_dim, std::int64_t compress_ratio,
+                                 std::int64_t block_budget, float* scores_batch,
+                                 unsigned char* picked_batch, void* stream = nullptr);
+
 /// HC 读（hyper-connection read）：残差流 xs [streams, hidden] -> xn [streams, hidden]。
 /// xn = xs / rms * (offset + norm)；lo = silu(down·xn / n)；gate = sigmoid(up·lo)；
 /// mixed = (1/n) Σ_c gate * xn。输出 mixed: [hidden]（供 mixer 用）。

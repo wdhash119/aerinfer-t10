@@ -1537,6 +1537,7 @@ struct TpStateCache {
   std::uint32_t n_layers = 0;
   std::uint32_t cached_position = 0;
   std::uint32_t cap_pos = 0;
+  std::uint32_t idx_cap_pos = 0;  ///< M25-1: Paged KV + QSA indexer 时的独立 indexer 容量
   std::uint32_t kv_local_dim = 0;
   std::uint32_t rep_dim = 0;   ///< heads_local * head_dim
   std::uint32_t idx_dim = 0;
@@ -1640,6 +1641,35 @@ inline bool tp_paged_kv_ensure_blocks(TpStateCache& c, std::uint32_t need_pos, i
   return true;
 }
 
+inline void tp_paged_kv_ensure_indexer(TpStateCache& c, std::uint32_t need_pos, bool preserve) {
+  if (!c.kv_paged || !c.indexer || c.idx_dim == 0 || need_pos <= c.idx_cap_pos) return;
+  const std::uint32_t new_cap =
+      std::max<std::uint32_t>(need_pos + 1024u, c.idx_cap_pos * 2u);
+  const std::size_t idx_bytes = static_cast<std::size_t>(new_cap) * c.idx_dim * sizeof(float);
+  std::vector<void*> old_ptrs;
+  old_ptrs.reserve(c.layers.size());
+  for (std::uint32_t l = 0; l < c.n_layers; ++l) {
+    if (!c.layer_full[l]) continue;
+    TpStateLayerDev& sl = c.layers[l];
+    float* ni = nullptr;
+    ck(cudaMalloc(reinterpret_cast<void**>(&ni), idx_bytes), "paged_kv grow indexer");
+    if (preserve && sl.indexer != nullptr && c.cached_position > 0) {
+      const std::size_t old_i =
+          static_cast<std::size_t>(c.cached_position) * c.idx_dim * sizeof(float);
+      ck(cudaMemcpyAsync(ni, sl.indexer, old_i, cudaMemcpyDeviceToDevice, 0),
+         "paged_kv copy indexer");
+    }
+    if (sl.indexer != nullptr) old_ptrs.push_back(sl.indexer);
+    sl.indexer = ni;
+  }
+  if (preserve && !old_ptrs.empty()) {
+    ck(cudaStreamSynchronize(0), "paged_kv grow indexer sync");
+  }
+  for (void* p : old_ptrs) cudaFree(p);
+  c.idx_cap_pos = new_cap;
+  ++c.alloc_gen;
+}
+
 inline void tp_state_cache_free_buffers(TpStateCache& c, int cur_dev) {
   const int old = c.device;
   bool switched = false;
@@ -1677,6 +1707,7 @@ inline void tp_state_cache_free_buffers(TpStateCache& c, int cur_dev) {
   c.layer_full.clear();
   c.kv_paged = false;
   c.page_block_size = 0;
+  c.idx_cap_pos = 0;
   c.device_bytes = 0;
   c.cap_pos = 0;
   c.valid = false;
@@ -4774,15 +4805,15 @@ void TpFastForward::state_cache_prepare(std::uint32_t max_pos, int dev,
   const std::uint32_t heads_local = layout.valid ? layout.heads_local : 0u;
   const std::uint32_t rep_dim = layout.valid ? heads_local * g_.head_dim : 0u;
   const std::uint32_t idx_dim = g_.idx_dim;
+  // M25-1: 所有 FP16 KV kernel 均原生支持任意 (gqa, q_head_base, kv_head_base) 映射，
+  // 移除旧的 q_head_base % gqa == 0 限制，使 TP4 全部 4 个 rank 统一启用 FP16/Paged KV，
+  // 根治 rank0 与 rank1..3 cap_pos 分叉导致的跨波次批解码 P2P 死锁并额外释放 rank1..3 约 1GB 显存。
   const bool want_kv_fp16 =
       parse_gpu_kv_fp16_enabled() && state_cache_resident_ && layout.valid &&
-      layout.kv_heads_local > 0 && (heads_local % layout.kv_heads_local == 0) &&
-      (layout.kv_heads_local == 1 ||
-       (layout.gqa > 0 && (layout.q_head_base % layout.gqa) == 0 &&
-        (layout.q_head_base / layout.gqa) == layout.kv_head_base));
+      layout.kv_heads_local > 0 && layout.gqa > 0;
   const std::uint32_t paged_blk_sz = parse_paged_kv_block_size();
   const bool want_kv_paged = want_kv_fp16 && parse_paged_kv_enabled() && dev >= 0 &&
-                             dev < kMaxPagedDevices && !g_.indexer &&
+                             dev < kMaxPagedDevices &&
                              tp_paged_kv_pool(dev).ensure_init(dev, g_.layer_full, kv_local_dim,
                                                                paged_blk_sz,
                                                                parse_paged_kv_budget_mb());
@@ -4866,6 +4897,7 @@ void TpFastForward::state_cache_prepare(std::uint32_t max_pos, int dev,
     sc.valid = false;
     sc.cached_position = 0;
     sc.cap_pos = 0;
+    sc.idx_cap_pos = 0;
     sc.device_bytes = 0;
   }
 
@@ -4950,6 +4982,9 @@ void TpFastForward::state_cache_prepare(std::uint32_t max_pos, int dev,
                     "tp_paged_kv_pool: out of physical KV blocks (increase PT10_PAGED_KV_MB)",
                     "need_pos=" + std::to_string(max_pos));
       }
+    }
+    if (g_.indexer && max_pos > sc.idx_cap_pos) {
+      tp_paged_kv_ensure_indexer(sc, max_pos, hit && sc.cached_position > 0);
     }
     sc.device_bytes = bytes_at(sc.cap_pos);
   } else if (max_pos > sc.cap_pos) {
@@ -5879,8 +5914,37 @@ void TpFastForward::full_attn_batch_step(const float* Xb, float* out_b) {
           static_cast<std::uint32_t>(pos_base_ll + batch_lo), nullptr);
     }
   }
+  // M25-2: QSA 块稀疏批量 FlashAttention Tensor Core（消除 pos >= 2048 逐 token 回退悬崖）
+  long long qsa_batch_lo = ntok;
+  long long qsa_batch_hi = ntok;
+  if (kv16 && qsa_sparse_on && dense_end < ntok && attn_batch_geom && (hd == 128 || hd == 256) &&
+      (w.kv_block_table == nullptr || (w.kv_block_size > 0 && (w.kv_block_size % 32) == 0))) {
+    const long long qsa_ntok = ntok - dense_end;
+    const long long qsa_pos_base = pos_base_ll + dense_end;
+    const long long compress = g_.idx_compress > 0 ? static_cast<long long>(g_.idx_compress) : 1LL;
+    const long long max_blocks = (pos_base_ll + ntok - 1LL) / compress + 1LL;
+    float* qsa_scores_b =
+        lalloc(static_cast<std::size_t>(qsa_ntok) * static_cast<std::size_t>(max_blocks),
+               "tp_fullb_qsa_scores");
+    auto* qsa_picked_b = static_cast<unsigned char*>(lpool_.alloc(
+        static_cast<std::size_t>(qsa_ntok) * static_cast<std::size_t>(max_blocks),
+        "tp_fullb_qsa_picked"));
+    kernels::gpu_qsa_select_blocks_batch(
+        idx_q + static_cast<std::size_t>(dense_end) * static_cast<std::size_t>(idx_stride),
+        idx_stride, sd_.indexer_keys, qsa_ntok, qsa_pos_base, max_blocks, idx_heads, idx_dim,
+        compress, g_.idx_budget_blocks, qsa_scores_b, qsa_picked_b, nullptr);
+    kernels::gpu_full_attn_batch_dense_kv_f16(
+        q_buf + static_cast<std::size_t>(dense_end) * qdim, qdim, w.kv_keys_f16, w.kv_values_f16,
+        kv_stride, static_cast<long long>(heads), static_cast<long long>(kv_heads),
+        static_cast<long long>(hd), gate_buf + static_cast<std::size_t>(dense_end) * qdim, qdim,
+        y_b + static_cast<std::size_t>(dense_end) * qdim, qdim, qsa_ntok,
+        static_cast<std::uint32_t>(qsa_pos_base), nullptr, w.gqa, w.q_head_base, w.kv_head_base,
+        w.kv_block_table, w.kv_block_size, qsa_picked_b, max_blocks, compress);
+    qsa_batch_lo = dense_end;
+    qsa_batch_hi = ntok;
+  }
   for (long long t = 0; t < ntok; ++t) {
-    if (t >= batch_lo && t < batch_hi) continue;
+    if ((t >= batch_lo && t < batch_hi) || (t >= qsa_batch_lo && t < qsa_batch_hi)) continue;
     const std::uint32_t pos = pos_base_ + static_cast<std::uint32_t>(t);
     const std::uint32_t n_pos = pos + 1;
     const unsigned char* dmask = nullptr;
@@ -10716,9 +10780,13 @@ bool TpFastForward::run_decode_batch(const std::vector<int>& slot_ids,
     }
     TpStateCache& sc = tp_state_cache_for(sid);
     if (sc.valid && sc.resident_owned && sc.resident_owner == &slot_states[sid] &&
-        sc.device == dev && sc.cached_position == positions[b] && sc.kv_paged &&
-        sc.cap_pos < positions[b] + 1u) {
-      if (!tp_paged_kv_ensure_blocks(sc, positions[b] + 1u, dev)) return false;
+        sc.device == dev && sc.cached_position == positions[b] && sc.kv_paged) {
+      if (sc.cap_pos < positions[b] + 1u) {
+        if (!tp_paged_kv_ensure_blocks(sc, positions[b] + 1u, dev)) return false;
+      }
+      if (g_.indexer && sc.idx_cap_pos < positions[b] + 1u) {
+        tp_paged_kv_ensure_indexer(sc, positions[b] + 1u, true);
+      }
     }
     if (!sc.valid || !sc.resident_owned || sc.resident_owner != &slot_states[sid] ||
         sc.device != dev || sc.cached_position != positions[b] ||
@@ -12205,9 +12273,13 @@ bool TpFastForward::run_mtp_batch_step(const std::vector<int>& slot_ids,
     }
     TpStateCache& sc = tp_state_cache_for(sid);
     if (sc.valid && sc.resident_owned && sc.resident_owner == &slot_states[sid] &&
-        sc.device == dev && sc.cached_position == positions[b] && sc.kv_paged &&
-        sc.cap_pos < positions[b] + n_verify) {
-      if (!tp_paged_kv_ensure_blocks(sc, positions[b] + n_verify, dev)) return false;
+        sc.device == dev && sc.cached_position == positions[b] && sc.kv_paged) {
+      if (sc.cap_pos < positions[b] + n_verify) {
+        if (!tp_paged_kv_ensure_blocks(sc, positions[b] + n_verify, dev)) return false;
+      }
+      if (g_.indexer && sc.idx_cap_pos < positions[b] + n_verify) {
+        tp_paged_kv_ensure_indexer(sc, positions[b] + n_verify, true);
+      }
     }
     if (!sc.valid || !sc.resident_owned || sc.resident_owner != &slot_states[sid] ||
         sc.device != dev || sc.cached_position != positions[b] ||
@@ -13060,7 +13132,7 @@ std::uint32_t gpu_tp_prefix_restore(int cache_id, GpuModelState& st) {
 
   const std::uint32_t paged_blk_sz = parse_paged_kv_block_size();
   const bool want_kv_paged = src.kv_fp16 && parse_paged_kv_enabled() && src.device >= 0 &&
-                             src.device < kMaxPagedDevices && !src.indexer &&
+                             src.device < kMaxPagedDevices &&
                              tp_paged_kv_pool(src.device).ensure_init(
                                  src.device, src.layer_full, src.kv_local_dim, paged_blk_sz,
                                  parse_paged_kv_budget_mb());
@@ -13094,6 +13166,7 @@ std::uint32_t gpu_tp_prefix_restore(int cache_id, GpuModelState& st) {
     sc.layer_full = src.layer_full;
     sc.layers.assign(src.n_layers, TpStateLayerDev{});
     sc.cap_pos = 0;
+    sc.idx_cap_pos = 0;
   }
 
   const std::uint32_t need_cap = src.pos + 256u;
@@ -13121,6 +13194,9 @@ std::uint32_t gpu_tp_prefix_restore(int cache_id, GpuModelState& st) {
     if (!tp_paged_kv_ensure_blocks(sc, src.pos, src.device)) {
       throw Error(Error::Code::InvalidArgument,
                   "gpu_tp_prefix_restore: out of paged KV blocks");
+    }
+    if (src.indexer && src.pos > sc.idx_cap_pos) {
+      tp_paged_kv_ensure_indexer(sc, src.pos, false);
     }
   } else if (sc.cap_pos < src.pos) {
     for (std::uint32_t l = 0; l < src.n_layers; ++l) {

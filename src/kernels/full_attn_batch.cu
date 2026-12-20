@@ -324,14 +324,16 @@ __device__ __forceinline__ void load_kv4_to_h2(const __half* src, __half2* dst) 
   dst[1] = s[1];
 }
 
-template <int HD, typename KvT = float>
+template <int HD, typename KvT = float, bool kQsaSparse = false>
 __global__ __launch_bounds__(128) void full_attn_flash_tc_kernel(
     const float* __restrict__ q_batch, long long q_stride, const KvT* __restrict__ keys,
     const KvT* __restrict__ values, long long kv_stride, long long n_heads,
     long long n_kv_heads, const float* __restrict__ gates, long long gate_stride,
     float* __restrict__ ys, long long y_stride, long long ntok, long long pos_base,
     long long gqa, long long q_head_base, long long kv_head_base,
-    const std::int32_t* __restrict__ block_table = nullptr, long long block_size = 0) {
+    const std::int32_t* __restrict__ block_table = nullptr, long long block_size = 0,
+    const unsigned char* __restrict__ qsa_picked_batch = nullptr, long long qsa_stride = 0,
+    long long qsa_compress = 1) {
   constexpr int kBr = 64;
   constexpr int kBc = 32;
   constexpr int kPad = 8;
@@ -340,6 +342,7 @@ __global__ __launch_bounds__(128) void full_attn_flash_tc_kernel(
   constexpr int kDBlocks = HD / 8;   // 16 (HD=128) or 32 (HD=256)
 
   __shared__ __align__(16) __half sh_kv[kBc * kLdm];
+  __shared__ int sh_tile_active;
 
   const long long q_tile = (long long)blockIdx.x;
   const long long h = (long long)blockIdx.y;
@@ -405,6 +408,29 @@ __global__ __launch_bounds__(128) void full_attn_flash_tc_kernel(
   constexpr int kTotalVec = kBc * kVecPerRow;
 
   for (long long kv_start = 0; kv_start < max_kv; kv_start += kBc) {
+    if (kQsaSparse) {
+      if (tid == 0) sh_tile_active = 0;
+      __syncthreads();
+      if (tid < kBr) {
+        const long long row = q_start + tid;
+        if (row < ntok) {
+          const long long kv_hi = (kv_start + kBc - 1 < max_kv) ? (kv_start + kBc - 1) : (max_kv - 1);
+          const long long qb_lo = kv_start / qsa_compress;
+          const long long qb_hi = kv_hi / qsa_compress;
+          const unsigned char* pm = qsa_picked_batch + row * qsa_stride;
+          int any = 0;
+          for (long long qb = qb_lo; qb <= qb_hi; ++qb) {
+            if (pm[qb] != 0) {
+              any = 1;
+              break;
+            }
+          }
+          if (any) sh_tile_active = 1;
+        }
+      }
+      __syncthreads();
+      if (sh_tile_active == 0) continue;
+    }
     const long long phys_base =
         (block_table != nullptr)
             ? (static_cast<long long>(block_table[kv_start / block_size]) * block_size +
@@ -451,7 +477,11 @@ __global__ __launch_bounds__(128) void full_attn_flash_tc_kernel(
     }
 
     // 4. 在线 Softmax（纯寄存器 4 线程 butterfly 归约）+ 打包 P 操作数
-    const bool need_mask = (kv_start + kBc - 1 > pos_base + q_start);
+    const bool need_mask = kQsaSparse || (kv_start + kBc - 1 > pos_base + q_start);
+    const unsigned char* __restrict__ pm0 =
+        (kQsaSparse && valid0) ? (qsa_picked_batch + row0 * qsa_stride) : nullptr;
+    const unsigned char* __restrict__ pm1 =
+        (kQsaSparse && valid1) ? (qsa_picked_batch + row1 * qsa_stride) : nullptr;
     float m0_loc = -INFINITY;
     float m1_loc = -INFINITY;
 #pragma unroll
@@ -459,10 +489,23 @@ __global__ __launch_bounds__(128) void full_attn_flash_tc_kernel(
       if (need_mask) {
         const long long col0 = kv_start + nb * 8 + 2 * tid_g;
         const long long col1 = col0 + 1;
-        s[nb][0] = (col0 <= q_pos0) ? (s[nb][0] * scale) : -INFINITY;
-        s[nb][1] = (col1 <= q_pos0) ? (s[nb][1] * scale) : -INFINITY;
-        s[nb][2] = (col0 <= q_pos1) ? (s[nb][2] * scale) : -INFINITY;
-        s[nb][3] = (col1 <= q_pos1) ? (s[nb][3] * scale) : -INFINITY;
+        if (kQsaSparse) {
+          const long long qb0 = col0 / qsa_compress;
+          const long long qb1 = col1 / qsa_compress;
+          const bool ok00 = (col0 <= q_pos0) && (pm0 != nullptr && pm0[qb0] != 0);
+          const bool ok01 = (col1 <= q_pos0) && (pm0 != nullptr && pm0[qb1] != 0);
+          const bool ok10 = (col0 <= q_pos1) && (pm1 != nullptr && pm1[qb0] != 0);
+          const bool ok11 = (col1 <= q_pos1) && (pm1 != nullptr && pm1[qb1] != 0);
+          s[nb][0] = ok00 ? (s[nb][0] * scale) : -INFINITY;
+          s[nb][1] = ok01 ? (s[nb][1] * scale) : -INFINITY;
+          s[nb][2] = ok10 ? (s[nb][2] * scale) : -INFINITY;
+          s[nb][3] = ok11 ? (s[nb][3] * scale) : -INFINITY;
+        } else {
+          s[nb][0] = (col0 <= q_pos0) ? (s[nb][0] * scale) : -INFINITY;
+          s[nb][1] = (col1 <= q_pos0) ? (s[nb][1] * scale) : -INFINITY;
+          s[nb][2] = (col0 <= q_pos1) ? (s[nb][2] * scale) : -INFINITY;
+          s[nb][3] = (col1 <= q_pos1) ? (s[nb][3] * scale) : -INFINITY;
+        }
       } else {
         s[nb][0] *= scale;
         s[nb][1] *= scale;
@@ -862,10 +905,13 @@ void gpu_full_attn_batch_dense_kv_f16(const float* q_batch, std::int64_t q_strid
                                       std::int64_t y_stride, std::int64_t ntok,
                                       std::uint32_t pos_base, void* stream, std::int64_t gqa,
                                       std::int64_t q_head_base, std::int64_t kv_head_base,
-                                      const std::int32_t* block_table, std::int64_t block_size) {
+                                      const std::int32_t* block_table, std::int64_t block_size,
+                                      const unsigned char* qsa_picked_batch,
+                                      std::int64_t qsa_stride, std::int64_t qsa_compress) {
   if (n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 ||
       (gqa <= 0 && n_heads % n_kv_heads != 0) || head_dim > 256 || ntok < 0 ||
-      (block_table != nullptr && block_size <= 0)) {
+      (block_table != nullptr && block_size <= 0) ||
+      (qsa_picked_batch != nullptr && (qsa_stride <= 0 || qsa_compress <= 0))) {
     throw Error(Error::Code::InvalidArgument, "gpu_full_attn_batch_dense_kv_f16: invalid args");
   }
   if (ntok == 0) return;
@@ -874,6 +920,32 @@ void gpu_full_attn_batch_dense_kv_f16(const float* q_batch, std::int64_t q_strid
   const __half* kf = static_cast<const __half*>(keys_f16);
   const __half* vf = static_cast<const __half*>(values_f16);
   const long long pos_base_ll = (long long)pos_base;
+  if (qsa_picked_batch != nullptr) {
+    if (!(head_dim == 128 || head_dim == 256) || (q_stride % 4 != 0) || (kv_stride % 4 != 0) ||
+        (block_table != nullptr && (block_size <= 0 || (block_size % 32) != 0))) {
+      throw Error(Error::Code::InvalidArgument,
+                  "gpu_full_attn_batch_dense_kv_f16: unsupported QSA flash_tc geometry");
+    }
+    const dim3 fgrid((unsigned)((ntok + 63) / 64), (unsigned)n_heads);
+    const dim3 fblock(128);
+    if (head_dim == 128) {
+      full_attn_flash_tc_kernel<128, __half, true><<<fgrid, fblock, 0, s>>>(
+          q_batch, (long long)q_stride, kf, vf, (long long)kv_stride, (long long)n_heads,
+          (long long)n_kv_heads, gates, (long long)gate_stride, ys, (long long)y_stride,
+          (long long)ntok, pos_base_ll, eff_gqa, (long long)q_head_base, (long long)kv_head_base,
+          block_table, (long long)block_size, qsa_picked_batch, (long long)qsa_stride,
+          (long long)qsa_compress);
+    } else {
+      full_attn_flash_tc_kernel<256, __half, true><<<fgrid, fblock, 0, s>>>(
+          q_batch, (long long)q_stride, kf, vf, (long long)kv_stride, (long long)n_heads,
+          (long long)n_kv_heads, gates, (long long)gate_stride, ys, (long long)y_stride,
+          (long long)ntok, pos_base_ll, eff_gqa, (long long)q_head_base, (long long)kv_head_base,
+          block_table, (long long)block_size, qsa_picked_batch, (long long)qsa_stride,
+          (long long)qsa_compress);
+    }
+    ck(cudaGetLastError(), "gpu_full_attn_batch_dense_kv_f16 qsa flash_tc launch");
+    return;
+  }
   if (prefill_flash_attn_enabled() && ntok >= 64 && (head_dim == 128 || head_dim == 256) &&
       (q_stride % 4 == 0) && (kv_stride % 4 == 0) &&
       (block_table == nullptr || (block_size > 0 && (block_size % 32) == 0)) &&

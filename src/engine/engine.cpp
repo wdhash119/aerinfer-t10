@@ -1490,7 +1490,9 @@ class ReferenceEngine final : public Engine {
         std::max<std::uint32_t>(1u, std::min<std::uint32_t>(max_concurrency_, backend_->max_slots()));
     const std::uint32_t prefill_chunk = []() -> std::uint32_t {
       const char* e = std::getenv("PT10_CB_PREFILL_CHUNK");
-      if (e == nullptr || e[0] == '\0') return 0u;
+      // M25-2: 默认 2048 线性分块预填（<=2048 无切分零开销，>2048 激活 O(2048) 有界且可与解码交错）；
+      // 显式设 PT10_CB_PREFILL_CHUNK=0 可关闭。
+      if (e == nullptr || e[0] == '\0') return 2048u;
       const long v = std::strtol(e, nullptr, 10);
       return v >= 32 ? static_cast<std::uint32_t>(v) : 0u;
     }();
@@ -1627,7 +1629,7 @@ class ReferenceEngine final : public Engine {
             }
             const std::uint32_t rem_prompt = prompt_len - prefix_hit_len;
             if (prefill_chunk > 0 && rem_prompt > prefill_chunk) {
-              // M22-2 Chunked Prefill：先预填首块 [prefix_hit_len, prefix_hit_len + prefill_chunk)；
+              // M22-2 / M25-2 Chunked Prefill：先预填首块 [prefix_hit_len, prefix_hit_len + prefill_chunk)；
               // 传 &a.logits 保持 TP rank0 与 worker 集合通信协议严格对齐（仅末 token 算 lm_head，开销 <0.5ms）。
               std::vector<int> chunk(prompt.begin() + prefix_hit_len,
                                      prompt.begin() + prefix_hit_len + prefill_chunk);
@@ -1635,6 +1637,22 @@ class ReferenceEngine final : public Engine {
               a.pos = backend_->position();
               a.prefill_done = prefix_hit_len + prefill_chunk;
               a.prefilling = true;
+              if (prefix_cache_on && !prefix_index.empty() && a.prefill_done >= prefix_block &&
+                  (a.prefill_done % prefix_block) == 0u && a.prefill_done > prefix_hit_len) {
+                std::size_t victim = 0;
+                for (std::size_t ci = 0; ci < prefix_index.size(); ++ci) {
+                  if (!prefix_index[ci].valid) {
+                    victim = ci;
+                    break;
+                  }
+                  if (prefix_index[ci].lru < prefix_index[victim].lru) victim = ci;
+                }
+                backend_->prefix_save(static_cast<std::uint32_t>(victim));
+                prefix_index[victim].valid = true;
+                prefix_index[victim].tokens.assign(prompt.begin(),
+                                                   prompt.begin() + a.prefill_done);
+                prefix_index[victim].lru = ++prefix_lru_tick;
+              }
             } else {
               const std::uint32_t aligned_cache_len =
                   (prefix_cache_on && !prefix_index.empty() && prompt_len > prefix_block)
