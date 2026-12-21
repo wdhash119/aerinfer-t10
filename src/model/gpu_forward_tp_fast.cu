@@ -5690,7 +5690,10 @@ void TpFastForward::full_attn_step(std::uint32_t pos, const float* xn, float* ou
   const std::uint32_t n_heads = g_.n_heads;
   const std::uint32_t hd = g_.head_dim;
   const std::uint32_t n_pos = pos + 1;
-  const std::int64_t ipos = static_cast<std::int64_t>(pos);
+  const int mrope_d = pt10::vision::has_active_embeddings()
+                          ? pt10::vision::active_mrope_delta()
+                          : 0;
+  const std::int64_t ipos = static_cast<std::int64_t>(pos) + static_cast<std::int64_t>(mrope_d);
   if (w.q_head_base + w.heads_local > n_heads) {
     throw Error(Error::Code::Internal, "gpu_model tp: local q heads overflow");
   }
@@ -6068,10 +6071,38 @@ void TpFastForward::full_attn_batch_step(const float* Xb, float* out_b) {
     gemv_multi_dev_xf16(w.idx_k, Xb_f16, Xb, ntok,
                         sd_.indexer_keys + static_cast<std::size_t>(pos_base_) * g_.idx_dim);
   }
+  // P11: 视觉 prompt 启用 Qwen4exp interleaved 3D M-RoPE ([T, H, W], sections=[11, 11, 10])。
+  std::int32_t* d_pos_thw = nullptr;
+  int mrope_sec_h = 0, mrope_sec_w = 0;
+  if (pt10::vision::has_active_embeddings()) {
+    std::vector<std::int32_t> pos_thw;
+    int mrope_delta = 0;
+    if (pt10::vision::build_mrope_positions(tokens_, pos_base_ll, pos_thw, &mrope_delta)) {
+      const std::size_t n_bytes = pos_thw.size() * sizeof(std::int32_t);
+      d_pos_thw = reinterpret_cast<std::int32_t*>(ppool_.alloc(n_bytes, "tp_fullb_mrope_pos"));
+      h2d(d_pos_thw, pos_thw.data(), n_bytes, "tp mrope pos H2D");
+      if (g_.rotary_dim == 64) {
+        mrope_sec_h = 11;
+        mrope_sec_w = 10;
+      } else {
+        mrope_sec_h = static_cast<int>(g_.rotary_dim / 6);
+        mrope_sec_w = static_cast<int>(g_.rotary_dim / 6);
+      }
+    }
+  }
+  auto apply_rope = [&](float* base, long long stride, long long rows, long long hd_v,
+                        long long rdim) {
+    if (d_pos_thw != nullptr) {
+      prefill::mrope_batch(base, stride, rows, hd_v, rdim, g_.rope_theta, d_pos_thw,
+                           mrope_sec_h, mrope_sec_w, ntok, nullptr);
+    } else {
+      prefill::rope_batch(base, stride, rows, hd_v, rdim, g_.rope_theta, pos_base_ll, ntok,
+                          nullptr);
+    }
+  };
   prefill::rmsnorm_batch(keys_base, kv_stride, w.k_norm, kv_heads, hd, g_.eps, ntok, keys_base,
                          kv_stride, nullptr);
-  prefill::rope_batch(keys_base, kv_stride, kv_heads, hd, g_.rotary_dim, g_.rope_theta,
-                      pos_base_ll, ntok, nullptr);
+  apply_rope(keys_base, kv_stride, kv_heads, hd, g_.rotary_dim);
   if (kv16) {
     const std::size_t n_kv = ntok_ * w.kv_local_dim;
     const unsigned int blks = static_cast<unsigned int>((n_kv + 255u) / 256u);
@@ -6091,18 +6122,15 @@ void TpFastForward::full_attn_batch_step(const float* Xb, float* out_b) {
     float* ik_base = sd_.indexer_keys + static_cast<std::size_t>(pos_base_) * g_.idx_dim;
     prefill::rmsnorm_batch(idx_q, idx_stride, w.idx_q_norm, idx_heads, idx_dim, g_.eps, ntok,
                            idx_q, idx_stride, nullptr);
-    prefill::rope_batch(idx_q, idx_stride, idx_heads, idx_dim, idx_dim, g_.rope_theta,
-                        pos_base_ll, ntok, nullptr);
+    apply_rope(idx_q, idx_stride, idx_heads, idx_dim, idx_dim);
     prefill::rmsnorm_batch(ik_base, idx_dim, w.idx_k_norm, 1, idx_dim, g_.eps, ntok, ik_base,
                            idx_dim, nullptr);
-    prefill::rope_batch(ik_base, idx_dim, 1, idx_dim, idx_dim, g_.rope_theta, pos_base_ll, ntok,
-                        nullptr);
+    apply_rope(ik_base, idx_dim, 1, idx_dim, idx_dim);
   }
   prefill::deinterleave_qgate_batch(qgate, 2 * qdim, q_buf, gate_buf, qdim, heads, hd, ntok,
                                     nullptr);
   prefill::rmsnorm_batch(q_buf, qdim, w.q_norm, heads, hd, g_.eps, ntok, q_buf, qdim, nullptr);
-  prefill::rope_batch(q_buf, qdim, heads, hd, g_.rotary_dim, g_.rope_theta, pos_base_ll, ntok,
-                      nullptr);
+  apply_rope(q_buf, qdim, heads, hd, g_.rotary_dim);
 
   // 本层新位置一次展开到 GQA rep 视图（FP16 模式直接 GQA 索引，无需展开）。
   if (!kv16) launch_expand_kv(w, pos_base_, ntok_);

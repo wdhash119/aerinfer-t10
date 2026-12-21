@@ -74,6 +74,12 @@ void rope_batch(float* base, long long token_stride, long long rows_per_token, l
                 long long rotary_dim, float theta, long long pos_base, long long ntok,
                 void* stream);
 
+/// 批 interleaved 3D M-RoPE（Qwen3-VL / Qwen4exp，sections=[T,H,W] 如 [11,11,10]）。
+/// pos_thw_dev: 设备端 [ntok, 3] int32 (t, h, w)；当 t==h==w 时与 rope_batch 等价。
+void mrope_batch(float* base, long long token_stride, long long rows_per_token, long long head_dim,
+                 long long rotary_dim, float theta, const std::int32_t* pos_thw_dev,
+                 int sec_h, int sec_w, long long ntok, void* stream);
+
 /// 批 deinterleave qgate：src [ntok, 2*q_dim] → q/gate [ntok, q_dim]（q_dim=heads*head_dim）。
 
 /// M10-1（T-55）：无 host 校验的行 gather（设备 kernel）：Y[j, c] = X[idx[j], c]，

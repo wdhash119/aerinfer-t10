@@ -1525,6 +1525,37 @@ __global__ void rope_batch_kernel(float* __restrict__ base, long long token_stri
   }
 }
 
+__global__ void mrope_batch_kernel(float* __restrict__ base, long long token_stride,
+                                   long long rows_per_token, long long head_dim, long long rotary_dim,
+                                   float theta, const std::int32_t* __restrict__ pos_thw,
+                                   int sec_h, int sec_w, long long ntok) {
+  const long long tasks = ntok * rows_per_token;
+  const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= tasks) return;
+  const long long t = idx / rows_per_token;
+  const long long r = idx % rows_per_token;
+  float* head = base + t * token_stride + r * head_dim;
+  const long long half = rotary_dim / 2;
+  if (rotary_dim < 2 || rotary_dim > head_dim) return;
+  for (long long j = 0; j < half; ++j) {
+    int p_axis = 0;
+    if (sec_h > 0 && sec_w > 0) {
+      if ((j % 3 == 1) && j < 3 * sec_h) p_axis = 1;
+      else if ((j % 3 == 2) && j < 3 * sec_w) p_axis = 2;
+    }
+    const long long position = pos_thw[t * 3 + p_axis];
+    const float exponent = 2.0f * (float)j / (float)(half * 2);
+    const float inv_freq = 1.0f / powf(theta, exponent);
+    const float angle = (float)position * inv_freq;
+    const float c = cosf(angle);
+    const float s = sinf(angle);
+    const float a = head[j];
+    const float b = head[j + half];
+    head[j] = a * c - b * s;
+    head[j + half] = b * c + a * s;
+  }
+}
+
 __global__ void deinterleave_qgate_batch_kernel(const float* __restrict__ src, long long src_stride,
                                                 float* __restrict__ q, float* __restrict__ gate,
                                                 long long q_stride, long long heads,
@@ -1863,6 +1894,21 @@ void rope_batch(float* base, long long token_stride, long long rows_per_token, l
   rope_batch_kernel<<<grid_ceil(ntok * rows_per_token, kThreads), kThreads, 0, s>>>(
       base, token_stride, rows_per_token, head_dim, rotary_dim, theta, pos_base, ntok);
   ck(cudaGetLastError(), "rope_batch launch");
+}
+
+void mrope_batch(float* base, long long token_stride, long long rows_per_token, long long head_dim,
+                 long long rotary_dim, float theta, const std::int32_t* pos_thw_dev,
+                 int sec_h, int sec_w, long long ntok, void* stream) {
+  if (ntok <= 0) return;
+  if (rows_per_token <= 0 || head_dim <= 0 || rotary_dim < 2 || rotary_dim > head_dim ||
+      pos_thw_dev == nullptr) {
+    throw Error(Error::Code::InvalidArgument, "prefill::mrope_batch: invalid geometry");
+  }
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  mrope_batch_kernel<<<grid_ceil(ntok * rows_per_token, kThreads), kThreads, 0, s>>>(
+      base, token_stride, rows_per_token, head_dim, rotary_dim, theta, pos_thw_dev, sec_h, sec_w,
+      ntok);
+  ck(cudaGetLastError(), "mrope_batch launch");
 }
 
 void deinterleave_qgate_batch(const float* src, long long src_stride, float* q, float* gate,
