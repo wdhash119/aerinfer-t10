@@ -43,6 +43,7 @@
 //     选实现不改数值），故合成 TP2/TP4 与真实 TP4 强制 batch vs 旧路径 logits/hidden/state
 //     diff = 0.000e+00（rounds/exchange 计数保持 M8-3 值）。
 #include "gpu_tp_dev.hpp"
+#include "kv_quant_gpu.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1350,6 +1351,13 @@ inline bool parse_gpu_kv_fp16_enabled() {
   return e != nullptr && e[0] == '1' && e[1] == '\0';
 }
 
+// P5: GPU KV Cache 量化格式开关（PT10_KV_DTYPE=f16|int8|q8_0|rk8v4|rk4v4|sealkv）。
+inline pt10::gpu_kv::GpuKvFormat parse_gpu_kv_dtype() {
+  const char* e = std::getenv("PT10_KV_DTYPE");
+  if (e == nullptr || e[0] == '\0') return pt10::gpu_kv::GpuKvFormat::F16;
+  return pt10::gpu_kv::parse_format_name(e);
+}
+
 __global__ void copy_kv_f32_to_f16_kernel(const float* __restrict__ k_src,
                                           const float* __restrict__ v_src,
                                           __half* __restrict__ k_dst,
@@ -1465,12 +1473,41 @@ struct TpPagedKvPool {
   std::uint32_t n_layers = 0;
   std::uint32_t n_full_layers = 0;
   std::uint32_t kv_local_dim = 0;
+  std::uint32_t head_dim = 0;
   std::uint32_t block_size = 0;
   std::uint32_t num_blocks = 0;
+  pt10::gpu_kv::GpuKvFormat kv_fmt = pt10::gpu_kv::GpuKvFormat::F16;
+  std::size_t k_qrow_bytes = 0;
+  std::size_t v_qrow_bytes = 0;
   std::vector<int> layer_to_full;
   __half* k_pool = nullptr;
   __half* v_pool = nullptr;
+  std::uint8_t* k_qpool = nullptr;
+  std::uint8_t* v_qpool = nullptr;
   std::vector<std::int32_t> free_blocks;
+
+  static std::size_t calc_k_plane_bytes(pt10::gpu_kv::GpuKvFormat fmt, std::uint32_t kvd) {
+    using namespace pt10::gpu_kv;
+    switch (fmt) {
+      case GpuKvFormat::Q8_0: return q8_0_plane_bytes(static_cast<int>(kvd));
+      case GpuKvFormat::RK8V4: return rk8v4_k_plane_bytes(static_cast<int>(kvd));
+      case GpuKvFormat::RK4V4: return rk4v4_k_plane_bytes(static_cast<int>(kvd));
+      case GpuKvFormat::SEALKV: return sealkv_k_plane_bytes(static_cast<int>(kvd));
+      case GpuKvFormat::F16:
+      default: return static_cast<std::size_t>(kvd) * sizeof(__half);
+    }
+  }
+  static std::size_t calc_v_plane_bytes(pt10::gpu_kv::GpuKvFormat fmt, std::uint32_t kvd) {
+    using namespace pt10::gpu_kv;
+    switch (fmt) {
+      case GpuKvFormat::Q8_0: return q8_0_plane_bytes(static_cast<int>(kvd));
+      case GpuKvFormat::RK8V4:
+      case GpuKvFormat::RK4V4:
+      case GpuKvFormat::SEALKV: return i4_g32_v_plane_bytes(static_cast<int>(kvd));
+      case GpuKvFormat::F16:
+      default: return static_cast<std::size_t>(kvd) * sizeof(__half);
+    }
+  }
 
   std::size_t layer_stride_elems() const {
     return static_cast<std::size_t>(num_blocks) * static_cast<std::size_t>(block_size) *
@@ -1482,28 +1519,94 @@ struct TpPagedKvPool {
   __half* v_layer(std::uint32_t l) const {
     return v_pool + static_cast<std::size_t>(layer_to_full[l]) * layer_stride_elems();
   }
+  std::size_t k_qlayer_stride_bytes() const {
+    return static_cast<std::size_t>(num_blocks) * static_cast<std::size_t>(block_size) *
+           k_qrow_bytes;
+  }
+  std::size_t v_qlayer_stride_bytes() const {
+    return static_cast<std::size_t>(num_blocks) * static_cast<std::size_t>(block_size) *
+           v_qrow_bytes;
+  }
+  std::uint8_t* k_qlayer(std::uint32_t l) const {
+    return k_qpool + static_cast<std::size_t>(layer_to_full[l]) * k_qlayer_stride_bytes();
+  }
+  std::uint8_t* v_qlayer(std::uint32_t l) const {
+    return v_qpool + static_cast<std::size_t>(layer_to_full[l]) * v_qlayer_stride_bytes();
+  }
+
+  bool compress_block_to_qpool(std::uint32_t l, std::int32_t phys_blk,
+                               cudaStream_t stream = nullptr) const {
+    if (k_qpool == nullptr || v_qpool == nullptr || kv_fmt == pt10::gpu_kv::GpuKvFormat::F16) {
+      return false;
+    }
+    if (l >= n_layers || layer_to_full[l] < 0 || phys_blk < 0 ||
+        static_cast<std::uint32_t>(phys_blk) >= num_blocks) {
+      return false;
+    }
+    const std::size_t tok_off = static_cast<std::size_t>(phys_blk) * block_size;
+    const __half* k_src = k_layer(l) + tok_off * kv_local_dim;
+    const __half* v_src = v_layer(l) + tok_off * kv_local_dim;
+    std::uint8_t* k_dst = k_qlayer(l) + tok_off * k_qrow_bytes;
+    std::uint8_t* v_dst = v_qlayer(l) + tok_off * v_qrow_bytes;
+    const int hd = head_dim > 0 ? static_cast<int>(head_dim) : static_cast<int>(kv_local_dim);
+    ck(pt10::gpu_kv::launch_kv_quant_encode(kv_fmt, k_src, v_src, k_dst, v_dst,
+                                            static_cast<int>(block_size),
+                                            static_cast<int>(kv_local_dim), hd, stream),
+       "paged_kv quant encode");
+    return true;
+  }
+
+  bool decompress_block_from_qpool(std::uint32_t l, std::int32_t phys_blk,
+                                   cudaStream_t stream = nullptr) const {
+    if (k_qpool == nullptr || v_qpool == nullptr || kv_fmt == pt10::gpu_kv::GpuKvFormat::F16) {
+      return false;
+    }
+    if (l >= n_layers || layer_to_full[l] < 0 || phys_blk < 0 ||
+        static_cast<std::uint32_t>(phys_blk) >= num_blocks) {
+      return false;
+    }
+    const std::size_t tok_off = static_cast<std::size_t>(phys_blk) * block_size;
+    const std::uint8_t* k_src = k_qlayer(l) + tok_off * k_qrow_bytes;
+    const std::uint8_t* v_src = v_qlayer(l) + tok_off * v_qrow_bytes;
+    __half* k_dst = k_layer(l) + tok_off * kv_local_dim;
+    __half* v_dst = v_layer(l) + tok_off * kv_local_dim;
+    const int hd = head_dim > 0 ? static_cast<int>(head_dim) : static_cast<int>(kv_local_dim);
+    ck(pt10::gpu_kv::launch_kv_quant_decode(kv_fmt, k_src, v_src, k_dst, v_dst,
+                                            static_cast<int>(block_size),
+                                            static_cast<int>(kv_local_dim), hd, stream),
+       "paged_kv quant decode");
+    return true;
+  }
 
   bool ensure_init(int dev, const std::vector<bool>& layer_full, std::uint32_t kvd,
-                   std::uint32_t blk_sz, std::size_t budget_mb) {
+                   std::uint32_t blk_sz, std::size_t budget_mb, std::uint32_t hd = 0) {
     std::lock_guard<std::mutex> lk(mu);
     std::uint32_t nf = 0;
     for (bool f : layer_full) {
       if (f) ++nf;
     }
     if (dev < 0 || nf == 0 || kvd == 0 || blk_sz == 0) return false;
+    const auto want_fmt = parse_gpu_kv_dtype();
     if (k_pool != nullptr && device == dev && n_layers == layer_full.size() &&
-        n_full_layers == nf && kv_local_dim == kvd && block_size == blk_sz) {
+        n_full_layers == nf && kv_local_dim == kvd && block_size == blk_sz &&
+        kv_fmt == want_fmt) {
       return true;
     }
-    if (k_pool != nullptr) {
+    if (k_pool != nullptr || k_qpool != nullptr) {
       int cur = -1;
       (void)cudaGetDevice(&cur);
       if (device >= 0 && cur != device) (void)cudaSetDevice(device);
-      cudaFree(k_pool);
-      cudaFree(v_pool);
+      if (k_pool != nullptr) cudaFree(k_pool);
+      if (v_pool != nullptr) cudaFree(v_pool);
+      if (k_qpool != nullptr) cudaFree(k_qpool);
+      if (v_qpool != nullptr) cudaFree(v_qpool);
       if (cur >= 0 && cur != device) (void)cudaSetDevice(cur);
       k_pool = nullptr;
       v_pool = nullptr;
+      k_qpool = nullptr;
+      v_qpool = nullptr;
+      k_qrow_bytes = 0;
+      v_qrow_bytes = 0;
       free_blocks.clear();
       num_blocks = 0;
     }
@@ -1518,13 +1621,41 @@ struct TpPagedKvPool {
         static_cast<std::size_t>(nf) * nb * blk_sz * kvd * sizeof(__half);
     ck(cudaMalloc(reinterpret_cast<void**>(&k_pool), half_bytes), "paged_kv k_pool");
     ck(cudaMalloc(reinterpret_cast<void**>(&v_pool), half_bytes), "paged_kv v_pool");
+    std::size_t qk_row = 0;
+    std::size_t qv_row = 0;
+    std::size_t k_qbytes = 0;
+    std::size_t v_qbytes = 0;
+    if (want_fmt != pt10::gpu_kv::GpuKvFormat::F16) {
+      qk_row = calc_k_plane_bytes(want_fmt, kvd);
+      qv_row = calc_v_plane_bytes(want_fmt, kvd);
+      k_qbytes = static_cast<std::size_t>(nf) * nb * blk_sz * qk_row;
+      v_qbytes = static_cast<std::size_t>(nf) * nb * blk_sz * qv_row;
+      ck(cudaMalloc(reinterpret_cast<void**>(&k_qpool), k_qbytes), "paged_kv k_qpool");
+      ck(cudaMalloc(reinterpret_cast<void**>(&v_qpool), v_qbytes), "paged_kv v_qpool");
+      if (dev == 0) {
+        const std::size_t f16_b = static_cast<std::size_t>(kvd) * 2u * sizeof(__half);
+        const std::size_t q_b = qk_row + qv_row;
+        const double ratio = f16_b > 0 ? static_cast<double>(q_b) / static_cast<double>(f16_b) : 1.0;
+        std::fprintf(stderr,
+                     "[aerinfer] TpPagedKvPool quantized backing enabled: fmt=%s blocks=%u "
+                     "tok/layer=%u q_bytes/tok=%zu (%.3fx F16, f16=%zu) qpool=%.1f MiB\n",
+                     pt10::gpu_kv::format_name(want_fmt), static_cast<unsigned>(nb),
+                     static_cast<unsigned>(nb * blk_sz), q_b, ratio, f16_b,
+                     static_cast<double>(k_qbytes + v_qbytes) / (1024.0 * 1024.0));
+        std::fflush(stderr);
+      }
+    }
     if (cur >= 0 && cur != dev) (void)cudaSetDevice(cur);
     device = dev;
     n_layers = static_cast<std::uint32_t>(layer_full.size());
     n_full_layers = nf;
     kv_local_dim = kvd;
+    head_dim = hd;
     block_size = blk_sz;
     num_blocks = static_cast<std::uint32_t>(nb);
+    kv_fmt = want_fmt;
+    k_qrow_bytes = qk_row;
+    v_qrow_bytes = qv_row;
     layer_to_full.assign(n_layers, -1);
     int fi = 0;
     for (std::uint32_t l = 0; l < n_layers; ++l) {
@@ -4878,7 +5009,8 @@ void TpFastForward::state_cache_prepare(std::uint32_t max_pos, int dev,
                              dev < kMaxPagedDevices &&
                              tp_paged_kv_pool(dev).ensure_init(dev, g_.layer_full, kv_local_dim,
                                                                paged_blk_sz,
-                                                               parse_paged_kv_budget_mb());
+                                                               parse_paged_kv_budget_mb(),
+                                                               g_.head_dim);
   auto bytes_at = [&](std::uint32_t cap) -> std::size_t {
     std::size_t b = 0;
     for (std::uint32_t l = 0; l < g_.n_layers; ++l) {
