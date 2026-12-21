@@ -16,6 +16,8 @@
 | **M25–M26** | 修复跨波次非对称长度死锁、Batched QSA FlashAttn TC、打通 Paged KV + Indexer 路径 Chunk-0 Prefix Cache 命中跳算、32K 显存池即时回收 | 32K 连续多请求显存零泄漏稳定运行，Chunk-0 命中可跳过重复预填充 | `M25.md`–`M26.md` |
 | **M27** | QSA 块选打分全面 Tensor Core 化（`qsa_block_scores_tc_c4_kernel`）与 O(N) Radix Top-K（`qsa_pick_batch_kernel`） | 32K TTFT `100.5 s → 21.5 s`（**4.66×–4.69×**）；QSA 占比降至 `1.14%` | `M27.md` |
 | **M28** | MoE 路由专家全链路 FP16 Tensor Core GEMM、融合 `gather`/`SiLU*mul`、`hc_xn_batch_f16_kernel` 与兄弟投影共享 `Xb_f16` | `volta_sgemm` **-93.1%**、`f32_to_f16` **-69.9%**；16K TTFT `10.18 s → 8.42 s`（**1,951 tok/s**），32K TTFT `21.5 s → 18.1 s`（**1,816 tok/s**） | `M28.md` |
+| **M29** | `gdn_conv_silu_batch` 2D 并行化、HC 向量化单遍融合、MoE `add_scaled_slots_dev` 单遍融合 | `gdn_conv` **9.37×**、`hc_xn_f16` **1.93×**、MoE combine **6.24×**；16K `7.31 s`（**2,249 tok/s**），32K `15.53 s`（**2,115 tok/s**） | `M29.md` |
+| **M30** | 拓扑感知 2 级层级（`PIX` 配对 + `PHB` 配对）FP16 AllReduce（`pushreduce_f16_hier_kernel`） | 跨 `PHB` 流量减半、AllReduce **-18.0%**；16K **`6.98 s`（2,354 tok/s）**，32K **`14.83 s`（2,214 tok/s）** | `M30.md` |
 
 ## 2. 最新端到端长上下文实测（M28，`c3941d4`）
 

@@ -410,6 +410,171 @@ __device__ __forceinline__ uint4 pack_f8_to_h8(float4 a, float4 b) {
   return make_uint4(lo.x, lo.y, hi.x, hi.y);
 }
 
+__device__ __forceinline__ void block_complete_one(unsigned long long* counter,
+                                                   unsigned long long target,
+                                                   unsigned long long flag_value,
+                                                   PeerFlags* dst_flags, int kind, int me) {
+  if (threadIdx.x == 0) {
+    const unsigned long long done = atomicAdd(counter, 1ULL) + 1ULL;
+    if (done == target) {
+      if (kind == 0) {
+        st_release_sys(&dst_flags->inbox_ready[me], flag_value);
+      } else {
+        st_release_sys(&dst_flags->result_ready[me], flag_value);
+      }
+    }
+    while (ld_acquire_gpu(counter) < target) poll_pause();
+  }
+  __syncthreads();
+}
+
+// M30：2 级层级（PIX 配对 + PHB 配对）FP16 AllReduce（专为 4 卡两两 PIX、跨对 PHB 拓扑优化）。
+// 将跨 CPU 根桥 (PHB) 的通信量从 flat 4-rank pushreduce 的 4×B 减半至 2×B：
+//   Stage 1 (PIX 开关内): me <-> sib=(me^1) 交换对方半区 [2c] -> inbox[0..2c)
+//   Stage 2 (PHB 跨对):   me 累加 local+sib 得 pair_sum，直推给 opp=(me^2) -> inbox[2c..4c)
+//   Stage 3 (PIX 开关内): me 累加 pair_sum+opp 得终值，直写 local 与 sib -> result[6c..8c)
+// 不改 PeerFlags 布局、复用双缓冲 region=8c halfs；由 PT10_PREFILL_AR_HIER=1（默认开）控制。
+__global__ void pushreduce_f16_hier_kernel(CommArgs a) {
+  const int me = a.my_group_index;
+  const int sib = me ^ 1;
+  const int opp = me ^ 2;
+  const int my_half = me & 1;
+  const int sib_half = sib & 1;
+  const int c = a.chunk;
+  const int half_elems = 2 * c;
+  const int half8 = half_elems >> 3;
+  const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const int stride = gridDim.x * blockDim.x;
+  PeerFlags* self_flags = a.group[me].flags;
+
+  __shared__ unsigned long long s_ar_seq;
+  __shared__ unsigned long long s_t1;
+  __shared__ unsigned long long s_t2;
+  __shared__ unsigned long long s_t3;
+  if (threadIdx.x == 0) {
+    const unsigned long long c0 = ld_acquire_gpu(&self_flags->dev_seq[1]);
+    const unsigned long long c1 = ld_acquire_gpu(&self_flags->dev_seq[2]);
+    const unsigned long long g = static_cast<unsigned long long>(gridDim.x);
+    s_ar_seq = ld_acquire_gpu(&self_flags->dev_seq[0]) + 1ULL;
+    s_t1 = c0 + g;
+    s_t2 = c1 + g;
+    s_t3 = c0 + 2ULL * g;
+  }
+  __syncthreads();
+  const unsigned long long ar_seq = s_ar_seq;
+  const unsigned long long t1 = s_t1;
+  const unsigned long long t2 = s_t2;
+  const unsigned long long t3 = s_t3;
+
+  const std::size_t region = static_cast<std::size_t>(8) * static_cast<std::size_t>(c);
+  const std::size_t pbase = static_cast<std::size_t>(ar_seq & 1ULL) * region;
+  __half* self_h = reinterpret_cast<__half*>(a.group[me].data + pbase);
+  __half* sib_h = reinterpret_cast<__half*>(a.group[sib].data + pbase);
+  __half* opp_h = reinterpret_cast<__half*>(a.group[opp].data + pbase);
+
+  // Stage 1 (PIX): 推送 sib 负责的半区到 sib->slot[0..2c)
+  {
+    const float4* src4 =
+        reinterpret_cast<const float4*>(a.local + static_cast<std::size_t>(sib_half) * half_elems);
+    uint4* dst8 = reinterpret_cast<uint4*>(sib_h);
+    for (int q = tid; q < half8; q += stride) {
+      dst8[q] = pack_f8_to_h8(src4[2 * q], src4[2 * q + 1]);
+    }
+  }
+  __threadfence_system();
+  __syncthreads();
+
+  block_complete_one(&self_flags->counters[0], t1, ar_seq, a.group[sib].flags, 0, me);
+  if (threadIdx.x == 0) {
+    while (ld_acquire_sys(&self_flags->inbox_ready[sib]) < ar_seq) poll_pause();
+  }
+  __syncthreads();
+  __threadfence_system();
+
+  // Stage 2 (PHB): local[my_half] + self[0..2c) -> FP16 -> 本地 self[4c..6c) & 直推 opp[2c..4c)
+  {
+    const float4* local4 =
+        reinterpret_cast<const float4*>(a.local + static_cast<std::size_t>(my_half) * half_elems);
+    const uint4* in_sib8 = reinterpret_cast<const uint4*>(self_h);
+    uint4* pair_sum8 = reinterpret_cast<uint4*>(self_h + 2 * half_elems);
+    uint4* dst_opp8 = reinterpret_cast<uint4*>(opp_h + half_elems);
+    for (int q = tid; q < half8; q += stride) {
+      const uint4 u_me = pack_f8_to_h8(local4[2 * q], local4[2 * q + 1]);
+      const uint4 u_sib = in_sib8[q];
+      const float4 a0 = unpack_h4_to_f4(make_uint2(u_me.x, u_me.y));
+      const float4 a1 = unpack_h4_to_f4(make_uint2(u_me.z, u_me.w));
+      const float4 b0 = unpack_h4_to_f4(make_uint2(u_sib.x, u_sib.y));
+      const float4 b1 = unpack_h4_to_f4(make_uint2(u_sib.z, u_sib.w));
+      const uint2 h0 =
+          pack_f4_to_h4(make_float4(a0.x + b0.x, a0.y + b0.y, a0.z + b0.z, a0.w + b0.w));
+      const uint2 h1 =
+          pack_f4_to_h4(make_float4(a1.x + b1.x, a1.y + b1.y, a1.z + b1.z, a1.w + b1.w));
+      const uint4 h8 = make_uint4(h0.x, h0.y, h1.x, h1.y);
+      pair_sum8[q] = h8;
+      dst_opp8[q] = h8;
+    }
+  }
+  __threadfence_system();
+  __syncthreads();
+
+  block_complete_one(&self_flags->counters[1], t2, ar_seq, a.group[opp].flags, 0, me);
+  if (threadIdx.x == 0) {
+    while (ld_acquire_sys(&self_flags->inbox_ready[opp]) < ar_seq) poll_pause();
+  }
+  __syncthreads();
+  __threadfence_system();
+
+  // Stage 3 (PIX): pair_sum + opp[2c..4c) -> FP16 -> 直写 local[my_half] & 直推 sib[6c..8c)
+  {
+    float4* local4 =
+        reinterpret_cast<float4*>(a.local + static_cast<std::size_t>(my_half) * half_elems);
+    const uint4* pair_sum8 = reinterpret_cast<const uint4*>(self_h + 2 * half_elems);
+    const uint4* in_opp8 = reinterpret_cast<const uint4*>(self_h + half_elems);
+    uint4* dst_sib8 = reinterpret_cast<uint4*>(sib_h + 3 * half_elems);
+    for (int q = tid; q < half8; q += stride) {
+      const uint4 u_p = pair_sum8[q];
+      const uint4 u_o = in_opp8[q];
+      const float4 a0 = unpack_h4_to_f4(make_uint2(u_p.x, u_p.y));
+      const float4 a1 = unpack_h4_to_f4(make_uint2(u_p.z, u_p.w));
+      const float4 b0 = unpack_h4_to_f4(make_uint2(u_o.x, u_o.y));
+      const float4 b1 = unpack_h4_to_f4(make_uint2(u_o.z, u_o.w));
+      const uint2 h0 =
+          pack_f4_to_h4(make_float4(a0.x + b0.x, a0.y + b0.y, a0.z + b0.z, a0.w + b0.w));
+      const uint2 h1 =
+          pack_f4_to_h4(make_float4(a1.x + b1.x, a1.y + b1.y, a1.z + b1.z, a1.w + b1.w));
+      local4[2 * q] = unpack_h4_to_f4(h0);
+      local4[2 * q + 1] = unpack_h4_to_f4(h1);
+      dst_sib8[q] = make_uint4(h0.x, h0.y, h1.x, h1.y);
+    }
+  }
+  __threadfence_system();
+  __syncthreads();
+
+  block_complete_one(&self_flags->counters[0], t3, ar_seq, a.group[sib].flags, 1, me);
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    self_flags->dev_seq[0] = ar_seq;
+    self_flags->dev_seq[1] = t3;
+    self_flags->dev_seq[2] = t2;
+  }
+  if (threadIdx.x == 0) {
+    while (ld_acquire_sys(&self_flags->result_ready[sib]) < ar_seq) poll_pause();
+  }
+  __syncthreads();
+  __threadfence_system();
+
+  // 解包 sib 的终值 [6c..8c) -> local[sib_half]（uint4 16B 合并读）
+  {
+    float4* dst4 =
+        reinterpret_cast<float4*>(a.local + static_cast<std::size_t>(sib_half) * half_elems);
+    const uint4* src8 = reinterpret_cast<const uint4*>(self_h + 3 * half_elems);
+    for (int q = tid; q < half8; q += stride) {
+      const uint4 u = src8[q];
+      dst4[2 * q] = unpack_h4_to_f4(make_uint2(u.x, u.y));
+      dst4[2 * q + 1] = unpack_h4_to_f4(make_uint2(u.z, u.w));
+    }
+  }
+}
+
 __global__ void pushreduce_f16_kernel(CommArgs a) {
   const int R = a.group_size;
   const int me = a.my_group_index;
@@ -922,8 +1087,19 @@ void launch_pushreduce(const OpenedPeers& peers, int my_rank, int n_ranks, int t
     const char* v = std::getenv("PT10_PREFILL_AR_FP16");
     return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
   }();
-  if (want_fp16 && n >= 65536 && (n & 3) == 0 && (chunk & 3) == 0 &&
+  const bool want_hier = []() {
+    const char* v = std::getenv("PT10_PREFILL_AR_HIER");
+    return v == nullptr || v[0] == '\0' || std::strcmp(v, "0") != 0;
+  }();
+  if (want_fp16 && want_hier && tp == 4 && n >= 65536 && (chunk * 4 == n) && (chunk & 7) == 0 &&
       (reinterpret_cast<std::uintptr_t>(local) & 15u) == 0u) {
+    // 层级核内部使用 2 次 counters[0] 屏障（t1=c0+G, t3=c0+2G）
+    g_inbox_total += static_cast<unsigned long long>(blocks);
+    a.inbox_target = g_inbox_total;
+    pushreduce_f16_hier_kernel<<<blocks, kBlockThreads, 0, g_comm_stream>>>(a);
+    check_launch("pushreduce_f16_hier_kernel");
+  } else if (want_fp16 && n >= 65536 && (n & 3) == 0 && (chunk & 3) == 0 &&
+             (reinterpret_cast<std::uintptr_t>(local) & 15u) == 0u) {
     pushreduce_f16_kernel<<<blocks, kBlockThreads, 0, g_comm_stream>>>(a);
     check_launch("pushreduce_f16_kernel");
   } else {
