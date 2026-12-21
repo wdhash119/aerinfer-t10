@@ -503,8 +503,9 @@ __global__ __launch_bounds__(128) void full_attn_flash_tc_kernel(
         const long long col0 = kv_start + nb * 8 + 2 * tid_g;
         const long long col1 = col0 + 1;
         if (kQsaSparse) {
-          const long long qb0 = col0 / qsa_compress;
-          const long long qb1 = col1 / qsa_compress;
+          // M39-B: qsa_compress==4 时用位移替代 64 位整数除法
+          const long long qb0 = (qsa_compress == 4) ? (col0 >> 2) : (col0 / qsa_compress);
+          const long long qb1 = (qsa_compress == 4) ? (col1 >> 2) : (col1 / qsa_compress);
           const bool ok00 = (col0 <= q_pos0) && (pm0 != nullptr && pm0[qb0] != 0);
           const bool ok01 = (col1 <= q_pos0) && (pm0 != nullptr && pm0[qb1] != 0);
           const bool ok10 = (col0 <= q_pos1) && (pm1 != nullptr && pm1[qb0] != 0);

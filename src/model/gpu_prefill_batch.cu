@@ -991,6 +991,7 @@ __global__ __launch_bounds__(128) void gdn_chunk_wy_kernel(
   __shared__ __align__(16) float sh_a[kC][kC];
   __shared__ float sh_g[kC];
   __shared__ float sh_beta[kC];
+  __shared__ float sh_beta_expg[kC];  // M39-C: 预计算 beta[m] * exp(G[m])，消除 4,064 次冗余 expf
 
   const long long c = (long long)blockIdx.x;
   const long long hv = (long long)blockIdx.y;
@@ -999,10 +1000,17 @@ __global__ __launch_bounds__(128) void gdn_chunk_wy_kernel(
   const int L = (t0 + kC <= ntok) ? kC : (int)(ntok - t0);
   const long long hk = tiled_v ? (hv % k_heads) : (hv / (v_heads / k_heads));
 
-  // 1. 加载 K 和 Q 到 shared memory，同时加载 alpha/beta
-  for (int i = 0; i < L; ++i) {
-    sh_k[i][tid] = k[(t0 + i) * k_stride + hk * kD + tid];
-    sh_qv[i][tid] = q[(t0 + i) * q_stride + hk * kD + tid];
+  // 1. M39-C: float4 合并加载 K 和 Q 到 shared memory，同时加载 alpha/beta
+  const int r_ld = tid >> 5;
+  const int c4_ld = (tid & 31) * 4;
+  for (int rb = 0; rb < L; rb += 4) {
+    const int i = rb + r_ld;
+    if (i < L) {
+      *reinterpret_cast<float4*>(&sh_k[i][c4_ld]) =
+          *reinterpret_cast<const float4*>(k + (t0 + i) * k_stride + hk * kD + c4_ld);
+      *reinterpret_cast<float4*>(&sh_qv[i][c4_ld]) =
+          *reinterpret_cast<const float4*>(q + (t0 + i) * q_stride + hk * kD + c4_ld);
+    }
   }
   if (tid < L) {
     const float a = alpha[(t0 + tid) * v_heads + hv];
@@ -1021,7 +1029,9 @@ __global__ __launch_bounds__(128) void gdn_chunk_wy_kernel(
   }
   __syncthreads();
   if (tid < L) {
-    d_g[hv * ntok + t0 + tid] = sh_g[tid];
+    const float gm = sh_g[tid];
+    d_g[hv * ntok + t0 + tid] = gm;
+    sh_beta_expg[tid] = sh_beta[tid] * __expf(gm);
   }
 
   // 3. 并行计算严格下三角 M[i][j] 与因果 QK[i][j]（1024 对 / 128 线程 = 8 对/线程）
@@ -1031,7 +1041,7 @@ __global__ __launch_bounds__(128) void gdn_chunk_wy_kernel(
     const int i = idx >> 5;
     const int j = idx & 31;
     if (i < L && j <= i) {
-      const float decay = expf(sh_g[i] - sh_g[j]);
+      const float decay = __expf(sh_g[i] - sh_g[j]);
       float qk_dot = 0.0f;
       float kk_dot = 0.0f;
       const float4* __restrict__ qi4 = reinterpret_cast<const float4*>(sh_qv[i]);
@@ -1080,9 +1090,9 @@ __global__ __launch_bounds__(128) void gdn_chunk_wy_kernel(
   }
   __syncthreads();
 
-  // 5. 计算 W = A @ (beta * exp(G) * K) 与 U = A @ (beta * V)（每线程负责 1 列 d = tid）
+  // 5. 计算 W = A @ (beta * exp(G) * K) 与 U = A @ (beta * V)（复用预计算 sh_beta_expg）
   for (int m = 0; m < L; ++m) {
-    sh_k[m][tid] *= sh_beta[m] * expf(sh_g[m]);
+    sh_k[m][tid] *= sh_beta_expg[m];
     sh_qv[m][tid] = v[(t0 + m) * v_stride + v_offset + hv * kD + tid] * sh_beta[m];
   }
   for (int i = 0; i < L; ++i) {
@@ -1194,8 +1204,8 @@ __global__ __launch_bounds__(128) void gdn_chunk_scan_kernel(
     __syncthreads();
     if (tid < L) {
       const float gi = sh_g[tid];
-      sh_exp_g[tid] = expf(gi);
-      sh_exp_k[tid] = expf(sh_g[L - 1] - gi);
+      sh_exp_g[tid] = __expf(gi);
+      sh_exp_k[tid] = __expf(sh_g[L - 1] - gi);
     }
 
     // 2. Tensor Core: WS[16, 32] = S[16, 32] @ W^T[32, 32] (每 warp 累加其 32 维 dk)
@@ -2031,15 +2041,51 @@ __global__ void f32_to_f16_vec4_kernel(const float4* __restrict__ src, uint2* __
   dst[idx] = out;
 }
 
+// M39-A：vec8 FP32->FP16（每线程 2×float4 -> 2×uint2），将 24,513 次调用的 CTA 调度开销减半。
+__global__ void f32_to_f16_vec8_kernel(const float4* __restrict__ src, uint2* __restrict__ dst,
+                                       std::size_t n4) {
+  const std::size_t idx = ((std::size_t)blockIdx.x * blockDim.x + threadIdx.x) << 1;
+  if (idx + 1 < n4) {
+    const float4 v0 = __ldg(&src[idx]);
+    const float4 v1 = __ldg(&src[idx + 1]);
+    const __half2 h01 = __floats2half2_rn(v0.x, v0.y);
+    const __half2 h23 = __floats2half2_rn(v0.z, v0.w);
+    const __half2 h45 = __floats2half2_rn(v1.x, v1.y);
+    const __half2 h67 = __floats2half2_rn(v1.z, v1.w);
+    uint2 out0, out1;
+    out0.x = *reinterpret_cast<const unsigned int*>(&h01);
+    out0.y = *reinterpret_cast<const unsigned int*>(&h23);
+    out1.x = *reinterpret_cast<const unsigned int*>(&h45);
+    out1.y = *reinterpret_cast<const unsigned int*>(&h67);
+    dst[idx] = out0;
+    dst[idx + 1] = out1;
+  } else if (idx < n4) {
+    const float4 v = __ldg(&src[idx]);
+    const __half2 h01 = __floats2half2_rn(v.x, v.y);
+    const __half2 h23 = __floats2half2_rn(v.z, v.w);
+    uint2 out;
+    out.x = *reinterpret_cast<const unsigned int*>(&h01);
+    out.y = *reinterpret_cast<const unsigned int*>(&h23);
+    dst[idx] = out;
+  }
+}
+
 inline void launch_f32_to_f16(const float* src, __half* dst, std::size_t n, cudaStream_t s) {
   if (n == 0) return;
   const bool aligned = ((reinterpret_cast<std::uintptr_t>(src) & 15u) == 0u) &&
                        ((reinterpret_cast<std::uintptr_t>(dst) & 7u) == 0u);
   if (aligned && (n & 3u) == 0u) {
     const std::size_t n4 = n >> 2;
-    f32_to_f16_vec4_kernel<<<static_cast<unsigned>((n4 + kThreads - 1) / kThreads), kThreads, 0,
-                             s>>>(reinterpret_cast<const float4*>(src),
-                                  reinterpret_cast<uint2*>(dst), n4);
+    const std::size_t n8 = (n4 + 1u) >> 1;
+    if (n8 >= 64u) {
+      f32_to_f16_vec8_kernel<<<static_cast<unsigned>((n8 + kThreads - 1) / kThreads), kThreads, 0,
+                               s>>>(reinterpret_cast<const float4*>(src),
+                                    reinterpret_cast<uint2*>(dst), n4);
+    } else {
+      f32_to_f16_vec4_kernel<<<static_cast<unsigned>((n4 + kThreads - 1) / kThreads), kThreads, 0,
+                               s>>>(reinterpret_cast<const float4*>(src),
+                                    reinterpret_cast<uint2*>(dst), n4);
+    }
   } else {
     f32_to_f16_kernel<<<static_cast<unsigned>((n + kThreads - 1) / kThreads), kThreads, 0, s>>>(
         src, dst, n);
