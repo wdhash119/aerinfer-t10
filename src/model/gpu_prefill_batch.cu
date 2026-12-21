@@ -98,6 +98,66 @@ __global__ void hc_xn_batch_kernel(const float* const* __restrict__ stacks,
 
 // M29：向量化 hc_xn_batch_f16（128 线程/task，float4 合并读写，单遍加载 x 到寄存器）。
 // 仅当 (hidden & 3) == 0 且 hidden >= 512 && hidden <= 4096 时使用；保持 1.0f/sqrtf 口径。
+// M38：纯 FP16 输出版 hc_xn_batch（不写 FP32 xn，DRAM 写流量从 96 MiB 骤降至 32 MiB，-66.7%）。
+template <int MAX_K>
+__global__ __launch_bounds__(128) void hc_xn_batch_f16_only_vec4_kernel(
+    const float* const* __restrict__ stacks, const float* __restrict__ norm, long long streams,
+    long long hidden, float offset, float eps, long long ntok, __half* __restrict__ xn_f16) {
+  const long long task = (long long)blockIdx.x;
+  const long long t = task / streams;
+  const long long c = task - t * streams;
+  const int tid = (int)threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const long long hidden4 = hidden >> 2;
+  const float4* __restrict__ x4 = reinterpret_cast<const float4*>(stacks[t] + c * hidden);
+  const float4* __restrict__ g4 = reinterpret_cast<const float4*>(norm + c * hidden);
+  const long long base = t * (streams * hidden) + c * hidden;
+  uint2* __restrict__ dst16_4 = reinterpret_cast<uint2*>(xn_f16 + base);
+
+  float4 xv[MAX_K];
+  float sum = 0.0f;
+#pragma unroll
+  for (int k = 0; k < MAX_K; ++k) {
+    const long long i = (long long)tid + k * 128;
+    if (i < hidden4) {
+      const float4 v = x4[i];
+      xv[k] = v;
+      sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+  }
+#pragma unroll
+  for (int m = 16; m > 0; m >>= 1) sum += __shfl_down_sync(0xFFFFFFFFu, sum, m);
+  __shared__ float sh_sum[4];
+  if (lane == 0) sh_sum[warp] = sum;
+  __syncthreads();
+  if (warp == 0) {
+    float s4 = (lane < 4) ? sh_sum[lane] : 0.0f;
+    s4 += __shfl_down_sync(0xFFFFFFFFu, s4, 2);
+    s4 += __shfl_down_sync(0xFFFFFFFFu, s4, 1);
+    if (lane == 0) sh_sum[0] = rsqrtf(s4 * (1.0f / (float)hidden) + eps);
+  }
+  __syncthreads();
+  const float inv = sh_sum[0];
+
+#pragma unroll
+  for (int k = 0; k < MAX_K; ++k) {
+    const long long i = (long long)tid + k * 128;
+    if (i < hidden4) {
+      const float4 v = xv[k];
+      const float4 gv = __ldg(&g4[i]);
+      const __half2 h01 =
+          __floats2half2_rn(v.x * inv * (offset + gv.x), v.y * inv * (offset + gv.y));
+      const __half2 h23 =
+          __floats2half2_rn(v.z * inv * (offset + gv.z), v.w * inv * (offset + gv.w));
+      uint2 u;
+      u.x = *reinterpret_cast<const unsigned int*>(&h01);
+      u.y = *reinterpret_cast<const unsigned int*>(&h23);
+      dst16_4[i] = u;
+    }
+  }
+}
+
 // M37：模板化 MAX_K（hidden<=2048 用 MAX_K=4，寄存器减半）+ __ldg(norm) + rsqrtf。
 template <int MAX_K>
 __global__ __launch_bounds__(128) void hc_xn_batch_f16_vec4_kernel(
@@ -2016,7 +2076,7 @@ __global__ void hc_inject_epilogue_kernel(float* __restrict__ inj, std::size_t n
 }
 
 // M29：float4 向量化 hc_gate_mixed_epilogue（hidden 4 对齐时 1 线程处理 4 个连续 d）。
-// M37：FP16 gate_raw 向量化 epilogue（hc_up 直接输出 CUDA_R_16F，DRAM 流量减半）。
+// M38：gate_raw 与 xn 均为 FP16（uint2），再削减 hc_gate_mixed 33.3% 读带宽（96 → 64 MiB/chunk）。
 __device__ __forceinline__ float hc_fast_sig(float x) {
   return __frcp_rn(1.0f + __expf(-x));
 }
@@ -2025,6 +2085,52 @@ __device__ __forceinline__ float4 hc_unpack_h4(uint2 u) {
   const float2 f23 = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
   return make_float4(f01.x, f01.y, f23.x, f23.y);
 }
+__global__ void hc_gate_mixed_epilogue_f16_xn16_vec4_kernel(
+    const uint2* __restrict__ gate_raw_h4, const uint2* __restrict__ xn_h4,
+    float4* __restrict__ mixed4, long long streams, long long hidden4, long long bt) {
+  const long long d4 = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  const long long t = (long long)blockIdx.y;
+  if (d4 >= hidden4 || t >= bt) return;
+  const long long width4 = streams * hidden4;
+  const long long base = t * width4 + d4;
+  const float inv_s = 1.0f / (float)streams;
+  float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  if (streams == 4) {
+    const uint2 ug0 = gate_raw_h4[base + 0 * hidden4];
+    const uint2 ux0 = xn_h4[base + 0 * hidden4];
+    const uint2 ug1 = gate_raw_h4[base + 1 * hidden4];
+    const uint2 ux1 = xn_h4[base + 1 * hidden4];
+    const uint2 ug2 = gate_raw_h4[base + 2 * hidden4];
+    const uint2 ux2 = xn_h4[base + 2 * hidden4];
+    const uint2 ug3 = gate_raw_h4[base + 3 * hidden4];
+    const uint2 ux3 = xn_h4[base + 3 * hidden4];
+    const float4 g0 = hc_unpack_h4(ug0), x0 = hc_unpack_h4(ux0);
+    const float4 g1 = hc_unpack_h4(ug1), x1 = hc_unpack_h4(ux1);
+    const float4 g2 = hc_unpack_h4(ug2), x2 = hc_unpack_h4(ux2);
+    const float4 g3 = hc_unpack_h4(ug3), x3 = hc_unpack_h4(ux3);
+    acc.x = hc_fast_sig(g0.x) * x0.x + hc_fast_sig(g1.x) * x1.x +
+            hc_fast_sig(g2.x) * x2.x + hc_fast_sig(g3.x) * x3.x;
+    acc.y = hc_fast_sig(g0.y) * x0.y + hc_fast_sig(g1.y) * x1.y +
+            hc_fast_sig(g2.y) * x2.y + hc_fast_sig(g3.y) * x3.y;
+    acc.z = hc_fast_sig(g0.z) * x0.z + hc_fast_sig(g1.z) * x1.z +
+            hc_fast_sig(g2.z) * x2.z + hc_fast_sig(g3.z) * x3.z;
+    acc.w = hc_fast_sig(g0.w) * x0.w + hc_fast_sig(g1.w) * x1.w +
+            hc_fast_sig(g2.w) * x2.w + hc_fast_sig(g3.w) * x3.w;
+  } else {
+    for (long long c = 0; c < streams; ++c) {
+      const long long off = base + c * hidden4;
+      const float4 gv = hc_unpack_h4(gate_raw_h4[off]);
+      const float4 xv = hc_unpack_h4(xn_h4[off]);
+      acc.x += hc_fast_sig(gv.x) * xv.x;
+      acc.y += hc_fast_sig(gv.y) * xv.y;
+      acc.z += hc_fast_sig(gv.z) * xv.z;
+      acc.w += hc_fast_sig(gv.w) * xv.w;
+    }
+  }
+  mixed4[t * hidden4 + d4] = make_float4(acc.x * inv_s, acc.y * inv_s, acc.z * inv_s, acc.w * inv_s);
+}
+
+// M37：FP16 gate_raw 向量化 epilogue（hc_up 直接输出 CUDA_R_16F，DRAM 流量减半）。
 __global__ void hc_gate_mixed_epilogue_f16_vec4_kernel(const uint2* __restrict__ gate_raw_h4,
                                                        const float4* __restrict__ xn4,
                                                        float4* __restrict__ mixed4,
@@ -2357,10 +2463,28 @@ void hc_read_batch_cublas(const float* const* stacks_dev, const float* norm, con
         static_cast<std::size_t>(chunk_max) * static_cast<std::size_t>(width),
         "cublas hc_gate malloc");
 
-    // 1) 一次遍历同时产出 xn[ntok, width] (FP32) 与 xf[ntok, width] (FP16)
-    if (((hidden & 3) == 0) && hidden <= 4096 &&
+    // M38：纯 FP16 xn 快路径——直接复用 scratch `xn` 存储 FP16 `xn_f16`（零额外显存），
+    // 不再写入 FP32 `xn`（hc_xn 写流量 96 -> 32 MiB，hc_gate_mixed 读流量 96 -> 64 MiB）。
+    const bool use_xn_f16_only =
+        ((hidden & 3) == 0) && hidden <= 4096 &&
         ((reinterpret_cast<std::uintptr_t>(xn) & 15u) == 0) &&
-        ((reinterpret_cast<std::uintptr_t>(xf) & 15u) == 0)) {
+        ((reinterpret_cast<std::uintptr_t>(gate_raw) & 7u) == 0) &&
+        ((reinterpret_cast<std::uintptr_t>(mixed) & 15u) == 0);
+    __half* xn_h = use_xn_f16_only ? reinterpret_cast<__half*>(xn) : xf;
+
+    // 1) 产出 xf/xn_h[ntok, width] (FP16)（纯 FP16 路径不写 FP32 xn）
+    if (use_xn_f16_only) {
+      if (hidden <= 2048) {
+        hc_xn_batch_f16_only_vec4_kernel<4><<<static_cast<unsigned>(ntok * streams), 128, 0, s>>>(
+            stacks_dev, norm, streams, hidden, offset, eps, ntok, xn_h);
+      } else {
+        hc_xn_batch_f16_only_vec4_kernel<8><<<static_cast<unsigned>(ntok * streams), 128, 0, s>>>(
+            stacks_dev, norm, streams, hidden, offset, eps, ntok, xn_h);
+      }
+      ck(cudaGetLastError(), "hc_xn_batch_f16_only_vec4 launch");
+    } else if (((hidden & 3) == 0) && hidden <= 4096 &&
+               ((reinterpret_cast<std::uintptr_t>(xn) & 15u) == 0) &&
+               ((reinterpret_cast<std::uintptr_t>(xf) & 15u) == 0)) {
       if (hidden <= 2048) {
         hc_xn_batch_f16_vec4_kernel<4><<<static_cast<unsigned>(ntok * streams), 128, 0, s>>>(
             stacks_dev, norm, streams, hidden, offset, eps, ntok, xn, xf);
@@ -2378,21 +2502,21 @@ void hc_read_batch_cublas(const float* const* stacks_dev, const float* norm, con
     const float alpha = 1.0f;
     const float beta = 0.0f;
 
-    // 2) lo[ntok, lowrank] = xf @ down^T
+    // 2) lo[ntok, lowrank] = xn_h @ down^T
     launch_f32_to_f16(down, wf, n_w, s);
     ck_blas(cublasGemmEx(ctx.handle, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(lowrank),
                          static_cast<int>(ntok), static_cast<int>(width), &alpha, wf, CUDA_R_16F,
-                         static_cast<int>(width), xf, CUDA_R_16F, static_cast<int>(width), &beta,
+                         static_cast<int>(width), xn_h, CUDA_R_16F, static_cast<int>(width), &beta,
                          lo, CUDA_R_32F, static_cast<int>(lowrank), CUBLAS_COMPUTE_32F,
                          CUBLAS_GEMM_DEFAULT_TENSOR_OP),
             "cublasGemmEx hc_down");
 
-    // 3) inject_out[ntok, streams] = 2 * sigmoid((xf @ inject_rows^T) / streams)（直接复用 xf！）
+    // 3) inject_out[ntok, streams] = 2 * sigmoid((xn_h @ inject_rows^T) / streams)
     if (inject_rows != nullptr && inject_out != nullptr) {
       launch_f32_to_f16(inject_rows, wf, n_inj_w, s);
       ck_blas(cublasGemmEx(ctx.handle, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(streams),
                            static_cast<int>(ntok), static_cast<int>(width), &alpha, wf, CUDA_R_16F,
-                           static_cast<int>(width), xf, CUDA_R_16F, static_cast<int>(width), &beta,
+                           static_cast<int>(width), xn_h, CUDA_R_16F, static_cast<int>(width), &beta,
                            inject_out, CUDA_R_32F, static_cast<int>(streams), CUBLAS_COMPUTE_32F,
                            CUBLAS_GEMM_DEFAULT_TENSOR_OP),
               "cublasGemmEx hc_inject");
@@ -2403,17 +2527,33 @@ void hc_read_batch_cublas(const float* const* stacks_dev, const float* norm, con
       ck(cudaGetLastError(), "hc_inject_epilogue launch");
     }
 
-    // 4) lo epilogue 融合写回 lo_f16（复用 xf 空间，此时 xn_f16 已消费完）
+    // 4) lo epilogue 融合写回 lo_f16（写入 xf 空间，纯 FP16 路径不覆盖 xn_h）
     hc_lo_epilogue_f16_kernel<<<static_cast<unsigned>((n_lo + kThreads - 1) / kThreads), kThreads,
                                 0, s>>>(lo, xf, n_lo, inv_streams);
     ck(cudaGetLastError(), "hc_lo_epilogue_f16 launch");
 
-    // 5) up[width, lowrank] 仅转换一次 FP16，随后分块执行 gate_raw GEMM (FP16 输出，DRAM 减半) + fused epilogue
+    // 5) up[width, lowrank] 仅转换一次 FP16，随后分块执行 gate_raw GEMM (FP16 输出) + fused epilogue
     launch_f32_to_f16(up, wf, n_w, s);
     __half* gate_raw_h = reinterpret_cast<__half*>(gate_raw);
     for (long long t0 = 0; t0 < ntok; t0 += kChunk) {
       const long long bt = std::min(kChunk, ntok - t0);
-      if (((hidden & 3) == 0) && ((reinterpret_cast<std::uintptr_t>(gate_raw_h) & 7u) == 0) &&
+      if (use_xn_f16_only) {
+        ck_blas(cublasGemmEx(ctx.handle, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(width),
+                             static_cast<int>(bt), static_cast<int>(lowrank), &alpha, wf, CUDA_R_16F,
+                             static_cast<int>(lowrank), xf + t0 * lowrank, CUDA_R_16F,
+                             static_cast<int>(lowrank), &beta, gate_raw_h, CUDA_R_16F,
+                             static_cast<int>(width), CUBLAS_COMPUTE_32F,
+                             CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                "cublasGemmEx hc_up_f16");
+        const long long hidden4 = hidden >> 2;
+        const dim3 grid(static_cast<unsigned>((hidden4 + kThreads - 1) / kThreads),
+                        static_cast<unsigned>(bt));
+        hc_gate_mixed_epilogue_f16_xn16_vec4_kernel<<<grid, kThreads, 0, s>>>(
+            reinterpret_cast<const uint2*>(gate_raw_h),
+            reinterpret_cast<const uint2*>(xn_h + t0 * width),
+            reinterpret_cast<float4*>(mixed + t0 * hidden), streams, hidden4, bt);
+        ck(cudaGetLastError(), "hc_gate_mixed_epilogue_f16_xn16_vec4 launch");
+      } else if (((hidden & 3) == 0) && ((reinterpret_cast<std::uintptr_t>(gate_raw_h) & 7u) == 0) &&
           ((reinterpret_cast<std::uintptr_t>(xn) & 15u) == 0) &&
           ((reinterpret_cast<std::uintptr_t>(mixed) & 15u) == 0)) {
         ck_blas(cublasGemmEx(ctx.handle, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(width),
