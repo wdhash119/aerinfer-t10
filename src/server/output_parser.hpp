@@ -303,8 +303,7 @@ class StreamTagSplitter {
           out->reasoning.append(buf_, 0, pos);
           buf_.erase(0, pos + kClose.size());
           in_think_ = false;
-          // 跳过紧随 </think> 的换行
-          while (!buf_.empty() && (buf_[0] == '\n' || buf_[0] == '\r')) buf_.erase(0, 1);
+          skip_leading_nl_ = true;
           continue;
         }
         const std::size_t hold = flush ? 0 : trailing_partial_tag_len(buf_, kClose);
@@ -314,6 +313,13 @@ class StreamTagSplitter {
           buf_.erase(0, emit);
         }
         return;
+      }
+
+      // 跳过紧随 </think> 的换行（即使跨 chunk 到达）
+      if (skip_leading_nl_) {
+        while (!buf_.empty() && (buf_[0] == '\n' || buf_[0] == '\r')) buf_.erase(0, 1);
+        if (buf_.empty()) return;
+        skip_leading_nl_ = false;
       }
 
       // 普通正文模式：同时寻找 <think> 与 <tool_call>
@@ -355,6 +361,7 @@ class StreamTagSplitter {
   bool parse_thinking_ = true;
   bool parse_tools_ = false;
   bool in_think_ = false;
+  bool skip_leading_nl_ = false;
   bool in_tool_ = false;
   bool saw_tool_call_ = false;
   std::string buf_;
