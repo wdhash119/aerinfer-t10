@@ -88,8 +88,9 @@ __global__ void vit_add_f16_kernel(const __half* __restrict__ a, const __half* _
   }
 }
 
-// 叠加 patch bias + 双线性插值后的 2D 位置编码（从 pos_grid x pos_grid 插值到 grid_h x grid_w）。
-__global__ void vit_add_bias_pos_f16_kernel(__half* __restrict__ x,
+// 叠加 patch bias + 双线性插值后的 2D 位置编码（写入 FP32 残差流，避免深层 x_max > 7000 时 FP16 舍入失真）。
+__global__ void vit_add_bias_pos_f32_kernel(const __half* __restrict__ proj,
+                                            float* __restrict__ x_f32,
                                             const float* __restrict__ bias,
                                             const float* __restrict__ pos_embd,
                                             int pos_grid, int grid_h, int grid_w, int dim) {
@@ -116,27 +117,28 @@ __global__ void vit_add_bias_pos_f16_kernel(__half* __restrict__ x,
   const float* p10 = pos_embd + static_cast<std::size_t>(y1 * pos_grid + x0) * dim;
   const float* p11 = pos_embd + static_cast<std::size_t>(y1 * pos_grid + x1) * dim;
 
-  __half* row = x + static_cast<std::size_t>(p_idx) * dim;
+  const __half* prow = proj + static_cast<std::size_t>(p_idx) * dim;
+  float* row = x_f32 + static_cast<std::size_t>(p_idx) * dim;
   for (int d = static_cast<int>(threadIdx.x); d < dim; d += static_cast<int>(blockDim.x)) {
     const float pe = w00 * p00[d] + w01 * p01[d] + w10 * p10[d] + w11 * p11[d];
-    row[d] = __float2half_rn(__half2float(row[d]) + bias[d] + pe);
+    row[d] = __half2float(prow[d]) + bias[d] + pe;
   }
 }
 
-// 精确 LayerNorm (FP32 规约，FP16 输入输出)。
-__global__ void vit_layernorm_f16_kernel(const __half* __restrict__ x,
-                                         const float* __restrict__ w,
-                                         const float* __restrict__ b,
-                                         __half* __restrict__ out,
-                                         int n_rows, int dim, float eps) {
+// 精确 LayerNorm (FP32 残差流输入、FP32 规约、FP16 输出供 Tensor Core GEMM 使用)。
+__global__ void vit_layernorm_f32_to_f16_kernel(const float* __restrict__ x,
+                                                const float* __restrict__ w,
+                                                const float* __restrict__ b,
+                                                __half* __restrict__ out,
+                                                int n_rows, int dim, float eps) {
   const int row = static_cast<int>(blockIdx.x);
   if (row >= n_rows) return;
-  const __half* xr = x + static_cast<std::size_t>(row) * dim;
+  const float* xr = x + static_cast<std::size_t>(row) * dim;
   __half* orow = out + static_cast<std::size_t>(row) * dim;
 
   float sum = 0.0f;
   for (int i = static_cast<int>(threadIdx.x); i < dim; i += static_cast<int>(blockDim.x)) {
-    sum += __half2float(xr[i]);
+    sum += xr[i];
   }
   __shared__ float sdata[32];
   const int lane = threadIdx.x & 31;
@@ -155,7 +157,7 @@ __global__ void vit_layernorm_f16_kernel(const __half* __restrict__ x,
 
   float sq = 0.0f;
   for (int i = static_cast<int>(threadIdx.x); i < dim; i += static_cast<int>(blockDim.x)) {
-    const float d = __half2float(xr[i]) - mean;
+    const float d = xr[i] - mean;
     sq += d * d;
   }
   for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xffffffffu, sq, off);
@@ -170,7 +172,7 @@ __global__ void vit_layernorm_f16_kernel(const __half* __restrict__ x,
   const float inv_std = sdata[0];
 
   for (int i = static_cast<int>(threadIdx.x); i < dim; i += static_cast<int>(blockDim.x)) {
-    const float v = (__half2float(xr[i]) - mean) * inv_std * w[i] + b[i];
+    const float v = (xr[i] - mean) * inv_std * w[i] + b[i];
     orow[i] = __float2half_rn(v);
   }
 }
@@ -194,12 +196,12 @@ __global__ void vit_add_bias_gelu_f16_kernel(__half* __restrict__ x, const float
   if (idx < total) {
     const int col = static_cast<int>(idx % static_cast<std::size_t>(dim));
     const float v = __half2float(x[idx]) + b[col];
-    const float g = 0.5f * v * (1.0f + erff(v * 0.70710678118654752440f));
+    const float g = 0.5f * v * (1.0f + tanhf(0.7978845608028654f * (v + 0.044715f * v * v * v)));
     x[idx] = __float2half_rn(g);
   }
 }
 
-__global__ void vit_residual_add_bias_f16_kernel(__half* __restrict__ dst,
+__global__ void vit_residual_add_bias_f32_kernel(float* __restrict__ dst_f32,
                                                  const __half* __restrict__ src,
                                                  const float* __restrict__ bias,
                                                  int n_rows, int dim) {
@@ -208,7 +210,51 @@ __global__ void vit_residual_add_bias_f16_kernel(__half* __restrict__ dst,
   const std::size_t total = static_cast<std::size_t>(n_rows) * dim;
   if (idx < total) {
     const int col = static_cast<int>(idx % static_cast<std::size_t>(dim));
-    dst[idx] = __float2half_rn(__half2float(dst[idx]) + __half2float(src[idx]) + bias[col]);
+    dst_f32[idx] += __half2float(src[idx]) + bias[col];
+  }
+}
+
+// Qwen3-VL / Qwen4-VL ViT 2D Vision RoPE (NeoX rotate_half 风格，theta = 10000)。
+// 前 half/2 维频率对应行坐标 py，后 half/2 维频率对应列坐标 px；原地旋转 Q 与 K。
+__global__ void vit_apply_rope_2d_f16_kernel(__half* __restrict__ qkv,
+                                             int n_tok, int grid_w,
+                                             int n_heads, int head_dim, float theta,
+                                             int swap_xy, float sin_sign) {
+  const int pair = static_cast<int>(blockIdx.x);
+  const int h = pair % n_heads;
+  const int qi = pair / n_heads;
+  if (qi >= n_tok) return;
+  const int half = head_dim / 2;
+  const int quarter = half / 2;
+  const int d = static_cast<int>(threadIdx.x);
+  if (d >= half) return;
+
+  const int py = qi / grid_w;
+  const int px = qi - py * grid_w;
+  const int k = (d >= quarter) ? (d - quarter) : d;
+  const float freq = powf(theta, -static_cast<float>(2 * k) / static_cast<float>(half));
+  const int coord = swap_xy ? ((d >= quarter) ? py : px) : ((d >= quarter) ? px : py);
+  const float angle = static_cast<float>(coord) * freq;
+  const float c = cosf(angle);
+  const float s = sin_sign * sinf(angle);
+
+  const int dim = n_heads * head_dim;
+  const std::size_t qkv_off = static_cast<std::size_t>(qi) * (3 * dim) + static_cast<std::size_t>(h) * head_dim;
+  // Q
+  {
+    __half* q = qkv + qkv_off;
+    const float q0 = __half2float(q[d]);
+    const float q1 = __half2float(q[d + half]);
+    q[d] = __float2half_rn(q0 * c - q1 * s);
+    q[d + half] = __float2half_rn(q1 * c + q0 * s);
+  }
+  // K
+  {
+    __half* kv = qkv + qkv_off + dim;
+    const float k0 = __half2float(kv[d]);
+    const float k1 = __half2float(kv[d + half]);
+    kv[d] = __float2half_rn(k0 * c - k1 * s);
+    kv[d + half] = __float2half_rn(k1 * c + k0 * s);
   }
 }
 
@@ -593,14 +639,15 @@ VisionOutput VisionEncoder::encode_rgb_f32(const float* rgb01, int width, int he
   const auto t0 = std::chrono::steady_clock::now();
 
   float* d_rgb = nullptr;
-  __half *d_patches = nullptr, *d_x = nullptr, *d_norm = nullptr;
-  __half *d_qkv = nullptr, *d_attn = nullptr, *d_tmp = nullptr, *d_ffn = nullptr;
+  float* d_x_f32 = nullptr;
+  __half *d_patches = nullptr, *d_tmp = nullptr, *d_norm = nullptr;
+  __half *d_qkv = nullptr, *d_attn = nullptr, *d_ffn = nullptr;
   __half *d_merge = nullptr, *d_mm0 = nullptr, *d_out_f16 = nullptr;
   float* d_out_f32 = nullptr;
 
   auto cleanup = [&]() {
     auto df = [](void* p) { if (p) cudaFree(p); };
-    df(d_rgb); df(d_patches); df(d_x); df(d_norm); df(d_qkv); df(d_attn);
+    df(d_rgb); df(d_x_f32); df(d_patches); df(d_norm); df(d_qkv); df(d_attn);
     df(d_tmp); df(d_ffn); df(d_merge); df(d_mm0); df(d_out_f16); df(d_out_f32);
     if (cur >= 0 && cur != im.device) (void)cudaSetDevice(cur);
   };
@@ -608,8 +655,8 @@ VisionOutput VisionEncoder::encode_rgb_f32(const float* rgb01, int width, int he
   try {
     ck_cuda(cudaMalloc(&d_rgb, resized.size() * sizeof(float)), "d_rgb");
     ck_cuda(cudaMemcpy(d_rgb, resized.data(), resized.size() * sizeof(float), cudaMemcpyHostToDevice), "d_rgb H2D");
+    ck_cuda(cudaMalloc(&d_x_f32, static_cast<std::size_t>(n_tok) * dim * sizeof(float)), "d_x_f32");
     ck_cuda(cudaMalloc(&d_patches, static_cast<std::size_t>(n_tok) * p_dim * sizeof(__half)), "d_patches");
-    ck_cuda(cudaMalloc(&d_x, static_cast<std::size_t>(n_tok) * dim * sizeof(__half)), "d_x");
     ck_cuda(cudaMalloc(&d_norm, static_cast<std::size_t>(n_tok) * dim * sizeof(__half)), "d_norm");
     ck_cuda(cudaMalloc(&d_qkv, static_cast<std::size_t>(n_tok) * 3 * dim * sizeof(__half)), "d_qkv");
     ck_cuda(cudaMalloc(&d_attn, static_cast<std::size_t>(n_tok) * dim * sizeof(__half)), "d_attn");
@@ -620,7 +667,7 @@ VisionOutput VisionEncoder::encode_rgb_f32(const float* rgb01, int width, int he
     ck_cuda(cudaMalloc(&d_out_f16, static_cast<std::size_t>(m_tok) * out_dim * sizeof(__half)), "d_out_f16");
     ck_cuda(cudaMalloc(&d_out_f32, static_cast<std::size_t>(m_tok) * out_dim * sizeof(float)), "d_out_f32");
 
-    // 1. Patch extract + normalize + Conv projection + bias + bilinear pos_embd
+    // 1. Patch extract + normalize + Conv projection + bias + bilinear pos_embd (into FP32 residual)
     {
       const int total = n_tok * p_dim;
       vit_extract_patches_f16_kernel<<<(total + 255) / 256, 256>>>(
@@ -628,9 +675,9 @@ VisionOutput VisionEncoder::encode_rgb_f32(const float* rgb01, int width, int he
           c.image_mean[0], c.image_mean[1], c.image_mean[2],
           1.0f / c.image_std[0], 1.0f / c.image_std[1], 1.0f / c.image_std[2], d_patches);
       ck_cuda(cudaGetLastError(), "extract_patches");
-      gemm_rowmajor_nt_f16(im.cublas, n_tok, dim, p_dim, d_patches, im.patch_w_merged, d_x);
-      vit_add_bias_pos_f16_kernel<<<n_tok, 256>>>(
-          d_x, im.patch_b, im.pos_embd, static_cast<int>(c.pos_grid_size), grid_h, grid_w, dim);
+      gemm_rowmajor_nt_f16(im.cublas, n_tok, dim, p_dim, d_patches, im.patch_w_merged, d_tmp);
+      vit_add_bias_pos_f32_kernel<<<n_tok, 256>>>(
+          d_tmp, d_x_f32, im.patch_b, im.pos_embd, static_cast<int>(c.pos_grid_size), grid_h, grid_w, dim);
       ck_cuda(cudaGetLastError(), "add_bias_pos");
     }
 
@@ -638,27 +685,37 @@ VisionOutput VisionEncoder::encode_rgb_f32(const float* rgb01, int width, int he
     const int n_elem_x = n_tok * dim;
     const int n_elem_qkv = n_tok * 3 * dim;
     const int n_elem_ffn = n_tok * ffn;
+    const int rope_mode = []() {
+      const char* e = std::getenv("PT10_VIT_ROPE_MODE");
+      return (e && e[0]) ? std::atoi(e) : 1;
+    }();
     for (std::uint32_t i = 0; i < c.num_layers; ++i) {
       const VisionBlockWeights& b = im.blocks[i];
-      // ln1 -> qkv -> attn -> out_proj + residual
-      vit_layernorm_f16_kernel<<<n_tok, 256>>>(d_x, b.ln1_w, b.ln1_b, d_norm, n_tok, dim, c.layer_norm_eps);
+      // ln1 -> qkv -> 2D RoPE -> attn -> out_proj + residual (FP32)
+      vit_layernorm_f32_to_f16_kernel<<<n_tok, 256>>>(d_x_f32, b.ln1_w, b.ln1_b, d_norm, n_tok, dim, c.layer_norm_eps);
       gemm_rowmajor_nt_f16(im.cublas, n_tok, 3 * dim, dim, d_norm, b.qkv_w, d_qkv);
       vit_add_bias_f16_kernel<<<(n_elem_qkv + 255) / 256, 256>>>(d_qkv, b.qkv_b, n_tok, 3 * dim);
+      if (rope_mode != 0) {
+        const int swap_xy = (rope_mode == 2 || rope_mode == 4) ? 1 : 0;
+        const float sin_sign = (rope_mode == 3 || rope_mode == 4) ? -1.0f : 1.0f;
+        vit_apply_rope_2d_f16_kernel<<<n_tok * static_cast<int>(c.num_heads), 64>>>(
+            d_qkv, n_tok, grid_w, static_cast<int>(c.num_heads), head_dim, 10000.0f, swap_xy, sin_sign);
+      }
       vit_qkv_attn_f16_kernel<<<n_tok * static_cast<int>(c.num_heads), 32>>>(
           d_qkv, d_attn, n_tok, static_cast<int>(c.num_heads), head_dim, attn_scale);
       gemm_rowmajor_nt_f16(im.cublas, n_tok, dim, dim, d_attn, b.out_w, d_tmp);
-      vit_residual_add_bias_f16_kernel<<<(n_elem_x + 255) / 256, 256>>>(d_x, d_tmp, b.out_b, n_tok, dim);
+      vit_residual_add_bias_f32_kernel<<<(n_elem_x + 255) / 256, 256>>>(d_x_f32, d_tmp, b.out_b, n_tok, dim);
 
-      // ln2 -> ffn_up + bias + GELU -> ffn_down + bias + residual
-      vit_layernorm_f16_kernel<<<n_tok, 256>>>(d_x, b.ln2_w, b.ln2_b, d_norm, n_tok, dim, c.layer_norm_eps);
+      // ln2 -> ffn_up + bias + GELU -> ffn_down + bias + residual (FP32)
+      vit_layernorm_f32_to_f16_kernel<<<n_tok, 256>>>(d_x_f32, b.ln2_w, b.ln2_b, d_norm, n_tok, dim, c.layer_norm_eps);
       gemm_rowmajor_nt_f16(im.cublas, n_tok, ffn, dim, d_norm, b.ffn_up_w, d_ffn);
       vit_add_bias_gelu_f16_kernel<<<(n_elem_ffn + 255) / 256, 256>>>(d_ffn, b.ffn_up_b, n_tok, ffn);
       gemm_rowmajor_nt_f16(im.cublas, n_tok, dim, ffn, d_ffn, b.ffn_down_w, d_tmp);
-      vit_residual_add_bias_f16_kernel<<<(n_elem_x + 255) / 256, 256>>>(d_x, d_tmp, b.ffn_down_b, n_tok, dim);
+      vit_residual_add_bias_f32_kernel<<<(n_elem_x + 255) / 256, 256>>>(d_x_f32, d_tmp, b.ffn_down_b, n_tok, dim);
     }
 
     // 3. post_ln -> 2x2 spatial merge -> mm.0 + bias + GELU -> mm.2 + bias
-    vit_layernorm_f16_kernel<<<n_tok, 256>>>(d_x, im.post_ln_w, im.post_ln_b, d_norm, n_tok, dim, c.layer_norm_eps);
+    vit_layernorm_f32_to_f16_kernel<<<n_tok, 256>>>(d_x_f32, im.post_ln_w, im.post_ln_b, d_norm, n_tok, dim, c.layer_norm_eps);
     const std::size_t n_merge_elem = static_cast<std::size_t>(m_tok) * m_dim;
     vit_spatial_merge_2x2_f16_kernel<<<static_cast<int>((n_merge_elem + 255) / 256), 256>>>(
         d_norm, d_merge, grid_h, grid_w, dim);
