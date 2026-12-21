@@ -336,6 +336,12 @@ __device__ __forceinline__ void load_kv8_to_h2(const __half* src, __half2* dst) 
   *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
 }
 
+__device__ __forceinline__ float pt10_fast_exp2f(float x) {
+  float r;
+  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+  return r;
+}
+
 template <int HD, typename KvT = float, bool kQsaSparse = false>
 __global__ __launch_bounds__(128) void full_attn_flash_tc_kernel(
     const float* __restrict__ q_batch, long long q_stride, const KvT* __restrict__ keys,
@@ -412,7 +418,7 @@ __global__ __launch_bounds__(128) void full_attn_flash_tc_kernel(
   float l0 = 0.0f;
   float l1 = 0.0f;
 
-  const float scale = rsqrtf((float)HD);
+  const float scale_log2e = rsqrtf((float)HD) * 1.4426950408889634f;
   const long long last_q = (q_start + kBr - 1 < ntok) ? (q_start + kBr - 1) : (ntok - 1);
   const long long max_kv = pos_base + last_q + 1;
   constexpr int kVecPerRow = HD / 4;
@@ -425,8 +431,8 @@ __global__ __launch_bounds__(128) void full_attn_flash_tc_kernel(
         const long long row = q_start + tid;
         if (row < ntok) {
           const long long kv_hi = (kv_start + kBc - 1 < max_kv) ? (kv_start + kBc - 1) : (max_kv - 1);
-          const long long qb_lo = kv_start / qsa_compress;
-          const long long qb_hi = kv_hi / qsa_compress;
+          const long long qb_lo = (qsa_compress == 4) ? (kv_start >> 2) : (kv_start / qsa_compress);
+          const long long qb_hi = (qsa_compress == 4) ? (kv_hi >> 2) : (kv_hi / qsa_compress);
           const unsigned char* pm = qsa_picked_batch + row * qsa_stride;
           if (qb_hi - qb_lo == 7 &&
               ((reinterpret_cast<std::uintptr_t>(pm + qb_lo) & 7u) == 0u)) {
@@ -510,21 +516,21 @@ __global__ __launch_bounds__(128) void full_attn_flash_tc_kernel(
           const bool ok01 = (col1 <= q_pos0) && (pm0 != nullptr && pm0[qb1] != 0);
           const bool ok10 = (col0 <= q_pos1) && (pm1 != nullptr && pm1[qb0] != 0);
           const bool ok11 = (col1 <= q_pos1) && (pm1 != nullptr && pm1[qb1] != 0);
-          s[nb][0] = ok00 ? (s[nb][0] * scale) : -INFINITY;
-          s[nb][1] = ok01 ? (s[nb][1] * scale) : -INFINITY;
-          s[nb][2] = ok10 ? (s[nb][2] * scale) : -INFINITY;
-          s[nb][3] = ok11 ? (s[nb][3] * scale) : -INFINITY;
+          s[nb][0] = ok00 ? (s[nb][0] * scale_log2e) : -INFINITY;
+          s[nb][1] = ok01 ? (s[nb][1] * scale_log2e) : -INFINITY;
+          s[nb][2] = ok10 ? (s[nb][2] * scale_log2e) : -INFINITY;
+          s[nb][3] = ok11 ? (s[nb][3] * scale_log2e) : -INFINITY;
         } else {
-          s[nb][0] = (col0 <= q_pos0) ? (s[nb][0] * scale) : -INFINITY;
-          s[nb][1] = (col1 <= q_pos0) ? (s[nb][1] * scale) : -INFINITY;
-          s[nb][2] = (col0 <= q_pos1) ? (s[nb][2] * scale) : -INFINITY;
-          s[nb][3] = (col1 <= q_pos1) ? (s[nb][3] * scale) : -INFINITY;
+          s[nb][0] = (col0 <= q_pos0) ? (s[nb][0] * scale_log2e) : -INFINITY;
+          s[nb][1] = (col1 <= q_pos0) ? (s[nb][1] * scale_log2e) : -INFINITY;
+          s[nb][2] = (col0 <= q_pos1) ? (s[nb][2] * scale_log2e) : -INFINITY;
+          s[nb][3] = (col1 <= q_pos1) ? (s[nb][3] * scale_log2e) : -INFINITY;
         }
       } else {
-        s[nb][0] *= scale;
-        s[nb][1] *= scale;
-        s[nb][2] *= scale;
-        s[nb][3] *= scale;
+        s[nb][0] *= scale_log2e;
+        s[nb][1] *= scale_log2e;
+        s[nb][2] *= scale_log2e;
+        s[nb][3] *= scale_log2e;
       }
       m0_loc = fmaxf(m0_loc, fmaxf(s[nb][0], s[nb][1]));
       m1_loc = fmaxf(m1_loc, fmaxf(s[nb][2], s[nb][3]));
@@ -536,8 +542,8 @@ __global__ __launch_bounds__(128) void full_attn_flash_tc_kernel(
 
     const float m0_new = fmaxf(m0, m0_loc);
     const float m1_new = fmaxf(m1, m1_loc);
-    const float alpha0 = (m0 == -INFINITY) ? 0.0f : expf(m0 - m0_new);
-    const float alpha1 = (m1 == -INFINITY) ? 0.0f : expf(m1 - m1_new);
+    const float alpha0 = (m0 == -INFINITY) ? 0.0f : pt10_fast_exp2f(m0 - m0_new);
+    const float alpha1 = (m1 == -INFINITY) ? 0.0f : pt10_fast_exp2f(m1 - m1_new);
 
     float l0_loc = 0.0f;
     float l1_loc = 0.0f;
@@ -545,10 +551,10 @@ __global__ __launch_bounds__(128) void full_attn_flash_tc_kernel(
     std::uint32_t p_a1[kNBlocks];
 #pragma unroll
     for (int nb = 0; nb < kNBlocks; ++nb) {
-      const float p0 = (s[nb][0] == -INFINITY) ? 0.0f : expf(s[nb][0] - m0_new);
-      const float p1 = (s[nb][1] == -INFINITY) ? 0.0f : expf(s[nb][1] - m0_new);
-      const float p2 = (s[nb][2] == -INFINITY) ? 0.0f : expf(s[nb][2] - m1_new);
-      const float p3 = (s[nb][3] == -INFINITY) ? 0.0f : expf(s[nb][3] - m1_new);
+      const float p0 = (s[nb][0] == -INFINITY) ? 0.0f : pt10_fast_exp2f(s[nb][0] - m0_new);
+      const float p1 = (s[nb][1] == -INFINITY) ? 0.0f : pt10_fast_exp2f(s[nb][1] - m0_new);
+      const float p2 = (s[nb][2] == -INFINITY) ? 0.0f : pt10_fast_exp2f(s[nb][2] - m1_new);
+      const float p3 = (s[nb][3] == -INFINITY) ? 0.0f : pt10_fast_exp2f(s[nb][3] - m1_new);
       l0_loc += p0 + p1;
       l1_loc += p2 + p3;
       p_a0[nb] = pack_h2_u32(__float2half(p0), __float2half(p1));
@@ -615,8 +621,8 @@ __global__ __launch_bounds__(128) void full_attn_flash_tc_kernel(
 #pragma unroll
     for (int nd = 0; nd < kDBlocks; ++nd) {
       const int c = nd * 8 + 2 * tid_g;
-      y0[c] = (o[nd][0] * inv_l0) / (1.0f + expf(-g0[c]));
-      y0[c + 1] = (o[nd][1] * inv_l0) / (1.0f + expf(-g0[c + 1]));
+      y0[c] = (o[nd][0] * inv_l0) * __frcp_rn(1.0f + __expf(-g0[c]));
+      y0[c + 1] = (o[nd][1] * inv_l0) * __frcp_rn(1.0f + __expf(-g0[c + 1]));
     }
   }
   if (valid1) {
@@ -626,8 +632,8 @@ __global__ __launch_bounds__(128) void full_attn_flash_tc_kernel(
 #pragma unroll
     for (int nd = 0; nd < kDBlocks; ++nd) {
       const int c = nd * 8 + 2 * tid_g;
-      y1[c] = (o[nd][2] * inv_l1) / (1.0f + expf(-g1[c]));
-      y1[c + 1] = (o[nd][3] * inv_l1) / (1.0f + expf(-g1[c + 1]));
+      y1[c] = (o[nd][2] * inv_l1) * __frcp_rn(1.0f + __expf(-g1[c]));
+      y1[c + 1] = (o[nd][3] * inv_l1) * __frcp_rn(1.0f + __expf(-g1[c + 1]));
     }
   }
 }

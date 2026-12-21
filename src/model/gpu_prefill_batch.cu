@@ -550,8 +550,9 @@ __global__ void hc_write_batch_vec4_kernel(const float* const* __restrict__ stac
   const long long t = (long long)blockIdx.y;
   const long long d4 = (long long)blockIdx.x * blockDim.x + threadIdx.x;
   if (d4 >= hidden4 || t >= ntok) return;
-  float4* stack_base = reinterpret_cast<float4*>(const_cast<float*>(stacks[t]));
-  const float4 yv = reinterpret_cast<const float4*>(y)[t * hidden4 + d4];
+  float4* stack_base = reinterpret_cast<float4*>(
+      static_cast<std::uintptr_t>(__ldg(reinterpret_cast<const unsigned long long*>(&stacks[t]))));
+  const float4 yv = __ldg(&reinterpret_cast<const float4*>(y)[t * hidden4 + d4]);
   const float* inj_row = inject + t * streams;
   if (streams == 4) {
     const float i0 = __ldg(&inj_row[0]);
@@ -1660,9 +1661,10 @@ void hc_write_batch(const float* const* stacks_dev, const float* y, const float*
   if (((hidden & 3) == 0) && ((reinterpret_cast<std::uintptr_t>(y) & 15u) == 0) &&
       ntok <= 65535) {
     const long long hidden4 = hidden >> 2;
-    const dim3 grid((unsigned)grid_ceil(hidden4, kThreads), (unsigned)ntok);
-    hc_write_batch_vec4_kernel<<<grid, kThreads, 0, s>>>(stacks_dev, y, inject, streams, hidden4,
-                                                         ntok);
+    const int block_x = (hidden4 >= 512) ? 512 : kThreads;
+    const dim3 grid((unsigned)grid_ceil(hidden4, block_x), (unsigned)ntok);
+    hc_write_batch_vec4_kernel<<<grid, block_x, 0, s>>>(stacks_dev, y, inject, streams, hidden4,
+                                                        ntok);
   } else {
     hc_write_batch_kernel<<<grid_ceil(ntok * streams * hidden, kThreads), kThreads, 0, s>>>(
         stacks_dev, y, inject, streams, hidden, ntok);
