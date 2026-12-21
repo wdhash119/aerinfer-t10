@@ -162,31 +162,50 @@ void test_codec_and_codebook() {
                                          std::to_string(max_err));
   }
 
-  // RK4V4 占位：format/bytes 可用，encode/decode 抛 Unsupported。
+  // RK4V4 / RK8V4 / SealKV 真实编解码 round-trip 与字节预算断言。
+  auto cosine_sim = [](const std::vector<float>& a, const std::vector<float>& b, std::size_t n) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+      dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+      na += static_cast<double>(a[i]) * static_cast<double>(a[i]);
+      nb += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+    }
+    return (na > 0.0 && nb > 0.0) ? dot / (std::sqrt(na) * std::sqrt(nb)) : 0.0;
+  };
   {
     auto codec = KvCodec::create(KvFormat::RK4V4);
-    check(codec->format() == KvFormat::RK4V4, "RK4V4 placeholder format");
-    check(codec->bytes_per_token(g) == 816, "RK4V4 placeholder bpt == 816");
-  }
-  {
-    auto codec = KvCodec::create(KvFormat::RK4V4);
+    check(codec->format() == KvFormat::RK4V4, "RK4V4 format");
+    check(codec->bytes_per_token(g) == 816, "RK4V4 bpt == 816");
     std::vector<std::uint8_t> enc(816, 0);
     std::vector<float> dec(total, 0.0f);
-    // 单独 catch：encode 抛 Unsupported
-    bool enc_threw = false;
-    try {
-      codec->encode(g, src.data(), enc.data());
-    } catch (const pt10::Error& e) {
-      enc_threw = (e.code() == pt10::Error::Code::Unsupported);
-    }
-    check(enc_threw, "RK4V4 encode throws Unsupported");
-    bool dec_threw = false;
-    try {
-      codec->decode(g, enc.data(), dec.data());
-    } catch (const pt10::Error& e) {
-      dec_threw = (e.code() == pt10::Error::Code::Unsupported);
-    }
-    check(dec_threw, "RK4V4 decode throws Unsupported");
+    codec->encode(g, src.data(), enc.data());
+    codec->decode(g, enc.data(), dec.data());
+    const double cs = cosine_sim(src, dec, total);
+    check(cs > 0.93, "RK4V4 roundtrip cosine > 0.93 (got " + std::to_string(cs) + ")");
+  }
+  {
+    auto codec = create_kv_codec_by_name("rk8v4");
+    check(codec->bytes_per_token(g) == 1072, "RK8V4 bpt == 1072");
+    std::vector<std::uint8_t> enc(1072, 0);
+    std::vector<float> dec(total, 0.0f);
+    codec->encode(g, src.data(), enc.data());
+    codec->decode(g, enc.data(), dec.data());
+    const double cs = cosine_sim(src, dec, total);
+    check(cs > 0.995, "RK8V4 roundtrip cosine > 0.995 (got " + std::to_string(cs) + ")");
+  }
+  {
+    auto codec = create_kv_codec_by_name("sealkv");
+    const std::size_t bpt = bytes_per_token_sealkv(g);
+    check(codec->bytes_per_token(g) == bpt && bpt > 1072, "SealKV bpt > 1072");
+    std::vector<float> src_outlier = src;
+    src_outlier[17] = 50.0f;  // 注入显著异常通道
+    std::vector<std::uint8_t> enc(bpt, 0);
+    std::vector<float> dec(total, 0.0f);
+    codec->encode(g, src_outlier.data(), enc.data());
+    codec->decode(g, enc.data(), dec.data());
+    check(std::fabs(dec[17] - 50.0f) < 0.05f, "SealKV preserves outlier channel in FP16");
+    const double cs = cosine_sim(src_outlier, dec, total);
+    check(cs > 0.999, "SealKV roundtrip cosine > 0.999 (got " + std::to_string(cs) + ")");
   }
 
   // 码表常量自洽：阈值 == 相邻重建点中点；INT8 展开码 == round(L/L7×127)。
@@ -452,13 +471,8 @@ void test_kv_cache_paging() {
     check(rk.footprint_bytes() == 4 * 2 * 816, "rk4v4 footprint 4 pages × 2 tok × 816 B");
     pt10::kv::KvCache::Sequence s = rk.create_sequence();
     std::vector<float> k(512, 0.5f), v(512, 0.25f);
-    bool threw = false;
-    try {
-      rk.append(0, s, make_host_tensor(k.data(), 1, 512), make_host_tensor(v.data(), 1, 512));
-    } catch (const pt10::Error& e) {
-      threw = (e.code() == pt10::Error::Code::Unsupported);
-    }
-    check(threw, "rk4v4 cache append throws Unsupported (placeholder)");
+    rk.append(0, s, make_host_tensor(k.data(), 1, 512), make_host_tensor(v.data(), 1, 512));
+    check(s.length == 1, "rk4v4 cache append succeeds with length == 1");
   }
 }
 

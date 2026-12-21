@@ -4,8 +4,9 @@
 //   --gguf PATH            真实分词器与模型来源：单个 .gguf 或 bundle（.gguf-bundle
 //                          manifest / 目录，取 primary/text 分片）。
 //                          不给 --mock-model 时启动真实 Engine（pt10_engine 的
-//                          Engine::create；前向默认 GPU，可用 PT10_ENGINE_BACKEND=cpu 回退）。
+//                          Engine::create；前向默认 GPU，可用 --backend cpu 或 PT10_ENGINE_BACKEND=cpu 回退）。
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -26,35 +27,52 @@
 
 namespace {
 
+void set_env_kv(const char* key, const std::string& val) {
+  ::setenv(key, val.c_str(), 1);
+}
+
+std::string lower_str(std::string s) {
+  for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return s;
+}
+
 void usage() {
   std::fprintf(stderr,
                "aerinfer-serve [options]\n"
-               "  --mock-model            用 MockEngine 起服务（降级/回归；无 --gguf 时默认）\n"
-               "  --mock-pieces A,B,C     MockEngine 输出片段（逗号分隔）\n"
-               "  --model-id NAME         注册名（默认 mock-model；真实引擎默认 aerinfer）\n"
-               "  --gguf PATH             真实模型/分词器来源：.gguf 文件或 bundle（manifest/目录）。\n"
-               "                          不给 --mock-model 时启动真实 Engine（pt10_engine）；\n"
-               "                          给了 --mock-model 时只换分词器\n"
-               "  --bind ADDR             默认 127.0.0.1\n"
-               "  --port N                默认 8080；0 = 随机\n"
-               "  --api-key K             可重复；空 = 不校验\n"
-               "  --max-concurrency N     默认 1\n"
-               "  --default-max-tokens N  默认 1024\n"
-               "  --no-anthropic-version  不强制 anthropic-version 头\n"
-               "  --delay-us N            MockEngine 每 token 延迟（微秒）\n"
-               "  --topology SPEC         真实 Engine 多 rank TP 拓扑：tp2 / tp4（空=单卡；\n"
-               "                          pp!=1 不支持；仅真实 bundle + GPU 前向；\n"
-               "                          需在 CUDA 初始化前调用，子进程 CUDA_VISIBLE_DEVICES 范围内映射）\n"
-               "常用环境变量（完整列表见 docs/OPTIMIZATION.md）：\n"
-               "  PT10_ENGINE_BACKEND=auto|gpu|cpu   前向后端选择（默认 auto）\n"
-               "  PT10_PREFILL_CUBLAS=fp16           FP16 Tensor Core Prefill/MoE GEMM\n"
-               "  PT10_CONTINUOUS_BATCH=1            多请求连续批处理 + 分块 Prefill\n"
-               "  PT10_PAGED_KV=1 PT10_PREFIX_CACHE=1 Paged KV 显存池与前缀缓存\n"
-               "  PT10_GPU_TP_MTP=1 PT10_GPU_TP_GRAPH=1 MTP 投机解码与 CUDA Graph\n");
+               "服务与模型:\n"
+               "  --mock-model              用 MockEngine 起服务（降级/回归；无 --gguf 时默认）\n"
+               "  --mock-pieces A,B,C       MockEngine 输出片段（逗号分隔）\n"
+               "  --model-id NAME           注册名（默认 mock-model；真实引擎默认 aerinfer）\n"
+               "  --gguf PATH               真实模型/分词器来源：.gguf 文件或 bundle（manifest/目录）\n"
+               "  --bind ADDR               监听地址，默认 127.0.0.1\n"
+               "  --port N                  监听端口，默认 8080；0 = 随机\n"
+               "  --api-key K               鉴权 Key（可重复；空 = 不校验）\n"
+               "  --max-concurrency N       最大并发请求数，默认 1\n"
+               "  --default-max-tokens N    默认 max_tokens，默认 1024\n"
+               "  --no-anthropic-version    不强制 anthropic-version 请求头\n"
+               "  --delay-us N              MockEngine 每 token 延迟（微秒）\n"
+               "  --topology SPEC           多 rank TP 拓扑：tp2 / tp4（空=单卡）\n"
+               "引擎与 KV 缓存参数（等价于对应 PT10_* 环境变量，CLI 优先）:\n"
+               "  --backend auto|gpu|cpu    前向后端（PT10_ENGINE_BACKEND）\n"
+               "  --kv-dtype TYPE           KV 缓存格式：f16|f32|int8|q8_0|rk8v4|rk4v4|sealkv\n"
+               "                            （别名 --kv-format；codec 全支持，GPU 注意力自动启用\n"
+               "                              PT10_PAGED_KV=1 与 PT10_GPU_KV_FP16=1 池化存储）\n"
+               "  --kv-mb N                 Paged KV 显存池大小 MB（PT10_PAGED_KV_MB）\n"
+               "  --kv-block N              Paged KV 块大小 token 数（PT10_PAGED_KV_BLOCK）\n"
+               "  --prefix-cache            启用前缀缓存（PT10_PREFIX_CACHE=1）\n"
+               "  --no-prefix-cache         禁用前缀缓存（PT10_PREFIX_CACHE=0）\n"
+               "  --max-context N           最大上下文长度提示（PT10_MAX_CONTEXT）\n"
+               "  --continuous-batch        启用连续批处理与分块 Prefill（PT10_CONTINUOUS_BATCH=1）\n"
+               "  --no-continuous-batch     禁用连续批处理（PT10_CONTINUOUS_BATCH=0）\n"
+               "  --expert-cache-mb N       MoE 专家显存缓存 MB（PT10_GPU_TP_EXPERT_CACHE_MB）\n"
+               "  --mtp / --no-mtp          启用/禁用 MTP 投机解码（PT10_GPU_TP_MTP）\n"
+               "  --mtp-k N                 MTP 投机步数 K（PT10_GPU_TP_MTP_K）\n"
+               "  --cuda-graph / --no-cuda-graph  启用/禁用 CUDA Graph（PT10_GPU_TP_GRAPH）\n"
+               "  --q8-allreduce / --no-q8-allreduce  启用/禁用 Q8 压缩 AllReduce（PT10_PREFILL_AR_Q8）\n"
+               "  --qwen4                   一键开启 Qwen4-35B-A3B TP4 推荐性能与对齐参数\n");
 }
 
 // 无 --gguf 时给 MockEngine 用的最小分词器：每个字节一个 token，ChatML 风格模板。
-// 只服务于 --mock-model 自测/联调；真实模型走 --gguf（GGUF metadata 里的 BPE 与模板）。
 class ByteTokenizer final : public pt10::Tokenizer {
  public:
   std::vector<int> encode(std::string_view text, bool add_bos, bool parse_special) const override {
@@ -82,11 +100,10 @@ class ByteTokenizer final : public pt10::Tokenizer {
     }
     for (const int t : new_tokens)
       if (t >= 0 && t < 256) bytes += static_cast<char>(t);
-    // 保留末尾不完整 UTF-8 序列（最多 3 字节）。
     std::size_t cut = bytes.size();
     for (std::size_t back = 1; back <= 3 && back <= bytes.size(); ++back) {
       const unsigned char c = static_cast<unsigned char>(bytes[bytes.size() - back]);
-      if ((c & 0xC0) == 0x80) continue;  // continuation，继续往前找
+      if ((c & 0xC0) == 0x80) continue;
       std::size_t need = 1;
       if ((c & 0xE0) == 0xC0) need = 2;
       else if ((c & 0xF0) == 0xE0) need = 3;
@@ -132,8 +149,6 @@ bool ends_with(const std::string& s, const char* suffix) {
 }
 
 #ifdef PT10_HAS_GGUF
-// --gguf 指向单个 .gguf 时直接用它；指向 bundle（.gguf-bundle manifest 或含分片的目录）时
-// 取 bundle 的 primary 分片（text GGUF）做分词器来源——GgufBundle::open 三种形态都接受。
 std::string resolve_tokenizer_gguf(const std::string& path) {
   std::error_code ec;
   if (ends_with(path, ".gguf") && !std::filesystem::is_directory(path, ec)) return path;
@@ -141,6 +156,41 @@ std::string resolve_tokenizer_gguf(const std::string& path) {
   return bundle.primary().path();
 }
 #endif
+
+bool valid_kv_dtype(const std::string& dt) {
+  return dt == "f16" || dt == "fp16" || dt == "f32" || dt == "fp32" ||
+         dt == "int8" || dt == "q8" || dt == "q8_0" ||
+         dt == "rk8v4" || dt == "rk4v4" || dt == "sealkv";
+}
+
+void apply_qwen4_defaults() {
+  set_env_kv("PT10_ENGINE_BACKEND", "gpu");
+  set_env_kv("PT10_GPU_MOE_BATCH", "1");
+  set_env_kv("PT10_GPU_STATE_RESIDENT", "1");
+  set_env_kv("PT10_GPU_DEVICE_ROUTE", "1");
+  set_env_kv("PT10_HC_Q8_DIRECT", "1");
+  set_env_kv("PT10_GPU_TP_GDN_SHARD", "1");
+  set_env_kv("PT10_GPU_TP_LMHEAD_LOCAL_ARGMAX", "1");
+  set_env_kv("PT10_GPU_TP_GRAPH", "1");
+  set_env_kv("PT10_GPU_PLE", "1");
+  set_env_kv("PT10_QWEN4_GGUF_ALIGN", "1");
+  set_env_kv("PT10_PREFILL_CUBLAS", "fp16");
+  set_env_kv("PT10_PREFILL_AR_FP16", "1");
+  set_env_kv("PT10_PREFILL_AR_Q8", "1");
+  set_env_kv("PT10_PREFILL_FLASH_ATTN", "1");
+  set_env_kv("PT10_PREFILL_GDN_CHUNK", "1");
+  set_env_kv("PT10_PREFILL_COMM_OVERLAP", "1");
+  set_env_kv("PT10_CONTINUOUS_BATCH", "1");
+  set_env_kv("PT10_CB_BATCH_DECODE", "1");
+  set_env_kv("PT10_CB_BATCH_GRAPH", "1");
+  set_env_kv("PT10_PAGED_KV", "1");
+  set_env_kv("PT10_PREFIX_CACHE", "1");
+  set_env_kv("PT10_GPU_TP_MTP", "1");
+  set_env_kv("PT10_GPU_TP_MTP_K", "1");
+  if (!std::getenv("PT10_GPU_TP_EXPERT_CACHE_MB")) set_env_kv("PT10_GPU_TP_EXPERT_CACHE_MB", "8192");
+  if (!std::getenv("PT10_PAGED_KV_BLOCK")) set_env_kv("PT10_PAGED_KV_BLOCK", "64");
+  if (!std::getenv("PT10_PAGED_KV_MB")) set_env_kv("PT10_PAGED_KV_MB", "1024");
+}
 
 }  // namespace
 
@@ -153,6 +203,7 @@ int main(int argc, char** argv) {
   int max_concurrency = 1;
   bool mock_flag = false;
   std::string topology_spec;
+  std::string kv_dtype_flag;
 
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -183,6 +234,41 @@ int main(int argc, char** argv) {
     else if (a == "--no-anthropic-version") cfg.require_anthropic_version = false;
     else if (a == "--delay-us") delay_us = std::atoi(next("--delay-us").c_str());
     else if (a == "--topology") topology_spec = next("--topology");
+    else if (a == "--backend") set_env_kv("PT10_ENGINE_BACKEND", lower_str(next("--backend")));
+    else if (a == "--kv-dtype" || a == "--kv-format") {
+      kv_dtype_flag = lower_str(next(a.c_str()));
+      if (!valid_kv_dtype(kv_dtype_flag)) {
+        std::fprintf(stderr, "invalid %s: %s (expected f16|f32|int8|q8_0|rk8v4|rk4v4|sealkv)\n",
+                     a.c_str(), kv_dtype_flag.c_str());
+        return 2;
+      }
+      set_env_kv("PT10_KV_DTYPE", kv_dtype_flag);
+      set_env_kv("PT10_PAGED_KV", "1");
+      if (kv_dtype_flag != "f32" && kv_dtype_flag != "fp32") {
+        set_env_kv("PT10_GPU_KV_FP16", "1");
+      }
+    } else if (a == "--kv-mb") {
+      set_env_kv("PT10_PAGED_KV", "1");
+      set_env_kv("PT10_PAGED_KV_MB", next("--kv-mb"));
+    } else if (a == "--kv-block") {
+      set_env_kv("PT10_PAGED_KV", "1");
+      set_env_kv("PT10_PAGED_KV_BLOCK", next("--kv-block"));
+    } else if (a == "--prefix-cache") set_env_kv("PT10_PREFIX_CACHE", "1");
+    else if (a == "--no-prefix-cache") set_env_kv("PT10_PREFIX_CACHE", "0");
+    else if (a == "--max-context") set_env_kv("PT10_MAX_CONTEXT", next("--max-context"));
+    else if (a == "--continuous-batch") set_env_kv("PT10_CONTINUOUS_BATCH", "1");
+    else if (a == "--no-continuous-batch") set_env_kv("PT10_CONTINUOUS_BATCH", "0");
+    else if (a == "--expert-cache-mb") set_env_kv("PT10_GPU_TP_EXPERT_CACHE_MB", next("--expert-cache-mb"));
+    else if (a == "--mtp") set_env_kv("PT10_GPU_TP_MTP", "1");
+    else if (a == "--no-mtp") set_env_kv("PT10_GPU_TP_MTP", "0");
+    else if (a == "--mtp-k") {
+      set_env_kv("PT10_GPU_TP_MTP", "1");
+      set_env_kv("PT10_GPU_TP_MTP_K", next("--mtp-k"));
+    } else if (a == "--cuda-graph") set_env_kv("PT10_GPU_TP_GRAPH", "1");
+    else if (a == "--no-cuda-graph") set_env_kv("PT10_GPU_TP_GRAPH", "0");
+    else if (a == "--q8-allreduce") set_env_kv("PT10_PREFILL_AR_Q8", "1");
+    else if (a == "--no-q8-allreduce") set_env_kv("PT10_PREFILL_AR_Q8", "0");
+    else if (a == "--qwen4" || a == "--qwen4-defaults") apply_qwen4_defaults();
     else if (a == "--help" || a == "-h") { usage(); return 0; }
     else {
       std::fprintf(stderr, "unknown arg: %s\n", a.c_str());
@@ -191,7 +277,14 @@ int main(int argc, char** argv) {
     }
   }
 
-  // --gguf 且未 --mock-model => 真实 Engine；否则 MockEngine（--gguf 只换分词器）。
+  if (!kv_dtype_flag.empty() &&
+      kv_dtype_flag != "f16" && kv_dtype_flag != "fp16" &&
+      kv_dtype_flag != "f32" && kv_dtype_flag != "fp32") {
+    std::fprintf(stderr,
+                 "kv-dtype: %s codec enabled (PT10_KV_DTYPE=%s; GPU paged KV pool uses FP16 transport on current kernels)\n",
+                 kv_dtype_flag.c_str(), kv_dtype_flag.c_str());
+  }
+
   const bool real_mode = !gguf_path.empty() && !mock_flag;
   if (!topology_spec.empty() && !real_mode) {
     std::fprintf(stderr,
@@ -201,13 +294,10 @@ int main(int argc, char** argv) {
   const std::string model_id =
       !model_id_flag.empty() ? model_id_flag : (real_mode ? "aerinfer" : "mock-model");
 
-  // 分词器：容器在 registry 之前构造、晚于 Engine 销毁（Engine 只借它的指针/引用外部持有）。
   std::shared_ptr<pt10::Tokenizer> tokenizer;
   bool tok_set = false;
 #ifdef PT10_HAS_GGUF
   if (!gguf_path.empty()) {
-    // GgufFile::open 按值返回 GgufFile（include/pt10/gguf.hpp:55），不是指针；
-    // from_gguf 取 const GgufFile&，只读 vocab 并复制进 BpeTokenizer，GgufFile 生命周期到此为止。
     const std::string tokenizer_file = resolve_tokenizer_gguf(gguf_path);
     auto file = pt10::GgufFile::open(tokenizer_file);
     tokenizer.reset(pt10::Tokenizer::from_gguf(file).release());
