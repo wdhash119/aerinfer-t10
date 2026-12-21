@@ -342,7 +342,6 @@ __global__ __launch_bounds__(128) void full_attn_flash_tc_kernel(
   constexpr int kDBlocks = HD / 8;   // 16 (HD=128) or 32 (HD=256)
 
   __shared__ __align__(16) __half sh_kv[kBc * kLdm];
-  __shared__ int sh_tile_active;
 
   const long long q_tile = (long long)blockIdx.x;
   const long long h = (long long)blockIdx.y;
@@ -409,8 +408,7 @@ __global__ __launch_bounds__(128) void full_attn_flash_tc_kernel(
 
   for (long long kv_start = 0; kv_start < max_kv; kv_start += kBc) {
     if (kQsaSparse) {
-      if (tid == 0) sh_tile_active = 0;
-      __syncthreads();
+      int any = 0;
       if (tid < kBr) {
         const long long row = q_start + tid;
         if (row < ntok) {
@@ -418,18 +416,20 @@ __global__ __launch_bounds__(128) void full_attn_flash_tc_kernel(
           const long long qb_lo = kv_start / qsa_compress;
           const long long qb_hi = kv_hi / qsa_compress;
           const unsigned char* pm = qsa_picked_batch + row * qsa_stride;
-          int any = 0;
-          for (long long qb = qb_lo; qb <= qb_hi; ++qb) {
-            if (pm[qb] != 0) {
-              any = 1;
-              break;
+          if (qb_hi - qb_lo == 7 &&
+              ((reinterpret_cast<std::uintptr_t>(pm + qb_lo) & 7u) == 0u)) {
+            any = (*reinterpret_cast<const std::uint64_t*>(pm + qb_lo) != 0ULL) ? 1 : 0;
+          } else {
+            for (long long qb = qb_lo; qb <= qb_hi; ++qb) {
+              if (pm[qb] != 0) {
+                any = 1;
+                break;
+              }
             }
           }
-          if (any) sh_tile_active = 1;
         }
       }
-      __syncthreads();
-      if (sh_tile_active == 0) continue;
+      if (!__syncthreads_or(any)) continue;
     }
     const long long phys_base =
         (block_table != nullptr)
