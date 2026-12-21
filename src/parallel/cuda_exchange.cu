@@ -489,7 +489,6 @@ __global__ void pushreduce_f16_hier_kernel(CommArgs a) {
     while (ld_acquire_sys(&self_flags->inbox_ready[sib]) < ar_seq) poll_pause();
   }
   __syncthreads();
-  __threadfence_system();
 
   // Stage 2 (PHB): local[my_half] + self[0..2c) -> FP16 -> 本地 self[4c..6c) & 直推 opp[2c..4c)
   {
@@ -522,7 +521,6 @@ __global__ void pushreduce_f16_hier_kernel(CommArgs a) {
     while (ld_acquire_sys(&self_flags->inbox_ready[opp]) < ar_seq) poll_pause();
   }
   __syncthreads();
-  __threadfence_system();
 
   // Stage 3 (PIX): pair_sum + opp[2c..4c) -> FP16 -> 直写 local[my_half] & 直推 sib[6c..8c)
   {
@@ -560,7 +558,6 @@ __global__ void pushreduce_f16_hier_kernel(CommArgs a) {
     while (ld_acquire_sys(&self_flags->result_ready[sib]) < ar_seq) poll_pause();
   }
   __syncthreads();
-  __threadfence_system();
 
   // 解包 sib 的终值 [6c..8c) -> local[sib_half]（uint4 16B 合并读）
   {
@@ -1093,10 +1090,21 @@ void launch_pushreduce(const OpenedPeers& peers, int my_rank, int n_ranks, int t
   }();
   if (want_fp16 && want_hier && tp == 4 && n >= 65536 && (chunk * 4 == n) && (chunk & 7) == 0 &&
       (reinterpret_cast<std::uintptr_t>(local) & 15u) == 0u) {
-    // 层级核内部使用 2 次 counters[0] 屏障（t1=c0+G, t3=c0+2G）
-    g_inbox_total += static_cast<unsigned long long>(blocks);
+    static const int kHierBlocks = []() {
+      const char* v = std::getenv("PT10_PREFILL_AR_BLOCKS");
+      if (v != nullptr && v[0] != '\0') {
+        const int x = std::atoi(v);
+        if (x >= 1 && x <= 32) return x;
+      }
+      return kMaxBlocks;
+    }();
+    const int hblocks = kHierBlocks;
+    // 重新按 hblocks 累计计数器（兼容 kMaxBlocks 默认值）
+    g_inbox_total += static_cast<unsigned long long>(2 * hblocks - blocks);
+    g_result_total += static_cast<unsigned long long>(hblocks - blocks);
     a.inbox_target = g_inbox_total;
-    pushreduce_f16_hier_kernel<<<blocks, kBlockThreads, 0, g_comm_stream>>>(a);
+    a.result_target = g_result_total;
+    pushreduce_f16_hier_kernel<<<hblocks, kBlockThreads, 0, g_comm_stream>>>(a);
     check_launch("pushreduce_f16_hier_kernel");
   } else if (want_fp16 && n >= 65536 && (n & 3) == 0 && (chunk & 3) == 0 &&
              (reinterpret_cast<std::uintptr_t>(local) & 15u) == 0u) {
