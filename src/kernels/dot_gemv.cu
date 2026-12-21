@@ -416,18 +416,21 @@ __global__ void dequant_warp_kernel(const void* __restrict__ w, long long nblock
   } else if constexpr (DT == DType::Q4_K) {
     const BlockQ4_K* blk = reinterpret_cast<const BlockQ4_K*>(w) + b;
     OutT* dst = out + b * 256;
-    const float d = pt10_half_to_float(blk->d);
-    const float mn = pt10_half_to_float(blk->dmin);
+    const float d = pt10_half_to_float(ld_u16(&blk->d));
+    const float mn = pt10_half_to_float(ld_u16(&blk->dmin));
+    uint8_t sc_buf[12];
+#pragma unroll
+    for (int i = 0; i < 12; ++i) sc_buf[i] = __ldg(&blk->scales[i]);
 #pragma unroll
     for (int g = 0; g < 4; ++g) {
       uint8_t sc, m;
-      q4k_scale_min(blk->scales, g * 2 + 0, sc, m);
+      q4k_scale_min(sc_buf, g * 2 + 0, sc, m);
       const float d1 = PT10_FMUL(d, (float)sc);
       const float m1 = PT10_FMUL(mn, (float)m);
-      q4k_scale_min(blk->scales, g * 2 + 1, sc, m);
+      q4k_scale_min(sc_buf, g * 2 + 1, sc, m);
       const float d2 = PT10_FMUL(d, (float)sc);
       const float m2 = PT10_FMUL(mn, (float)m);
-      const uint8_t q = blk->qs[g * 32 + l];
+      const uint8_t q = __ldg(&blk->qs[g * 32 + l]);
       dst[g * 64 + l] = to_dequant_out<OutT>(PT10_FSUB(PT10_FMUL(d1, (float)(int)(q & 0x0Fu)), m1));
       dst[g * 64 + 32 + l] =
           to_dequant_out<OutT>(PT10_FSUB(PT10_FMUL(d2, (float)(int)(q >> 4)), m2));
@@ -435,19 +438,22 @@ __global__ void dequant_warp_kernel(const void* __restrict__ w, long long nblock
   } else if constexpr (DT == DType::Q5_K) {
     const BlockQ5_K* blk = reinterpret_cast<const BlockQ5_K*>(w) + b;
     OutT* dst = out + b * 256;
-    const float d = pt10_half_to_float(blk->d);
-    const float mn = pt10_half_to_float(blk->dmin);
-    const uint8_t qhv = blk->qh[l];
+    const float d = pt10_half_to_float(ld_u16(&blk->d));
+    const float mn = pt10_half_to_float(ld_u16(&blk->dmin));
+    const uint8_t qhv = __ldg(&blk->qh[l]);
+    uint8_t sc_buf[12];
+#pragma unroll
+    for (int i = 0; i < 12; ++i) sc_buf[i] = __ldg(&blk->scales[i]);
 #pragma unroll
     for (int g = 0; g < 4; ++g) {
       uint8_t sc, m;
-      q4k_scale_min(blk->scales, g * 2 + 0, sc, m);
+      q4k_scale_min(sc_buf, g * 2 + 0, sc, m);
       const float d1 = PT10_FMUL(d, (float)sc);
       const float m1 = PT10_FMUL(mn, (float)m);
-      q4k_scale_min(blk->scales, g * 2 + 1, sc, m);
+      q4k_scale_min(sc_buf, g * 2 + 1, sc, m);
       const float d2 = PT10_FMUL(d, (float)sc);
       const float m2 = PT10_FMUL(mn, (float)m);
-      const uint8_t q = blk->qs[g * 32 + l];
+      const uint8_t q = __ldg(&blk->qs[g * 32 + l]);
       const uint32_t u1 = 1u << (g * 2);
       const uint32_t u2 = 2u << (g * 2);
       const int v1 = (int)(q & 0x0Fu) + ((qhv & u1) ? 16 : 0);
@@ -458,25 +464,25 @@ __global__ void dequant_warp_kernel(const void* __restrict__ w, long long nblock
   } else if constexpr (DT == DType::Q6_K) {
     const BlockQ6_K* blk = reinterpret_cast<const BlockQ6_K*>(w) + b;
     OutT* dst = out + b * 256;
-    const float d = pt10_half_to_float(blk->d);
+    const float d = pt10_half_to_float(ld_u16(&blk->d));
     const int is = l >> 4;
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
       const uint8_t* ql = blk->ql + h * 64;
       const uint8_t* qh = blk->qh + h * 32;
       const int8_t* sc = blk->scales + h * 8;
-      const uint8_t ql0 = ql[l];
-      const uint8_t ql32 = ql[l + 32];
-      const uint8_t qhv = qh[l];
+      const uint8_t ql0 = __ldg(&ql[l]);
+      const uint8_t ql32 = __ldg(&ql[l + 32]);
+      const uint8_t qhv = __ldg(&qh[l]);
       const int q1 = (int)((ql0 & 0x0Fu) | (((qhv >> 0) & 3u) << 4)) - 32;
       const int q2 = (int)((ql32 & 0x0Fu) | (((qhv >> 2) & 3u) << 4)) - 32;
       const int q3 = (int)((ql0 >> 4) | (((qhv >> 4) & 3u) << 4)) - 32;
       const int q4 = (int)((ql32 >> 4) | (((qhv >> 6) & 3u) << 4)) - 32;
       OutT* o = dst + h * 128;
-      o[l + 0] = to_dequant_out<OutT>(PT10_FMUL(PT10_FMUL(d, (float)sc[is + 0]), (float)q1));
-      o[l + 32] = to_dequant_out<OutT>(PT10_FMUL(PT10_FMUL(d, (float)sc[is + 2]), (float)q2));
-      o[l + 64] = to_dequant_out<OutT>(PT10_FMUL(PT10_FMUL(d, (float)sc[is + 4]), (float)q3));
-      o[l + 96] = to_dequant_out<OutT>(PT10_FMUL(PT10_FMUL(d, (float)sc[is + 6]), (float)q4));
+      o[l + 0] = to_dequant_out<OutT>(PT10_FMUL(PT10_FMUL(d, (float)__ldg(&sc[is + 0])), (float)q1));
+      o[l + 32] = to_dequant_out<OutT>(PT10_FMUL(PT10_FMUL(d, (float)__ldg(&sc[is + 2])), (float)q2));
+      o[l + 64] = to_dequant_out<OutT>(PT10_FMUL(PT10_FMUL(d, (float)__ldg(&sc[is + 4])), (float)q3));
+      o[l + 96] = to_dequant_out<OutT>(PT10_FMUL(PT10_FMUL(d, (float)__ldg(&sc[is + 6])), (float)q4));
     }
   }
 }

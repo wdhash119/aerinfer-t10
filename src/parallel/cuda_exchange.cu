@@ -434,6 +434,194 @@ __device__ __forceinline__ void block_complete_one(unsigned long long* counter,
 //   Stage 2 (PHB 跨对):   me 累加 local+sib 得 pair_sum，直推给 opp=(me^2) -> inbox[2c..4c)
 //   Stage 3 (PIX 开关内): me 累加 pair_sum+opp 得终值，直写 local 与 sib -> result[6c..8c)
 // 不改 PeerFlags 布局、复用双缓冲 region=8c halfs；由 PT10_PREFILL_AR_HIER=1（默认开）控制。
+// M35-v2: 8 线程/Q8块（4 块/warp）100% 合并访存 Q8 层级 AllReduce。
+// 每线程用 float4 (16B) 读写 local，用 3 次 __shfl_xor_sync(4,2,1) 求 32 元素 amax，
+// 将 4 个 int8 打包为单个 uint32_t（warp 内 32 线程合成 128B 连续 PCIe 事务）。
+__device__ __forceinline__ float sub8_max_f32(float v) {
+  v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 4));
+  v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 2));
+  v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 1));
+  return v;
+}
+
+__device__ __forceinline__ uint32_t pack_q8x4(float4 v, float inv) {
+  int q0 = __float2int_rn(v.x * inv);
+  int q1 = __float2int_rn(v.y * inv);
+  int q2 = __float2int_rn(v.z * inv);
+  int q3 = __float2int_rn(v.w * inv);
+  q0 = max(-127, min(127, q0));
+  q1 = max(-127, min(127, q1));
+  q2 = max(-127, min(127, q2));
+  q3 = max(-127, min(127, q3));
+  return (static_cast<uint32_t>(q0) & 0xFFu) | ((static_cast<uint32_t>(q1) & 0xFFu) << 8) |
+         ((static_cast<uint32_t>(q2) & 0xFFu) << 16) | ((static_cast<uint32_t>(q3) & 0xFFu) << 24);
+}
+
+__device__ __forceinline__ float4 unpack_q8x4(uint32_t u, float sc) {
+  const int8_t b0 = static_cast<int8_t>(u & 0xFFu);
+  const int8_t b1 = static_cast<int8_t>((u >> 8) & 0xFFu);
+  const int8_t b2 = static_cast<int8_t>((u >> 16) & 0xFFu);
+  const int8_t b3 = static_cast<int8_t>((u >> 24) & 0xFFu);
+  return make_float4(sc * static_cast<float>(b0), sc * static_cast<float>(b1),
+                     sc * static_cast<float>(b2), sc * static_cast<float>(b3));
+}
+
+__global__ void pushreduce_q8_hier_kernel(CommArgs a) {
+  const int me = a.my_group_index;
+  const int sib = me ^ 1;
+  const int opp = me ^ 2;
+  const int my_half = me & 1;
+  const int sib_half = sib & 1;
+  const int c = a.chunk;
+  const int half_elems = 2 * c;
+  const int nblk = half_elems >> 5;  // 32 元素/块
+  const int nu32 = half_elems >> 2;  // 4 元素/uint32_t（每块 8 个 uint32_t）
+  const std::size_t qs_bytes = static_cast<std::size_t>(nblk) * 32u;
+  const std::size_t sc_bytes = (static_cast<std::size_t>(nblk) * 2u + 15u) & ~std::size_t(15u);
+  const std::size_t slot_bytes = qs_bytes + sc_bytes;
+
+  const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const int stride = gridDim.x * blockDim.x;
+  const int sub = threadIdx.x & 7;
+  PeerFlags* self_flags = a.group[me].flags;
+
+  __shared__ unsigned long long s_ar_seq;
+  __shared__ unsigned long long s_t1;
+  __shared__ unsigned long long s_t2;
+  __shared__ unsigned long long s_t3;
+  if (threadIdx.x == 0) {
+    const unsigned long long c0 = ld_acquire_gpu(&self_flags->dev_seq[1]);
+    const unsigned long long c1 = ld_acquire_gpu(&self_flags->dev_seq[2]);
+    const unsigned long long g = static_cast<unsigned long long>(gridDim.x);
+    s_ar_seq = ld_acquire_gpu(&self_flags->dev_seq[0]) + 1ULL;
+    s_t1 = c0 + g;
+    s_t2 = c1 + g;
+    s_t3 = c0 + 2ULL * g;
+  }
+  __syncthreads();
+  const unsigned long long ar_seq = s_ar_seq;
+  const unsigned long long t1 = s_t1;
+  const unsigned long long t2 = s_t2;
+  const unsigned long long t3 = s_t3;
+
+  const std::size_t region = static_cast<std::size_t>(8) * static_cast<std::size_t>(c);
+  const std::size_t pbase = static_cast<std::size_t>(ar_seq & 1ULL) * region;
+  std::uint8_t* self_b = reinterpret_cast<std::uint8_t*>(a.group[me].data + pbase);
+  std::uint8_t* sib_b = reinterpret_cast<std::uint8_t*>(a.group[sib].data + pbase);
+  std::uint8_t* opp_b = reinterpret_cast<std::uint8_t*>(a.group[opp].data + pbase);
+
+  // Stage 1 (PIX): local[sib_half] float4 -> Q8 uint32 -> sib->slot[0]
+  {
+    const float4* src4 =
+        reinterpret_cast<const float4*>(a.local + static_cast<std::size_t>(sib_half) * half_elems);
+    uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(sib_b);
+    __half* dst_sc = reinterpret_cast<__half*>(sib_b + qs_bytes);
+    for (int i = tid; i < nu32; i += stride) {
+      const float4 v = src4[i];
+      const float amax =
+          sub8_max_f32(fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+      const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+      dst_u32[i] = pack_q8x4(v, inv);
+      if (sub == 0) dst_sc[i >> 3] = __float2half_rn(amax * (1.0f / 127.0f));
+    }
+  }
+  __threadfence_system();
+  __syncthreads();
+
+  block_complete_one(&self_flags->counters[0], t1, ar_seq, a.group[sib].flags, 0, me);
+  if (threadIdx.x == 0) {
+    while (ld_acquire_sys(&self_flags->inbox_ready[sib]) < ar_seq) poll_pause();
+  }
+  __syncthreads();
+
+  // Stage 2 (PHB): local[my_half] + self->slot[0] -> Q8 uint32 -> self->slot[2] & opp->slot[1]
+  {
+    const float4* src4 =
+        reinterpret_cast<const float4*>(a.local + static_cast<std::size_t>(my_half) * half_elems);
+    const uint32_t* in_u32 = reinterpret_cast<const uint32_t*>(self_b);
+    const __half* in_sc = reinterpret_cast<const __half*>(self_b + qs_bytes);
+    uint32_t* loc_u32 = reinterpret_cast<uint32_t*>(self_b + 2 * slot_bytes);
+    __half* loc_sc = reinterpret_cast<__half*>(self_b + 2 * slot_bytes + qs_bytes);
+    uint32_t* opp_u32 = reinterpret_cast<uint32_t*>(opp_b + slot_bytes);
+    __half* opp_sc = reinterpret_cast<__half*>(opp_b + slot_bytes + qs_bytes);
+    for (int i = tid; i < nu32; i += stride) {
+      const int b = i >> 3;
+      const float4 a4 = src4[i];
+      const float4 b4 = unpack_q8x4(in_u32[i], __half2float(in_sc[b]));
+      const float4 s4 = make_float4(a4.x + b4.x, a4.y + b4.y, a4.z + b4.z, a4.w + b4.w);
+      const float amax =
+          sub8_max_f32(fmaxf(fmaxf(fabsf(s4.x), fabsf(s4.y)), fmaxf(fabsf(s4.z), fabsf(s4.w))));
+      const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+      const uint32_t pk = pack_q8x4(s4, inv);
+      loc_u32[i] = pk;
+      opp_u32[i] = pk;
+      if (sub == 0) {
+        const __half sc_h = __float2half_rn(amax * (1.0f / 127.0f));
+        loc_sc[b] = sc_h;
+        opp_sc[b] = sc_h;
+      }
+    }
+  }
+  __threadfence_system();
+  __syncthreads();
+
+  block_complete_one(&self_flags->counters[1], t2, ar_seq, a.group[opp].flags, 0, me);
+  if (threadIdx.x == 0) {
+    while (ld_acquire_sys(&self_flags->inbox_ready[opp]) < ar_seq) poll_pause();
+  }
+  __syncthreads();
+
+  // Stage 3 (PIX): self->slot[2] + self->slot[1] -> local[my_half] & Q8 uint32 -> sib->slot[3]
+  {
+    float4* dst4 =
+        reinterpret_cast<float4*>(a.local + static_cast<std::size_t>(my_half) * half_elems);
+    const uint32_t* p_u32 = reinterpret_cast<const uint32_t*>(self_b + 2 * slot_bytes);
+    const __half* p_sc = reinterpret_cast<const __half*>(self_b + 2 * slot_bytes + qs_bytes);
+    const uint32_t* o_u32 = reinterpret_cast<const uint32_t*>(self_b + slot_bytes);
+    const __half* o_sc = reinterpret_cast<const __half*>(self_b + slot_bytes + qs_bytes);
+    uint32_t* sib_u32 = reinterpret_cast<uint32_t*>(sib_b + 3 * slot_bytes);
+    __half* sib_sc = reinterpret_cast<__half*>(sib_b + 3 * slot_bytes + qs_bytes);
+    for (int i = tid; i < nu32; i += stride) {
+      const int b = i >> 3;
+      const float4 a4 = unpack_q8x4(p_u32[i], __half2float(p_sc[b]));
+      const float4 b4 = unpack_q8x4(o_u32[i], __half2float(o_sc[b]));
+      const float4 s4 = make_float4(a4.x + b4.x, a4.y + b4.y, a4.z + b4.z, a4.w + b4.w);
+      const float amax =
+          sub8_max_f32(fmaxf(fmaxf(fabsf(s4.x), fabsf(s4.y)), fmaxf(fabsf(s4.z), fabsf(s4.w))));
+      const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+      const uint32_t pk = pack_q8x4(s4, inv);
+      const __half sc_h = __float2half_rn(amax * (1.0f / 127.0f));
+      sib_u32[i] = pk;
+      if (sub == 0) sib_sc[b] = sc_h;
+      dst4[i] = unpack_q8x4(pk, __half2float(sc_h));
+    }
+  }
+  __threadfence_system();
+  __syncthreads();
+
+  block_complete_one(&self_flags->counters[0], t3, ar_seq, a.group[sib].flags, 1, me);
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    self_flags->dev_seq[0] = ar_seq;
+    self_flags->dev_seq[1] = t3;
+    self_flags->dev_seq[2] = t2;
+  }
+  if (threadIdx.x == 0) {
+    while (ld_acquire_sys(&self_flags->result_ready[sib]) < ar_seq) poll_pause();
+  }
+  __syncthreads();
+
+  // 解包 sib 终值 slot[3] -> local[sib_half]
+  {
+    float4* dst4 =
+        reinterpret_cast<float4*>(a.local + static_cast<std::size_t>(sib_half) * half_elems);
+    const uint32_t* in_u32 = reinterpret_cast<const uint32_t*>(self_b + 3 * slot_bytes);
+    const __half* in_sc = reinterpret_cast<const __half*>(self_b + 3 * slot_bytes + qs_bytes);
+    for (int i = tid; i < nu32; i += stride) {
+      dst4[i] = unpack_q8x4(in_u32[i], __half2float(in_sc[i >> 3]));
+    }
+  }
+}
+
 __global__ void pushreduce_f16_hier_kernel(CommArgs a) {
   const int me = a.my_group_index;
   const int sib = me ^ 1;
@@ -1088,7 +1276,28 @@ void launch_pushreduce(const OpenedPeers& peers, int my_rank, int n_ranks, int t
     const char* v = std::getenv("PT10_PREFILL_AR_HIER");
     return v == nullptr || v[0] == '\0' || std::strcmp(v, "0") != 0;
   }();
-  if (want_fp16 && want_hier && tp == 4 && n >= 65536 && (chunk * 4 == n) && (chunk & 7) == 0 &&
+  const bool want_q8 = []() {
+    const char* v = std::getenv("PT10_PREFILL_AR_Q8");
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+  }();
+  if (want_q8 && tp == 4 && n >= 65536 && (chunk * 4 == n) && (chunk & 15) == 0 &&
+      (reinterpret_cast<std::uintptr_t>(local) & 15u) == 0u) {
+    static const int kHierBlocks = []() {
+      const char* v = std::getenv("PT10_PREFILL_AR_BLOCKS");
+      if (v != nullptr && v[0] != '\0') {
+        const int x = std::atoi(v);
+        if (x >= 1 && x <= 32) return x;
+      }
+      return kMaxBlocks;
+    }();
+    const int hblocks = kHierBlocks;
+    g_inbox_total += static_cast<unsigned long long>(2 * hblocks - blocks);
+    g_result_total += static_cast<unsigned long long>(hblocks - blocks);
+    a.inbox_target = g_inbox_total;
+    a.result_target = g_result_total;
+    pushreduce_q8_hier_kernel<<<hblocks, kBlockThreads, 0, g_comm_stream>>>(a);
+    check_launch("pushreduce_q8_hier_kernel");
+  } else if (want_fp16 && want_hier && tp == 4 && n >= 65536 && (chunk * 4 == n) && (chunk & 7) == 0 &&
       (reinterpret_cast<std::uintptr_t>(local) & 15u) == 0u) {
     static const int kHierBlocks = []() {
       const char* v = std::getenv("PT10_PREFILL_AR_BLOCKS");
