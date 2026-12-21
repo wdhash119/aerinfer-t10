@@ -1,10 +1,10 @@
-# aerinfer-t10 性能优化汇总（M11–M33）
+# aerinfer-t10 性能优化汇总（M11–M34）
 
-本文汇总 `aerinfer-t10` 在 **4× NVIDIA Tesla T10 16G（`sm_75` · PCIe Gen3 · 无 NVLink）** 上针对 **Qwen4-35B-A3B（UD-Q4_K_XL）** 的 M11–M33 完整性能优化历程、端到端实测结果、环境变量参考与剩余热点分析。逐阶段详细报告见 `docs/optimization/M11.md`–`M33.md`。
+本文汇总 `aerinfer-t10` 在 **4× NVIDIA Tesla T10 16G（`sm_75` · PCIe Gen3 · 无 NVLink）** 上针对 **Qwen4-35B-A3B（UD-Q4_K_XL）** 的 M11–M34 完整性能优化历程、端到端实测结果、环境变量参考与剩余热点分析。逐阶段详细报告见 `docs/optimization/M11.md`–`M34.md`。
 
 > 内部 C++ 命名空间 `pt10::`、CMake 内部库 `pt10_*`、单测 `pt10_test_*` 与环境变量 `PT10_*` 保持兼容不变；主程序可执行文件为 `aerinfer-serve` 与 `aerinfer-probe`。
 
-## 1. 阶段里程碑总览（M11–M33）
+## 1. 阶段里程碑总览（M11–M34）
 
 | 阶段 | 核心突破 | 关键实测收益（4× T10 TP4） | 详细报告 |
 |---|---|---|---|
@@ -21,17 +21,18 @@
 | **M31** | `gdn_chunk_scan_kernel` 指数预计算与 `float4`/`uint2` 向量化 + `full_attn_flash_tc_kernel` 单屏障早退与 `uint64_t` 快路径 | `gdn_chunk_scan` **2.31×**、`full_attn_flash_tc` **-3.0%**；16K **`6.71 s`（2,448 tok/s）**，32K **`14.22 s`（2,309 tok/s）** | `M31.md` |
 | **M32** | `full_attn_flash_tc_kernel` `uint4`（`LDG.E.128` + `STS.128`）K/V 瓦片加载向量化 | `full_attn_flash_tc` **-15.5%**；16K **`6.63 s`（2,479 tok/s）**，32K 破 14s **`13.95 s`（2,354 tok/s）** | `M32.md` |
 | **M33** | `pushreduce_f16_hier_kernel` 移除 3 处冗余 acquire 后 `__threadfence_system()` 并新增 `PT10_PREFILL_AR_BLOCKS` 扫描 | 证实 `blocks=8` 为 PCIe Gen3 甜点；32K 再降至 **`13.93 s`（2,358 tok/s）** | `M33.md` |
+| **M34** | `dequant_q8_0_vec4_kernel` 4 块/warp、`uint2`/`float4` 合并写出 | `Q8_0 → __half` **1.66×（-39.9%）**；16K **`6.59 s`（2,496 tok/s）**，32K **`13.85 s`（2,371 tok/s）** | `M34.md` |
 
-## 2. 最新端到端长上下文实测（M33）
+## 2. 最新端到端长上下文实测（M34）
 
 测试条件：`WS-DEVGUET`（4× Tesla T10 16G TP4），`Qwen4-35B-A3B-OpenUncensored.gguf-bundle`（UD-Q4_K_XL），`max_tokens=16`，`temperature=0.0`，全栈优化环境变量。
 
-| 场景 | Prompt Tokens | M32 TTFT / Prefill TPS | **M33 TTFT / Prefill TPS** | 提速（vs M32 / vs M28） | 峰值显存（4 卡 MiB） |
+| 场景 | Prompt Tokens | M33 TTFT / Prefill TPS | **M34 TTFT / Prefill TPS** | 提速（vs M33 / vs M28） | 峰值显存（4 卡 MiB） |
 |---|---:|---:|---:|---:|---|
-| `exact8k`（冷启动首请求） | `8,034` | `5,083.4 ms` / `1,580.4 tok/s` | `5,107.8 ms` / `1,572.9 tok/s` | +0.5% / -18.7% | `[7925, 7925, 7925, 7925]` |
-| `exact16k` | `16,435` | `6,629.2 ms` / `2,479.2 tok/s` | `6,633.2 ms` / `2,477.7 tok/s` | +0.1% / -21.2% | `[8005, 8005, 8005, 8005]` |
-| `exact32k_A` | `32,835` | `13,956.0 ms` / `2,352.7 tok/s` | **`13,927.6 ms`** / **`2,357.5 tok/s`** | **-0.2% / -23.0%** | `[8071, 8509, 8509, 8509]` |
-| `exact32k_B` | `32,835` | `13,948.3 ms` / `2,354.1 tok/s` | **`13,926.1 ms`** / **`2,357.8 tok/s`** | **-0.2% / -23.2%** | `[8137, 8551, 8551, 8485]` |
+| `exact8k`（冷启动首请求） | `8,034` | `5,107.8 ms` / `1,572.9 tok/s` | `5,314.3 ms` / `1,511.8 tok/s` | +4.0% / -15.4% | `[7925, 7925, 7925, 7925]` |
+| `exact16k` | `16,435` | `6,633.2 ms` / `2,477.7 tok/s` | **`6,585.3 ms`** / **`2,495.7 tok/s`** | **-0.7% / -21.8%** | `[8005, 8005, 8005, 8005]` |
+| `exact32k_A` | `32,835` | `13,927.6 ms` / `2,357.5 tok/s` | **`13,849.4 ms`** / **`2,370.9 tok/s`** | **-0.6% / -23.4%** | `[8071, 8485, 8509, 8485]` |
+| `exact32k_B` | `32,835` | `13,926.1 ms` / `2,357.8 tok/s` | **`13,849.5 ms`** / **`2,370.8 tok/s`** | **-0.6% / -23.7%** | `[8137, 8485, 8485, 8485]` |
 
 ## 3. 环境变量参考
 

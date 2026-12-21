@@ -357,6 +357,36 @@ __device__ __forceinline__ __half to_dequant_out<__half>(float v) {
   return __float2half_rn(v);
 }
 
+// M34: Q8_0 专用向量化反量化（8 线程/块，1 warp 并发处理 4 个 Q8_0 块）。
+// sizeof(BlockQ8_0) == 34，故 blk->qs 仅保证 2 字节对齐；用 2× uint16_t (__ldg) 读取 4 个 int8，
+// 输出端按 uint2 (4× __half, 8B) / float4 (4× float, 16B) 合并写出，grid 规模缩减 4×。
+template <typename OutT>
+__global__ void dequant_q8_0_vec4_kernel(const BlockQ8_0* __restrict__ w, long long nblocks,
+                                         OutT* __restrict__ out) {
+  const long long b = (long long)blockIdx.x * (kWarpsPerBlock * 4) + (threadIdx.x >> 3);
+  if (b >= nblocks) return;
+  const int sub = threadIdx.x & 7;  // 0..7，每线程处理 4 元素
+  const BlockQ8_0* blk = w + b;
+  const float d = pt10_half_to_float(ld_u16(&blk->d));
+  const uint16_t q01 = ld_u16(blk->qs + sub * 4);
+  const uint16_t q23 = ld_u16(blk->qs + sub * 4 + 2);
+  const float v0 = PT10_FMUL(d, (float)(int8_t)(q01 & 0xFFu));
+  const float v1 = PT10_FMUL(d, (float)(int8_t)(q01 >> 8));
+  const float v2 = PT10_FMUL(d, (float)(int8_t)(q23 & 0xFFu));
+  const float v3 = PT10_FMUL(d, (float)(int8_t)(q23 >> 8));
+  OutT* dst = out + b * 32 + sub * 4;
+  if constexpr (sizeof(OutT) == 2) {
+    const __half2 h01 = __floats2half2_rn(v0, v1);
+    const __half2 h23 = __floats2half2_rn(v2, v3);
+    uint2 u;
+    u.x = *reinterpret_cast<const uint32_t*>(&h01);
+    u.y = *reinterpret_cast<const uint32_t*>(&h23);
+    *reinterpret_cast<uint2*>(dst) = u;
+  } else {
+    *reinterpret_cast<float4*>(dst) = make_float4(v0, v1, v2, v3);
+  }
+}
+
 template <DType DT, typename OutT>
 __global__ void dequant_warp_kernel(const void* __restrict__ w, long long nblocks,
                                     OutT* __restrict__ out) {
@@ -472,9 +502,12 @@ void launch_dequant_row(const void* w, DType dtype, std::int64_t n, OutT* out, v
   cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
   const int grid = (int)((nblocks + kWarpsPerBlock - 1) / kWarpsPerBlock);
   switch (dtype) {
-    case DType::Q8_0:
-      dequant_warp_kernel<DType::Q8_0, OutT><<<grid, kThreads, 0, s>>>(w, nblocks, out);
+    case DType::Q8_0: {
+      const long long q8_grid = (nblocks + kWarpsPerBlock * 4 - 1) / (kWarpsPerBlock * 4);
+      dequant_q8_0_vec4_kernel<OutT><<<(int)q8_grid, kThreads, 0, s>>>(
+          reinterpret_cast<const BlockQ8_0*>(w), nblocks, out);
       break;
+    }
     case DType::Q4_0:
       dequant_warp_kernel<DType::Q4_0, OutT><<<grid, kThreads, 0, s>>>(w, nblocks, out);
       break;
