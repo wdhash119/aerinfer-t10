@@ -1604,8 +1604,12 @@ class ReferenceEngine final : public Engine {
               }
             }
           }
+          // 视觉 prompt 的 token ID 对同尺寸不同图片完全相同，禁止命中或写入仅按 token 索引的 prefix cache。
+          const bool prompt_has_vision =
+              std::find(prompt.begin(), prompt.end(), 248056 /* <|image_pad|> */) != prompt.end();
+          const bool allow_prefix_cache = prefix_cache_on && !prompt_has_vision;
           std::uint32_t prefix_hit_len = 0;
-          if (prefix_cache_on && !prefix_index.empty() && prompt_len > prefix_block) {
+          if (allow_prefix_cache && !prefix_index.empty() && prompt_len > prefix_block) {
             int best_id = -1;
             std::size_t best_len = 0;
             for (std::size_t ci = 0; ci < prefix_index.size(); ++ci) {
@@ -1636,7 +1640,7 @@ class ReferenceEngine final : public Engine {
             a.pos = backend_->position();
             a.prefill_done = prefix_hit_len + prefill_chunk;
             a.prefilling = true;
-            if (prefix_cache_on && !prefix_index.empty() && a.prefill_done >= prefix_block &&
+            if (allow_prefix_cache && !prefix_index.empty() && a.prefill_done >= prefix_block &&
                 (a.prefill_done % prefix_block) == 0u && a.prefill_done > prefix_hit_len) {
               std::size_t victim = 0;
               for (std::size_t ci = 0; ci < prefix_index.size(); ++ci) {
@@ -1654,7 +1658,7 @@ class ReferenceEngine final : public Engine {
             }
           } else {
             const std::uint32_t aligned_cache_len =
-                (prefix_cache_on && !prefix_index.empty() && prompt_len > prefix_block)
+                (allow_prefix_cache && !prefix_index.empty() && prompt_len > prefix_block)
                     ? (((prompt_len - 1u) / prefix_block) * prefix_block)
                     : 0u;
             if (aligned_cache_len > prefix_hit_len) {

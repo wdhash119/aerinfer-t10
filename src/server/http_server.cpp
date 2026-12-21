@@ -605,7 +605,7 @@ struct HttpServer::Impl {
     std::vector<std::uint8_t> rgb;
     int w = 0, h = 0;
     if (!pt10::vision::decode_image_rgb_u8(raw_bytes, rgb, w, h)) {
-      std::fprintf(stderr, "[aerinfer] vision decode skipped for mime=%s (%zu bytes; supported: PNG/BMP/PPM)\n",
+      std::fprintf(stderr, "[aerinfer] vision decode skipped for mime=%s (%zu bytes; supported: JPEG/PNG/BMP/PPM)\n",
                    mime.c_str(), raw_bytes.size());
       return false;
     }
@@ -1809,6 +1809,7 @@ struct HttpServer::Impl {
 
   HttpResponse route_openai_responses(const RouteCtx& ctx, const Value& body, GenerationRequest& gr) {
     ReqMeta meta;
+    VisionAccum vacc;
     meta.is_responses = true;
     meta.response_id = "resp-" + hex_id(seq.fetch_add(1) + 1);
     if (const Value* prev = body.find("previous_response_id"); prev && prev->is_string()) {
@@ -1877,7 +1878,7 @@ struct HttpServer::Impl {
                       } else if (pts == "input_image" || pts == "image_url" || pts == "image") {
                         if (!m.content.empty() && m.content.back() != '\n') m.content.push_back('\n');
                         std::string ierr;
-                        if (!format_image_part(part, vision_enabled, &m.content, &ierr)) {
+                        if (!format_image_part(part, vision_enabled, &m.content, &ierr, &vacc)) {
                           return bad_request(ierr, gr.family, ctx.request_id);
                         }
                       }
@@ -1920,6 +1921,9 @@ struct HttpServer::Impl {
       meta.parse_tools = true;
     }
     meta.base_messages = gr.messages;
+    meta.vision_embeddings = std::move(vacc.embeddings);
+    meta.vision_tokens = vacc.tokens;
+    meta.vision_dim = vacc.dim;
     set_meta(gr.request_id, std::move(meta));
     return run_generation(ctx, gr);
   }

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-// src/model/vision_image_decode.hpp — 轻量 Base64 解码 + RGB 图像解码（BMP / PPM / PNG）。
-// PNG 使用系统自带 zlib 解压并完整支持 5 种 scanline filter（无额外第三方依赖）。
+// src/model/vision_image_decode.hpp — 轻量 Base64 解码 + RGB 图像解码（JPEG / BMP / PPM / PNG）。
+// JPEG 使用内置单头文件 stb_image.h (STBI_ONLY_JPEG)；PNG 使用系统自带 zlib 解压并完整支持 5 种 scanline filter。
 #pragma once
 
 #include <algorithm>
 #include <cctype>
+#include <climits>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -15,6 +16,14 @@
 #if __has_include(<zlib.h>)
 #include <zlib.h>
 #define PT10_VISION_HAS_ZLIB 1
+#endif
+#if __has_include("third_party/stb_image.h")
+#define STB_IMAGE_STATIC
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_JPEG
+#define STBI_NO_STDIO
+#include "third_party/stb_image.h"
+#define PT10_VISION_HAS_STB_JPEG 1
 #endif
 #endif
 
@@ -242,11 +251,36 @@ inline bool decode_png(const std::uint8_t* data, std::size_t size,
 }
 #endif
 
+#ifdef PT10_VISION_HAS_STB_JPEG
+inline bool decode_jpeg(const std::uint8_t* data, std::size_t size,
+                        std::vector<std::uint8_t>& rgb, int& w, int& h) {
+  if (size < 4 || size > static_cast<std::size_t>(INT_MAX) || data[0] != 0xFF || data[1] != 0xD8) {
+    return false;
+  }
+  int jw = 0, jh = 0, jcomp = 0;
+  stbi_uc* pixels = stbi_load_from_memory(
+      data, static_cast<int>(size), &jw, &jh, &jcomp, 3);
+  if (!pixels || jw <= 0 || jh <= 0 || jw > 8192 || jh > 8192) {
+    if (pixels) stbi_image_free(pixels);
+    return false;
+  }
+  const std::size_t need = static_cast<std::size_t>(jw) * static_cast<std::size_t>(jh) * 3u;
+  rgb.assign(pixels, pixels + need);
+  stbi_image_free(pixels);
+  w = jw;
+  h = jh;
+  return true;
+}
+#endif
+
 }  // namespace detail_img
 
 inline bool decode_image_rgb_u8(const std::vector<std::uint8_t>& bytes,
                                 std::vector<std::uint8_t>& rgb, int& width, int& height) {
   if (bytes.empty()) return false;
+#ifdef PT10_VISION_HAS_STB_JPEG
+  if (detail_img::decode_jpeg(bytes.data(), bytes.size(), rgb, width, height)) return true;
+#endif
   if (detail_img::decode_bmp(bytes.data(), bytes.size(), rgb, width, height)) return true;
   if (detail_img::decode_ppm(bytes.data(), bytes.size(), rgb, width, height)) return true;
 #ifdef PT10_VISION_HAS_ZLIB
