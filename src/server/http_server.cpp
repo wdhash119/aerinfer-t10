@@ -376,6 +376,8 @@ struct HttpServer::Impl {
   /// 否则条件变量立即超时会变成忙等刷 comment。
   /// 测试注入短间隔只影响测试进程自身，不改变默认值。
   int sse_heartbeat_interval_seconds = 15;
+  bool vision_enabled = false;
+  std::string vision_model_path;
   ModelRegistry* models = nullptr;
   GenerateFn hook;
   std::shared_ptr<const Tokenizer> tok;
@@ -583,7 +585,72 @@ struct HttpServer::Impl {
 
   // ---------------------------------------------------------------- DTO 解析
 
-  static std::vector<Message> parse_openai_messages(const Value& msgs, std::string* err) {
+  static bool format_image_part(const Value& part, bool allow_vision, std::string* out,
+                                std::string* err) {
+    std::string url;
+    std::string mime = "image/*";
+    if (const Value* src = part.find("source"); src && src->is_object()) {
+      const Value* st = src->find("type");
+      const std::string stype = (st && st->is_string()) ? st->as_string() : "";
+      if (stype == "base64") {
+        if (const Value* mt = src->find("media_type"); mt && mt->is_string()) mime = mt->as_string();
+        const Value* d = src->find("data");
+        if (!d || !d->is_string() || d->as_string().empty()) {
+          if (err) *err = "image base64 source requires non-empty 'data'";
+          return false;
+        }
+        const std::size_t approx_bytes = (d->as_string().size() * 3u) / 4u;
+        if (!allow_vision) {
+          if (err) *err = "vision input is disabled; restart aerinfer-serve with --vision";
+          return false;
+        }
+        if (out) {
+          *out += "[image: " + mime + ", ~" + std::to_string(approx_bytes) + " bytes]";
+        }
+        return true;
+      } else if (stype == "url") {
+        if (const Value* u = src->find("url"); u && u->is_string()) url = u->as_string();
+      } else {
+        if (err) *err = "unsupported image source type: " + stype;
+        return false;
+      }
+    } else if (const Value* iu = part.find("image_url")) {
+      if (iu->is_string()) url = iu->as_string();
+      else if (iu->is_object()) {
+        if (const Value* u = iu->find("url"); u && u->is_string()) url = u->as_string();
+      }
+    }
+    if (url.empty()) {
+      if (err) *err = "image content part missing valid 'image_url' or 'source'";
+      return false;
+    }
+    if (!allow_vision) {
+      if (err) *err = "vision input is disabled; restart aerinfer-serve with --vision";
+      return false;
+    }
+    if (url.rfind("data:", 0) == 0) {
+      const std::size_t comma = url.find(',');
+      if (comma == std::string::npos || comma + 1 >= url.size()) {
+        if (err) *err = "invalid data URI in image_url";
+        return false;
+      }
+      const std::size_t semi = url.find(';');
+      if (semi != std::string::npos && semi > 5 && semi < comma) {
+        mime = url.substr(5, semi - 5);
+      }
+      const std::size_t payload_len = url.size() - comma - 1;
+      const std::size_t approx_bytes = (payload_len * 3u) / 4u;
+      if (out) {
+        *out += "[image: " + mime + ", ~" + std::to_string(approx_bytes) + " bytes]";
+      }
+    } else {
+      if (out) *out += "[image: " + url + "]";
+    }
+    return true;
+  }
+
+  static std::vector<Message> parse_openai_messages(const Value& msgs, std::string* err,
+                                                    bool allow_vision = false) {
     std::vector<Message> out;
     if (!msgs.is_array()) {
       *err = "'messages' must be an array";
@@ -608,6 +675,9 @@ struct HttpServer::Impl {
               const std::string& ts = t->as_string();
               if (ts == "text" || ts == "input_text" || ts == "output_text") {
                 if (const Value* tx = part.find("text"); tx && tx->is_string()) msg.content += tx->as_string();
+              } else if (ts == "image_url" || ts == "input_image" || ts == "image") {
+                if (!msg.content.empty() && msg.content.back() != '\n') msg.content.push_back('\n');
+                if (!format_image_part(part, allow_vision, &msg.content, err)) return {};
               }
             }
           }
@@ -655,7 +725,8 @@ struct HttpServer::Impl {
     return out;
   }
 
-  static std::vector<Message> parse_anthropic_messages(const Value& msgs, std::string* err) {
+  static std::vector<Message> parse_anthropic_messages(const Value& msgs, std::string* err,
+                                                       bool allow_vision = false) {
     std::vector<Message> out;
     if (!msgs.is_array()) {
       *err = "'messages' must be an array";
@@ -681,6 +752,9 @@ struct HttpServer::Impl {
             const std::string& ts = t->as_string();
             if (ts == "text") {
               if (const Value* tx = part.find("text"); tx && tx->is_string()) msg.content += tx->as_string();
+            } else if (ts == "image" || ts == "image_url" || ts == "input_image") {
+              if (!msg.content.empty() && msg.content.back() != '\n') msg.content.push_back('\n');
+              if (!format_image_part(part, allow_vision, &msg.content, err)) return {};
             } else if (ts == "thinking") {
               if (const Value* th = part.find("thinking"); th && th->is_string()) {
                 msg.content += "<think>\n" + th->as_string() + "\n</think>\n";
@@ -1614,7 +1688,8 @@ struct HttpServer::Impl {
 
   HttpResponse route_openai_chat(const RouteCtx& ctx, const Value& body, GenerationRequest& gr) {
     std::string err;
-    gr.messages = parse_openai_messages(body.find("messages") ? *body.find("messages") : Value(), &err);
+    gr.messages = parse_openai_messages(body.find("messages") ? *body.find("messages") : Value(),
+                                        &err, vision_enabled);
     if (!err.empty()) return bad_request(err, gr.family, ctx.request_id);
     if (gr.messages.empty()) return bad_request("'messages' must not be empty", gr.family, ctx.request_id);
 
@@ -1726,7 +1801,32 @@ struct HttpServer::Impl {
             const Value* role_v = item.find("role");
             Message m;
             m.role = (role_v && role_v->is_string()) ? role_v->as_string() : "user";
-            if (const Value* c = item.find("content")) m.content = content_to_text(*c);
+            if (const Value* c = item.find("content")) {
+              if (c->is_array()) {
+                for (const auto& part : c->as_array()) {
+                  if (part.is_string()) {
+                    m.content += part.as_string();
+                  } else if (part.is_object()) {
+                    if (const Value* pt = part.find("type"); pt && pt->is_string()) {
+                      const std::string& pts = pt->as_string();
+                      if (pts == "text" || pts == "input_text" || pts == "output_text") {
+                        if (const Value* tx = part.find("text"); tx && tx->is_string()) {
+                          m.content += tx->as_string();
+                        }
+                      } else if (pts == "input_image" || pts == "image_url" || pts == "image") {
+                        if (!m.content.empty() && m.content.back() != '\n') m.content.push_back('\n');
+                        std::string ierr;
+                        if (!format_image_part(part, vision_enabled, &m.content, &ierr)) {
+                          return bad_request(ierr, gr.family, ctx.request_id);
+                        }
+                      }
+                    }
+                  }
+                }
+              } else {
+                m.content = content_to_text(*c);
+              }
+            }
             gr.messages.push_back(std::move(m));
           }
         }
@@ -1765,7 +1865,8 @@ struct HttpServer::Impl {
 
   HttpResponse route_anthropic_messages(const RouteCtx& ctx, const Value& body, GenerationRequest& gr) {
     std::string err;
-    gr.messages = parse_anthropic_messages(body.find("messages") ? *body.find("messages") : Value(), &err);
+    gr.messages = parse_anthropic_messages(body.find("messages") ? *body.find("messages") : Value(),
+                                           &err, vision_enabled);
     if (!err.empty()) return bad_request(err, gr.family, ctx.request_id);
     if (gr.messages.empty()) return bad_request("'messages' must not be empty", gr.family, ctx.request_id);
 
@@ -1810,7 +1911,8 @@ struct HttpServer::Impl {
   HttpResponse route_count_tokens(const RouteCtx& ctx, const Value& body, GenerationRequest& gr) {
     if (!tok) return bad_request("server tokenizer not set", gr.family, ctx.request_id);
     std::string err;
-    gr.messages = parse_anthropic_messages(body.find("messages") ? *body.find("messages") : Value(), &err);
+    gr.messages = parse_anthropic_messages(body.find("messages") ? *body.find("messages") : Value(),
+                                           &err, vision_enabled);
     if (!err.empty()) return bad_request(err, gr.family, ctx.request_id);
     if (gr.messages.empty()) return bad_request("'messages' must not be empty", gr.family, ctx.request_id);
     if (const Value* sys = body.find("system"); sys && !sys->is_null()) {
@@ -2019,6 +2121,12 @@ void HttpServer::set_sse_heartbeat_interval_seconds(int seconds) {
   impl_->sse_heartbeat_interval_seconds = seconds;
 }
 int HttpServer::sse_heartbeat_interval_seconds() const { return impl_->sse_heartbeat_interval_seconds; }
+
+void HttpServer::set_vision_enabled(bool enabled) { impl_->vision_enabled = enabled; }
+bool HttpServer::vision_enabled() const { return impl_->vision_enabled; }
+void HttpServer::set_vision_model_path(std::string path) {
+  impl_->vision_model_path = std::move(path);
+}
 
 void HttpServer::start(bool block) {
   Impl& im = *impl_;

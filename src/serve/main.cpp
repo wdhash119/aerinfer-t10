@@ -69,6 +69,16 @@ void usage() {
                "  --mtp-k N                 MTP 投机步数 K（PT10_GPU_TP_MTP_K）\n"
                "  --cuda-graph / --no-cuda-graph  启用/禁用 CUDA Graph（PT10_GPU_TP_GRAPH）\n"
                "  --q8-allreduce / --no-q8-allreduce  启用/禁用 Q8 压缩 AllReduce（PT10_PREFILL_AR_Q8）\n"
+               "  --ple / --no-ple          启用/禁用 PLE n-gram 表（PT10_GPU_PLE）\n"
+               "  --ple-mode MODE           PLE 驻留模式：auto|ssd|mmap|ram|pinned|vram|gpu\n"
+               "                            （PT10_PLE_MODE；控制 SSD mmap / 锁定内存 / 显存镜像）\n"
+               "  --ple-path PATH           外部 PLE 表 .gguf 路径（别名 --ple-ssd-path；\n"
+               "                            等价于 PT10_GPU_PLE_GGUF）\n"
+               "  --ple-vram-mb N           PLE 显存权重/镜像缓存上限 MB（PT10_PLE_VRAM_MB；0=禁用）\n"
+               "  --ple-ram-mb N            PLE 主机内存预取/pinned 预算 MB（PT10_PLE_RAM_MB）\n"
+               "  --vision / --no-vision    启用/禁用视觉输入解析（PT10_VISION）\n"
+               "  --vision-model PATH       视觉塔/mmproj GGUF 路径（别名 --mmproj；PT10_VISION_MODEL）\n"
+               "  --vision-max-pixels N     视觉输入最大像素数提示（PT10_VISION_MAX_PIXELS）\n"
                "  --qwen4                   一键开启 Qwen4-35B-A3B TP4 推荐性能与对齐参数\n");
 }
 
@@ -204,6 +214,8 @@ int main(int argc, char** argv) {
   bool mock_flag = false;
   std::string topology_spec;
   std::string kv_dtype_flag;
+  bool vision_enabled = false;
+  std::string vision_model_path;
 
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -268,7 +280,39 @@ int main(int argc, char** argv) {
     else if (a == "--no-cuda-graph") set_env_kv("PT10_GPU_TP_GRAPH", "0");
     else if (a == "--q8-allreduce") set_env_kv("PT10_PREFILL_AR_Q8", "1");
     else if (a == "--no-q8-allreduce") set_env_kv("PT10_PREFILL_AR_Q8", "0");
-    else if (a == "--qwen4" || a == "--qwen4-defaults") apply_qwen4_defaults();
+    else if (a == "--ple") set_env_kv("PT10_GPU_PLE", "1");
+    else if (a == "--no-ple") set_env_kv("PT10_GPU_PLE", "0");
+    else if (a == "--ple-mode") {
+      const std::string pm = lower_str(next("--ple-mode"));
+      if (pm != "auto" && pm != "ssd" && pm != "mmap" && pm != "disk" &&
+          pm != "ram" && pm != "pinned" && pm != "host" &&
+          pm != "vram" && pm != "gpu" && pm != "mirror") {
+        std::fprintf(stderr, "invalid --ple-mode: %s (expected auto|ssd|mmap|ram|pinned|vram|gpu)\n",
+                     pm.c_str());
+        return 2;
+      }
+      set_env_kv("PT10_PLE_MODE", pm);
+    } else if (a == "--ple-path" || a == "--ple-ssd-path") {
+      set_env_kv("PT10_GPU_PLE", "1");
+      set_env_kv("PT10_GPU_PLE_GGUF", next(a.c_str()));
+    } else if (a == "--ple-vram-mb") {
+      set_env_kv("PT10_PLE_VRAM_MB", next("--ple-vram-mb"));
+    } else if (a == "--ple-ram-mb") {
+      set_env_kv("PT10_PLE_RAM_MB", next("--ple-ram-mb"));
+    } else if (a == "--vision") {
+      vision_enabled = true;
+      set_env_kv("PT10_VISION", "1");
+    } else if (a == "--no-vision") {
+      vision_enabled = false;
+      set_env_kv("PT10_VISION", "0");
+    } else if (a == "--vision-model" || a == "--mmproj") {
+      vision_enabled = true;
+      vision_model_path = next(a.c_str());
+      set_env_kv("PT10_VISION", "1");
+      set_env_kv("PT10_VISION_MODEL", vision_model_path);
+    } else if (a == "--vision-max-pixels") {
+      set_env_kv("PT10_VISION_MAX_PIXELS", next("--vision-max-pixels"));
+    } else if (a == "--qwen4" || a == "--qwen4-defaults") apply_qwen4_defaults();
     else if (a == "--help" || a == "-h") { usage(); return 0; }
     else {
       std::fprintf(stderr, "unknown arg: %s\n", a.c_str());
@@ -361,8 +405,69 @@ int main(int argc, char** argv) {
     registry.add(model_id, pt10::MockEngine::create(mec));
   }
 
+#ifdef PT10_HAS_GGUF
+  if (vision_enabled && vision_model_path.empty() && !gguf_path.empty()) {
+    std::error_code ec;
+    const std::filesystem::path base = std::filesystem::path(gguf_path).parent_path();
+    std::vector<std::filesystem::path> search_dirs;
+    if (!base.empty()) {
+      search_dirs.push_back(base);
+      if (std::filesystem::is_directory(base / "openuncensored", ec)) {
+        search_dirs.push_back(base / "openuncensored");
+      }
+      if (std::filesystem::is_directory(base / "vision", ec)) {
+        search_dirs.push_back(base / "vision");
+      }
+    }
+    for (const auto& dir : search_dirs) {
+      if (!std::filesystem::is_directory(dir, ec)) continue;
+      for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        const std::string fn = lower_str(entry.path().filename().string());
+        if (ends_with(fn, ".gguf") &&
+            (fn.find("vision") != std::string::npos || fn.find("mmproj") != std::string::npos)) {
+          vision_model_path = entry.path().string();
+          break;
+        }
+      }
+      if (!vision_model_path.empty()) break;
+    }
+  }
+  if (vision_enabled && !vision_model_path.empty()) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(vision_model_path, ec)) {
+      std::fprintf(stderr, "error: --vision-model not found: %s\n", vision_model_path.c_str());
+      return 2;
+    }
+    const auto sz_bytes = std::filesystem::file_size(vision_model_path, ec);
+    try {
+      auto vfile = pt10::GgufFile::open(vision_model_path);
+      (void)vfile;
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "error: failed to open --vision-model %s: %s\n",
+                   vision_model_path.c_str(), e.what());
+      return 2;
+    }
+    std::fprintf(stderr,
+                 "vision: enabled (model=%s, %.1f MiB; multimodal API parsing active; "
+                 "ViT CUDA encoder not yet attached to text forward)\n",
+                 vision_model_path.c_str(), static_cast<double>(sz_bytes) / 1048576.0);
+  } else if (vision_enabled) {
+    std::fprintf(stderr,
+                 "vision: enabled (no --vision-model found; multimodal API parsing active; "
+                 "ViT CUDA encoder not yet attached to text forward)\n");
+  }
+#else
+  if (vision_enabled) {
+    std::fprintf(stderr,
+                 "vision: enabled (multimodal API parsing active; built without pt10_gguf)\n");
+  }
+#endif
+
   auto server = pt10::api::HttpServer::create(cfg, registry);
   server->set_tokenizer(tokenizer);
+  server->set_vision_enabled(vision_enabled);
+  if (!vision_model_path.empty()) server->set_vision_model_path(vision_model_path);
 
   std::fprintf(stderr,
                "aerinfer-serve listening on %s:%u (model '%s', %s%s%s, %zu api key(s))\n",

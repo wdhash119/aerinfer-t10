@@ -14,11 +14,15 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 #include "geom.hpp"
 #include "ple_forward.hpp"
@@ -133,8 +137,63 @@ LoadedWeight load_ple_weight(const WeightTable& table, const GgufWeightTable* gw
 // 生命周期：heap 单例故意 leak（同 T-8 缓存约定）；条目只做数值键比较，不持有 host 指针；
 // 设备切换时释放；每条目记录 last_epoch，当前调用（begin..）使用中的条目不驱逐。
 // ---------------------------------------------------------------------------
-constexpr std::size_t kPleWeightCacheBudgetBytes = 256ull << 20;  // 256 MiB
+constexpr std::size_t kPleWeightCacheBudgetDefaultBytes = 256ull << 20;  // 256 MiB
 std::uint64_t g_ple_weight_epoch = 0;
+
+enum class PleTierMode : std::uint8_t {
+  Auto = 0,
+  SsdMmap = 1,
+  RamPinned = 2,
+  VramGpu = 3,
+};
+
+inline PleTierMode parse_ple_mode() {
+  const char* e = std::getenv("PT10_PLE_MODE");
+  if (e == nullptr || e[0] == '\0') return PleTierMode::Auto;
+  std::string m(e);
+  for (char& c : m) {
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  }
+  if (m == "ssd" || m == "mmap" || m == "disk") return PleTierMode::SsdMmap;
+  if (m == "ram" || m == "pinned" || m == "host") return PleTierMode::RamPinned;
+  if (m == "vram" || m == "gpu" || m == "mirror") return PleTierMode::VramGpu;
+  return PleTierMode::Auto;
+}
+
+inline const char* ple_tier_mode_name(PleTierMode m) noexcept {
+  switch (m) {
+    case PleTierMode::SsdMmap: return "ssd";
+    case PleTierMode::RamPinned: return "ram";
+    case PleTierMode::VramGpu: return "vram";
+    case PleTierMode::Auto:
+    default: return "auto";
+  }
+}
+
+inline std::size_t ple_weight_cache_budget_bytes() {
+  const char* e = std::getenv("PT10_PLE_VRAM_MB");
+  if (e != nullptr && e[0] != '\0') {
+    const long mb = std::strtol(e, nullptr, 10);
+    if (mb >= 0 && mb <= 16384) {
+      return static_cast<std::size_t>(mb) << 20;
+    }
+  }
+  if (parse_ple_mode() == PleTierMode::SsdMmap) {
+    return 0;  // 纯 SSD/mmap 模式默认不常驻 GPU 权重缓存
+  }
+  return kPleWeightCacheBudgetDefaultBytes;
+}
+
+inline std::size_t ple_ram_budget_bytes() {
+  const char* e = std::getenv("PT10_PLE_RAM_MB");
+  if (e != nullptr && e[0] != '\0') {
+    const long mb = std::strtol(e, nullptr, 10);
+    if (mb >= 0 && mb <= 262144) {
+      return static_cast<std::size_t>(mb) << 20;
+    }
+  }
+  return 0;
+}
 
 inline std::uint64_t ple_fnv1a(const void* data, std::size_t n, std::uint64_t h) {
   const unsigned char* p = static_cast<const unsigned char*>(data);
@@ -218,8 +277,9 @@ PleWeightCacheEntry* ple_weight_cache_lookup(PleWeightCache& c, const std::strin
 }
 
 bool ple_weight_cache_make_room(PleWeightCache& c, std::size_t bytes, std::uint64_t epoch) {
-  if (bytes > kPleWeightCacheBudgetBytes) return false;
-  while (c.total_bytes + bytes > kPleWeightCacheBudgetBytes) {
+  const std::size_t budget = ple_weight_cache_budget_bytes();
+  if (budget == 0 || bytes > budget) return false;
+  while (c.total_bytes + bytes > budget) {
     PleWeightCacheEntry* victim = nullptr;
     for (auto& e : c.entries) {
       if (e.last_epoch == epoch) continue;  // 当次调用在用条目不驱逐
@@ -286,7 +346,7 @@ GpuPleCacheStats gpu_ple_cache_stats() {
   s.misses = c.misses;
   s.bytes_saved = c.bytes_saved;
   s.device_bytes = c.total_bytes;
-  s.budget_bytes = kPleWeightCacheBudgetBytes;
+  s.budget_bytes = ple_weight_cache_budget_bytes();
   return s;
 }
 
@@ -414,6 +474,64 @@ void GpuPleRuntime::begin(const GpuModelGeom& g, const arch::Profile& p, const W
     throw Error(Error::Code::Contract, "gpu_ple: invalid PLE table geometry",
                 "rows=" + std::to_string(table_rows_) + " cols=" + std::to_string(table_cols_) +
                     " entry_bytes=" + std::to_string(table_entry_bytes_));
+  }
+
+  // 根据 PT10_PLE_MODE / PT10_PLE_VRAM_MB / PT10_PLE_RAM_MB 应用驻留策略提示。
+  {
+    const PleTierMode mode = parse_ple_mode();
+    const std::size_t vram_budget = ple_weight_cache_budget_bytes();
+    const std::size_t ram_budget = ple_ram_budget_bytes();
+    const std::size_t table_bytes = static_cast<std::size_t>(table_rows_) * table_entry_bytes_;
+    static bool s_ple_logged = false;
+    static PleTierMode s_last_mode = PleTierMode::Auto;
+    static std::size_t s_last_vram = static_cast<std::size_t>(-1);
+    static std::size_t s_last_ram = static_cast<std::size_t>(-1);
+    static const void* s_last_base = nullptr;
+    const bool need_apply = !s_ple_logged || s_last_mode != mode || s_last_vram != vram_budget ||
+                            s_last_ram != ram_budget || s_last_base != table_base_;
+    if (need_apply) {
+      std::string note;
+      if (owned_table_ != nullptr && owned_table_->valid()) {
+        if (mode == PleTierMode::RamPinned) {
+          const std::size_t req = ram_budget > 0 ? ram_budget : table_bytes;
+          owned_table_->request_residency(pt10::ple::Residency::PinnedHostUva, req);
+          note = owned_table_->status().degradation_note;
+        } else if (mode == PleTierMode::VramGpu) {
+          const std::size_t req = vram_budget > 0 ? vram_budget : kPleWeightCacheBudgetDefaultBytes;
+          owned_table_->request_residency(pt10::ple::Residency::GpuMirrorPartial, req);
+          note = owned_table_->status().degradation_note;
+        } else if (mode == PleTierMode::SsdMmap) {
+          owned_table_->request_residency(pt10::ple::Residency::HostMmapOnly, 0);
+        }
+      }
+#if defined(__linux__)
+      if (table_base_ != nullptr && table_bytes >= 4096) {
+        const std::size_t advise_len =
+            (mode == PleTierMode::RamPinned && ram_budget > 0)
+                ? std::min(table_bytes, ram_budget)
+                : std::min<std::size_t>(table_bytes, 64ull << 20);
+        const int advice = (mode == PleTierMode::SsdMmap) ? MADV_RANDOM : MADV_WILLNEED;
+        if (mode != PleTierMode::Auto) {
+          (void)::madvise(const_cast<void*>(table_base_), advise_len, advice);
+        }
+      }
+#endif
+      if (ple_current_device() <= 0) {
+        std::fprintf(stderr,
+                     "[aerinfer] PLE residency: mode=%s table=%.2f GiB vram_budget=%zu MiB "
+                     "ram_budget=%zu MiB%s%s\n",
+                     ple_tier_mode_name(mode),
+                     static_cast<double>(table_bytes) / (1024.0 * 1024.0 * 1024.0),
+                     vram_budget >> 20, ram_budget >> 20,
+                     note.empty() ? "" : " note=", note.c_str());
+        std::fflush(stderr);
+      }
+      s_ple_logged = true;
+      s_last_mode = mode;
+      s_last_vram = vram_budget;
+      s_last_ram = ram_budget;
+      s_last_base = table_base_;
+    }
   }
 
   const bool new_seq = (pos_base == 0) || !st.ple.initialized;

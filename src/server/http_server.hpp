@@ -24,6 +24,10 @@ class HttpServer final : public Server {
   void set_sse_heartbeat_interval_seconds(int seconds);
   int sse_heartbeat_interval_seconds() const;
 
+  void set_vision_enabled(bool enabled);
+  bool vision_enabled() const;
+  void set_vision_model_path(std::string path);
+
   void set_generate_hook(GenerateFn hook) override;
   void start(bool block) override;
   void stop() override;
