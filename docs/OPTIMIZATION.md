@@ -1,10 +1,10 @@
-# aerinfer-t10 性能优化汇总（M11–M41）
+# aerinfer-t10 性能优化汇总（M11–M42）
 
-本文汇总 `aerinfer-t10` 在 **4× NVIDIA Tesla T10 16G（`sm_75` · PCIe Gen3 · 无 NVLink）** 上针对 **Qwen4-35B-A3B（UD-Q4_K_XL）** 的 M11–M41 完整性能优化历程、端到端实测结果、环境变量参考与剩余热点分析。逐阶段详细报告见 `docs/optimization/M11.md`–`M41.md`。
+本文汇总 `aerinfer-t10` 在 **4× NVIDIA Tesla T10 16G（`sm_75` · PCIe Gen3 · 无 NVLink）** 上针对 **Qwen4-35B-A3B（UD-Q4_K_XL）** 的 M11–M42 完整性能优化历程、端到端实测结果、环境变量参考与剩余热点分析。逐阶段详细报告见 `docs/optimization/M11.md`–`M42.md`。
 
 > 内部 C++ 命名空间 `pt10::`、CMake 内部库 `pt10_*`、单测 `pt10_test_*` 与环境变量 `PT10_*` 保持兼容不变；主程序可执行文件为 `aerinfer-serve` 与 `aerinfer-probe`。
 
-## 1. 阶段里程碑总览（M11–M41）
+## 1. 阶段里程碑总览（M11–M42）
 
 | 阶段 | 核心突破 | 关键实测收益（4× T10 TP4） | 详细报告 |
 |---|---|---|---|
@@ -29,6 +29,7 @@
 | **M39** | A+B+C 三向协同：`f32_to_f16_vec8`、`full_attn_flash_tc` 位移快路径、`gdn_chunk_wy` `float4` 合并加载与 `sh_beta_expg` 消除 4,064 次 `expf` | 16K **`5.79 s`（2,836 tok/s，-29 ms）**，32K 破 2.7k **`12.16 s`（2,700 tok/s，-148 ms vs M38 / -33.0% vs M28）** | `M39.md` |
 | **M40** | `dequant_q8_0_vec8_f16`（4 线程/块、`uint4` 16B）、`Q4_K`/`Q5_K`/`Q6_K` 无栈帧向量化（`q4k_load_scale_min_pair_ldg` 消除 16B stack frame）、`pushreduce_q8_hier_kernel` Stage-3 写回重叠 | 16K 新纪录 **`5.79 s`（2,840 tok/s，-8.3 ms）**，32K **`12.16–12.19 s`（~2,700 tok/s，-33.0% vs M28）**；5-prompt 质量与 3/3 ctest 全通过 | `M40.md` |
 | **M41** | `full_attn_flash_tc_kernel` 切为单周期 SFU `ex2.approx.ftz.f32` + QSA tile-skip 位移 + 尾声 `__frcp_rn(1+__expf)` + `hc_write_batch_vec4` `__ldg`/`block_x=512` | 16K 破 2.85k **`5.76 s`（2,852 tok/s，-23 ms）**，32K **`12.08–12.09 s`（2,719 tok/s，-96 ms vs M40 / -33.4% vs M28）**；3/3 ctest 与 5-prompt 质量全通过 | `M41.md` |
+| **M42** | 2-warp `D`-split `full_attn_flash_tc_d2_qsa_f16_kernel`（`kBr=32`，Q+O regs `192 → 96`，`ptxas` `255 regs + spill → 168 regs + 0 spill`，4 KB `sh_s` 归并） | 8K **`4.66 s`（1,723 tok/s，-56 ms）**、16K **`5.75 s`（2,859 tok/s，-14 ms）**、32K **`12.04 s`（2,727 tok/s，-36 ms vs M41 / -33.6% vs M28）** 三项创新纪录 | `M42.md` |
 
 ## 2. 最新端到端长上下文实测（M39）
 

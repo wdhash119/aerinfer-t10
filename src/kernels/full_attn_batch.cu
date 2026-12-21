@@ -638,6 +638,325 @@ __global__ __launch_bounds__(128) void full_attn_flash_tc_kernel(
   }
 }
 
+// M42: HD=256 + QSA Sparse 专用 2-warp D-split FlashAttn TC kernel (kBr=32, 4 warps/block)。
+// 每对 warp (warp_m = 0..1) 协同处理 16 行 Q：warp_d=0 负责 D=[0..127]，warp_d=1 负责 D=[128..255]。
+// 将每线程 Q+O 寄存器从 192 (q_a0/q_a1[32] + o[32][4]) 减半至 96 (16+16 + o[16][4])，
+// 彻底打破 255 regs / 12.5% occupancy 触顶溢出，同时 kBr=32 提供 2× 更细粒度的 QSA 块跳过。
+__global__ __launch_bounds__(128) void full_attn_flash_tc_d2_qsa_f16_kernel(
+    const float* __restrict__ q_batch, long long q_stride, const __half* __restrict__ keys,
+    const __half* __restrict__ values, long long kv_stride, long long n_heads,
+    long long n_kv_heads, const float* __restrict__ gates, long long gate_stride,
+    float* __restrict__ ys, long long y_stride, long long ntok, long long pos_base,
+    long long gqa, long long q_head_base, long long kv_head_base,
+    const std::int32_t* __restrict__ block_table, long long block_size,
+    const unsigned char* __restrict__ qsa_picked_batch, long long qsa_stride,
+    long long qsa_compress) {
+  constexpr int HD = 256;
+  constexpr int kHalfD = 128;
+  constexpr int kBr = 32;
+  constexpr int kBc = 32;
+  constexpr int kPad = 8;
+  constexpr int kLdm = HD + kPad;
+  constexpr int kNBlocks = kBc / 8;     // 4
+  constexpr int kHalfDBlocks = kHalfD / 8; // 16
+
+  __shared__ __align__(16) __half sh_kv[kBc * kLdm];       // 16,896 B
+  __shared__ __align__(16) float sh_s[2][kNBlocks][4][32]; //  4,096 B
+
+  const long long q_tile = (long long)blockIdx.x;
+  const long long h = (long long)blockIdx.y;
+  const long long q_start = q_tile * kBr;
+  if (q_start >= ntok) return;
+
+  const int tid = (int)threadIdx.x;
+  const int warp = tid >> 5;   // 0..3
+  const int lane = tid & 31;   // 0..31
+  const int warp_m = warp >> 1; // 0..1
+  const int warp_d = warp & 1;  // 0..1
+  const int d_base = warp_d * kHalfD;
+  const int gid = lane >> 2;   // 0..7
+  const int tid_g = lane & 3;  // 0..3
+
+  const long long kh = (q_head_base + h) / gqa - kv_head_base;
+  const __half* __restrict__ kbase = keys + kh * HD;
+  const __half* __restrict__ vbase = values + kh * HD;
+
+  const long long row0 = q_start + warp_m * 16 + gid;
+  const long long row1 = row0 + 8;
+  const bool valid0 = (row0 < ntok);
+  const bool valid1 = (row1 < ntok);
+  const long long q_pos0 = pos_base + row0;
+  const long long q_pos1 = pos_base + row1;
+
+  // 1. 每个 warp 仅加载自己负责的一半 Q [16, 128] -> 32 regs
+  std::uint32_t q_a0[kHalfDBlocks];
+  std::uint32_t q_a1[kHalfDBlocks];
+  const float* __restrict__ qptr0 = valid0 ? (q_batch + row0 * q_stride + h * HD + d_base) : nullptr;
+  const float* __restrict__ qptr1 = valid1 ? (q_batch + row1 * q_stride + h * HD + d_base) : nullptr;
+#pragma unroll
+  for (int kd = 0; kd < kHalfDBlocks; ++kd) {
+    const int c = kd * 8 + 2 * tid_g;
+    if (valid0) {
+      const float2 f2 = *reinterpret_cast<const float2*>(qptr0 + c);
+      q_a0[kd] = pack_h2_u32(__float2half(f2.x), __float2half(f2.y));
+    } else {
+      q_a0[kd] = 0u;
+    }
+    if (valid1) {
+      const float2 f2 = *reinterpret_cast<const float2*>(qptr1 + c);
+      q_a1[kd] = pack_h2_u32(__float2half(f2.x), __float2half(f2.y));
+    } else {
+      q_a1[kd] = 0u;
+    }
+  }
+
+  // 2. 每个 warp 仅累积自己负责的一半 O [16, 128] -> 64 regs
+  float o[kHalfDBlocks][4];
+#pragma unroll
+  for (int nd = 0; nd < kHalfDBlocks; ++nd) {
+    o[nd][0] = 0.0f;
+    o[nd][1] = 0.0f;
+    o[nd][2] = 0.0f;
+    o[nd][3] = 0.0f;
+  }
+  float m0 = -INFINITY;
+  float m1 = -INFINITY;
+  float l0 = 0.0f;
+  float l1 = 0.0f;
+
+  const float scale_log2e = rsqrtf((float)HD) * 1.4426950408889634f;
+  const long long last_q = (q_start + kBr - 1 < ntok) ? (q_start + kBr - 1) : (ntok - 1);
+  const long long max_kv = pos_base + last_q + 1;
+  constexpr int kVec8PerRow = HD / 8;     // 32
+  constexpr int kTotalVec8 = kBc * kVec8PerRow;
+
+  for (long long kv_start = 0; kv_start < max_kv; kv_start += kBc) {
+    int any = 0;
+    if (tid < kBr) {
+      const long long row = q_start + tid;
+      if (row < ntok) {
+        const long long kv_hi = (kv_start + kBc - 1 < max_kv) ? (kv_start + kBc - 1) : (max_kv - 1);
+        const long long qb_lo = (qsa_compress == 4) ? (kv_start >> 2) : (kv_start / qsa_compress);
+        const long long qb_hi = (qsa_compress == 4) ? (kv_hi >> 2) : (kv_hi / qsa_compress);
+        const unsigned char* pm = qsa_picked_batch + row * qsa_stride;
+        if (qb_hi - qb_lo == 7 && ((reinterpret_cast<std::uintptr_t>(pm + qb_lo) & 7u) == 0u)) {
+          any = (*reinterpret_cast<const std::uint64_t*>(pm + qb_lo) != 0ULL) ? 1 : 0;
+        } else {
+          for (long long qb = qb_lo; qb <= qb_hi; ++qb) {
+            if (pm[qb] != 0) {
+              any = 1;
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (!__syncthreads_or(any)) continue;
+
+    const long long phys_base =
+        (block_table != nullptr)
+            ? (static_cast<long long>(block_table[kv_start / block_size]) * block_size +
+               (kv_start % block_size))
+            : kv_start;
+    // 协作加载完整 K tile [32, 256] 到 sh_kv
+#pragma unroll
+    for (int idx = tid; idx < kTotalVec8; idx += 128) {
+      const int r = idx / kVec8PerRow;
+      const int c8 = idx - r * kVec8PerRow;
+      const long long kv_pos = kv_start + r;
+      __half2* dst = reinterpret_cast<__half2*>(sh_kv + r * kLdm + c8 * 8);
+      if (kv_pos < max_kv) {
+        load_kv8_to_h2(kbase + (phys_base + r) * kv_stride + c8 * 8, dst);
+      } else {
+        *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+      }
+    }
+    __syncthreads();
+
+    // Tensor Core 计算半段 S = Q_half * K_half^T [16, 32]
+    float s[kNBlocks][4];
+#pragma unroll
+    for (int nb = 0; nb < kNBlocks; ++nb) {
+      s[nb][0] = 0.0f;
+      s[nb][1] = 0.0f;
+      s[nb][2] = 0.0f;
+      s[nb][3] = 0.0f;
+    }
+#pragma unroll
+    for (int kd = 0; kd < kHalfDBlocks; ++kd) {
+      const std::uint32_t a0 = q_a0[kd];
+      const std::uint32_t a1 = q_a1[kd];
+      const int k_off = d_base + kd * 8 + 2 * tid_g;
+#pragma unroll
+      for (int nb = 0; nb < kNBlocks; ++nb) {
+        const int r_kv = nb * 8 + gid;
+        const std::uint32_t b0 =
+            *reinterpret_cast<const std::uint32_t*>(sh_kv + r_kv * kLdm + k_off);
+        mma_m16n8k8_f32_f16(s[nb][0], s[nb][1], s[nb][2], s[nb][3], a0, a1, b0,
+                            s[nb][0], s[nb][1], s[nb][2], s[nb][3]);
+      }
+    }
+
+    // 通过 sh_s (4 KB, 零 bank conflict) 合并 warp_d=0 与 warp_d=1 的部分点积
+    if (warp_d == 0) {
+#pragma unroll
+      for (int nb = 0; nb < kNBlocks; ++nb) {
+        sh_s[warp_m][nb][0][lane] = s[nb][0];
+        sh_s[warp_m][nb][1][lane] = s[nb][1];
+        sh_s[warp_m][nb][2][lane] = s[nb][2];
+        sh_s[warp_m][nb][3][lane] = s[nb][3];
+      }
+    }
+    __syncthreads();
+    if (warp_d == 1) {
+#pragma unroll
+      for (int nb = 0; nb < kNBlocks; ++nb) {
+        s[nb][0] += sh_s[warp_m][nb][0][lane];
+        s[nb][1] += sh_s[warp_m][nb][1][lane];
+        s[nb][2] += sh_s[warp_m][nb][2][lane];
+        s[nb][3] += sh_s[warp_m][nb][3][lane];
+        sh_s[warp_m][nb][0][lane] = s[nb][0];
+        sh_s[warp_m][nb][1][lane] = s[nb][1];
+        sh_s[warp_m][nb][2][lane] = s[nb][2];
+        sh_s[warp_m][nb][3][lane] = s[nb][3];
+      }
+    }
+    __syncthreads();
+    if (warp_d == 0) {
+#pragma unroll
+      for (int nb = 0; nb < kNBlocks; ++nb) {
+        s[nb][0] = sh_s[warp_m][nb][0][lane];
+        s[nb][1] = sh_s[warp_m][nb][1][lane];
+        s[nb][2] = sh_s[warp_m][nb][2][lane];
+        s[nb][3] = sh_s[warp_m][nb][3][lane];
+      }
+    }
+
+    // 在线 Softmax (ex2.approx.ftz.f32)
+    const unsigned char* __restrict__ pm0 = valid0 ? (qsa_picked_batch + row0 * qsa_stride) : nullptr;
+    const unsigned char* __restrict__ pm1 = valid1 ? (qsa_picked_batch + row1 * qsa_stride) : nullptr;
+    float m0_loc = -INFINITY;
+    float m1_loc = -INFINITY;
+#pragma unroll
+    for (int nb = 0; nb < kNBlocks; ++nb) {
+      const long long col0 = kv_start + nb * 8 + 2 * tid_g;
+      const long long col1 = col0 + 1;
+      const long long qb0 = (qsa_compress == 4) ? (col0 >> 2) : (col0 / qsa_compress);
+      const long long qb1 = (qsa_compress == 4) ? (col1 >> 2) : (col1 / qsa_compress);
+      const bool ok00 = (col0 <= q_pos0) && (pm0 != nullptr && pm0[qb0] != 0);
+      const bool ok01 = (col1 <= q_pos0) && (pm0 != nullptr && pm0[qb1] != 0);
+      const bool ok10 = (col0 <= q_pos1) && (pm1 != nullptr && pm1[qb0] != 0);
+      const bool ok11 = (col1 <= q_pos1) && (pm1 != nullptr && pm1[qb1] != 0);
+      s[nb][0] = ok00 ? (s[nb][0] * scale_log2e) : -INFINITY;
+      s[nb][1] = ok01 ? (s[nb][1] * scale_log2e) : -INFINITY;
+      s[nb][2] = ok10 ? (s[nb][2] * scale_log2e) : -INFINITY;
+      s[nb][3] = ok11 ? (s[nb][3] * scale_log2e) : -INFINITY;
+      m0_loc = fmaxf(m0_loc, fmaxf(s[nb][0], s[nb][1]));
+      m1_loc = fmaxf(m1_loc, fmaxf(s[nb][2], s[nb][3]));
+    }
+    m0_loc = fmaxf(m0_loc, __shfl_xor_sync(0xffffffffu, m0_loc, 1));
+    m0_loc = fmaxf(m0_loc, __shfl_xor_sync(0xffffffffu, m0_loc, 2));
+    m1_loc = fmaxf(m1_loc, __shfl_xor_sync(0xffffffffu, m1_loc, 1));
+    m1_loc = fmaxf(m1_loc, __shfl_xor_sync(0xffffffffu, m1_loc, 2));
+
+    const float m0_new = fmaxf(m0, m0_loc);
+    const float m1_new = fmaxf(m1, m1_loc);
+    const float alpha0 = (m0 == -INFINITY) ? 0.0f : pt10_fast_exp2f(m0 - m0_new);
+    const float alpha1 = (m1 == -INFINITY) ? 0.0f : pt10_fast_exp2f(m1 - m1_new);
+
+    float l0_loc = 0.0f;
+    float l1_loc = 0.0f;
+    std::uint32_t p_a0[kNBlocks];
+    std::uint32_t p_a1[kNBlocks];
+#pragma unroll
+    for (int nb = 0; nb < kNBlocks; ++nb) {
+      const float p0 = (s[nb][0] == -INFINITY) ? 0.0f : pt10_fast_exp2f(s[nb][0] - m0_new);
+      const float p1 = (s[nb][1] == -INFINITY) ? 0.0f : pt10_fast_exp2f(s[nb][1] - m0_new);
+      const float p2 = (s[nb][2] == -INFINITY) ? 0.0f : pt10_fast_exp2f(s[nb][2] - m1_new);
+      const float p3 = (s[nb][3] == -INFINITY) ? 0.0f : pt10_fast_exp2f(s[nb][3] - m1_new);
+      l0_loc += p0 + p1;
+      l1_loc += p2 + p3;
+      p_a0[nb] = pack_h2_u32(__float2half(p0), __float2half(p1));
+      p_a1[nb] = pack_h2_u32(__float2half(p2), __float2half(p3));
+    }
+    l0_loc += __shfl_xor_sync(0xffffffffu, l0_loc, 1);
+    l0_loc += __shfl_xor_sync(0xffffffffu, l0_loc, 2);
+    l1_loc += __shfl_xor_sync(0xffffffffu, l1_loc, 1);
+    l1_loc += __shfl_xor_sync(0xffffffffu, l1_loc, 2);
+
+    l0 = l0 * alpha0 + l0_loc;
+    l1 = l1 * alpha1 + l1_loc;
+    m0 = m0_new;
+    m1 = m1_new;
+
+#pragma unroll
+    for (int nd = 0; nd < kHalfDBlocks; ++nd) {
+      o[nd][0] *= alpha0;
+      o[nd][1] *= alpha0;
+      o[nd][2] *= alpha1;
+      o[nd][3] *= alpha1;
+    }
+
+    __syncthreads();
+
+    // 协作加载完整 V tile [32, 256] 到 sh_kv
+#pragma unroll
+    for (int idx = tid; idx < kTotalVec8; idx += 128) {
+      const int r = idx / kVec8PerRow;
+      const int c8 = idx - r * kVec8PerRow;
+      const long long kv_pos = kv_start + r;
+      __half2* dst = reinterpret_cast<__half2*>(sh_kv + r * kLdm + c8 * 8);
+      if (kv_pos < max_kv) {
+        load_kv8_to_h2(vbase + (phys_base + r) * kv_stride + c8 * 8, dst);
+      } else {
+        *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+      }
+    }
+    __syncthreads();
+
+    // Tensor Core 累加半段 O += P * V_half
+#pragma unroll
+    for (int nb = 0; nb < kNBlocks; ++nb) {
+      const std::uint32_t pa0 = p_a0[nb];
+      const std::uint32_t pa1 = p_a1[nb];
+      const int r0 = nb * 8 + 2 * tid_g;
+      const int r1 = r0 + 1;
+#pragma unroll
+      for (int nd = 0; nd < kHalfDBlocks; ++nd) {
+        const int col = d_base + nd * 8 + gid;
+        const std::uint32_t b0 = pack_h2_u32(sh_kv[r0 * kLdm + col], sh_kv[r1 * kLdm + col]);
+        mma_m16n8k8_f32_f16(o[nd][0], o[nd][1], o[nd][2], o[nd][3], pa0, pa1, b0,
+                            o[nd][0], o[nd][1], o[nd][2], o[nd][3]);
+      }
+    }
+    __syncthreads();
+  }
+
+  // 归一化 + Sigmoid Gate 各自写回负责的一半 D=[0..127] / [128..255]
+  if (valid0) {
+    const float inv_l0 = 1.0f / l0;
+    const float* __restrict__ g0 = gates + row0 * gate_stride + h * HD + d_base;
+    float* __restrict__ y0 = ys + row0 * y_stride + h * HD + d_base;
+#pragma unroll
+    for (int nd = 0; nd < kHalfDBlocks; ++nd) {
+      const int c = nd * 8 + 2 * tid_g;
+      y0[c] = (o[nd][0] * inv_l0) * __frcp_rn(1.0f + __expf(-g0[c]));
+      y0[c + 1] = (o[nd][1] * inv_l0) * __frcp_rn(1.0f + __expf(-g0[c + 1]));
+    }
+  }
+  if (valid1) {
+    const float inv_l1 = 1.0f / l1;
+    const float* __restrict__ g1 = gates + row1 * gate_stride + h * HD + d_base;
+    float* __restrict__ y1 = ys + row1 * y_stride + h * HD + d_base;
+#pragma unroll
+    for (int nd = 0; nd < kHalfDBlocks; ++nd) {
+      const int c = nd * 8 + 2 * tid_g;
+      y1[c] = (o[nd][2] * inv_l1) * __frcp_rn(1.0f + __expf(-g1[c]));
+      y1[c + 1] = (o[nd][3] * inv_l1) * __frcp_rn(1.0f + __expf(-g1[c + 1]));
+    }
+  }
+}
+
 bool prefill_flash_attn_enabled() {
   static const bool enabled = []() {
     const char* v = std::getenv("PT10_PREFILL_FLASH_ATTN");
@@ -955,7 +1274,8 @@ void gpu_full_attn_batch_dense_kv_f16(const float* q_batch, std::int64_t q_strid
           block_table, (long long)block_size, qsa_picked_batch, (long long)qsa_stride,
           (long long)qsa_compress);
     } else {
-      full_attn_flash_tc_kernel<256, __half, true><<<fgrid, fblock, 0, s>>>(
+      const dim3 fgrid32((unsigned)((ntok + 31) / 32), (unsigned)n_heads);
+      full_attn_flash_tc_d2_qsa_f16_kernel<<<fgrid32, fblock, 0, s>>>(
           q_batch, (long long)q_stride, kf, vf, (long long)kv_stride, (long long)n_heads,
           (long long)n_kv_heads, gates, (long long)gate_stride, ys, (long long)y_stride,
           (long long)ntok, pos_base_ll, eff_gqa, (long long)q_head_base, (long long)kv_head_base,
