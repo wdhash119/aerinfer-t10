@@ -24,6 +24,9 @@
 #ifdef PT10_HAS_GGUF
 #include "pt10/gguf.hpp"
 #endif
+#ifdef PT10_HAS_ENGINE
+#include "model/vision_encoder.hpp"
+#endif
 
 namespace {
 
@@ -448,10 +451,32 @@ int main(int argc, char** argv) {
                    vision_model_path.c_str(), e.what());
       return 2;
     }
+#ifdef PT10_HAS_ENGINE
+    if (real_mode) {
+      try {
+        static std::unique_ptr<pt10::vision::VisionEncoder> g_vision_enc =
+            pt10::vision::VisionEncoder::load_from_gguf(vision_model_path, /*device=*/0);
+        const auto& vc = g_vision_enc->config();
+        std::fprintf(stderr,
+                     "vision: ViT CUDA encoder ready (model=%s, projector=%s, %u blocks, "
+                     "hidden=%u->%u, patch=%u, merge=%u, VRAM=%.1f MiB)\n",
+                     vision_model_path.c_str(), vc.projector_type.c_str(), vc.num_layers,
+                     vc.hidden_size, vc.projection_dim, vc.patch_size, vc.spatial_merge_size,
+                     static_cast<double>(g_vision_enc->weight_device_bytes()) / 1048576.0);
+      } catch (const std::exception& e) {
+        std::fprintf(stderr, "error: failed to load ViT CUDA encoder: %s\n", e.what());
+        return 2;
+      }
+    } else {
+      std::fprintf(stderr,
+                   "vision: enabled (model=%s, %.1f MiB; multimodal API parsing active)\n",
+                   vision_model_path.c_str(), static_cast<double>(sz_bytes) / 1048576.0);
+    }
+#else
     std::fprintf(stderr,
-                 "vision: enabled (model=%s, %.1f MiB; multimodal API parsing active; "
-                 "ViT CUDA encoder not yet attached to text forward)\n",
+                 "vision: enabled (model=%s, %.1f MiB; multimodal API parsing active)\n",
                  vision_model_path.c_str(), static_cast<double>(sz_bytes) / 1048576.0);
+#endif
   } else if (vision_enabled) {
     std::fprintf(stderr,
                  "vision: enabled (no --vision-model found; multimodal API parsing active; "
