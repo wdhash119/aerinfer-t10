@@ -44,6 +44,7 @@
 //     diff = 0.000e+00（rounds/exchange 计数保持 M8-3 值）。
 #include "gpu_tp_dev.hpp"
 #include "kv_quant_gpu.cuh"
+#include "vision_inject.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -3979,15 +3980,32 @@ void TpFastForward::init_embedding() {
     float* emb_b = palloc(ntok * hidden, "tp_emb_partial_batch");
     for (std::size_t t = 0; t < ntok; ++t) fill_row(t, emb_b + t * hidden);
     allreduce_batch(emb_b, ntok * hidden);
+    if (pt10::vision::has_active_embeddings()) {
+      std::size_t vis_idx = 0;
+      for (std::size_t t = 0; t < ntok; ++t) {
+        if (tokens_[t] == pt10::vision::kImagePadTokenId) {
+          if (const float* vrow = pt10::vision::lookup_active_embedding(vis_idx++, hidden)) {
+            h2d(emb_b + t * hidden, vrow, hidden * sizeof(float), "tp vision emb inject");
+          }
+        }
+      }
+    }
     for (std::size_t t = 0; t < ntok; ++t) {
       glue::broadcast_row(emb_b + t * hidden, stacks_[t], g_.hc_streams, hidden, nullptr);
     }
   } else {
     float* partial = palloc(hidden, "tp_emb_partial");
+    std::size_t vis_idx = 0;
+    const bool has_vis = pt10::vision::has_active_embeddings();
     for (std::size_t t = 0; t < ntok; ++t) {
       fill_row(t, partial);
       if (emb_split) {
         parallel::tp_allreduce_sum(rt_, partial, hidden);
+      }
+      if (has_vis && tokens_[t] == pt10::vision::kImagePadTokenId) {
+        if (const float* vrow = pt10::vision::lookup_active_embedding(vis_idx++, hidden)) {
+          h2d(partial, vrow, hidden * sizeof(float), "tp vision emb inject");
+        }
       }
       glue::broadcast_row(partial, stacks_[t], g_.hc_streams, hidden, nullptr);
     }

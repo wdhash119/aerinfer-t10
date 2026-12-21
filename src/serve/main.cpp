@@ -26,6 +26,7 @@
 #endif
 #ifdef PT10_HAS_ENGINE
 #include "model/vision_encoder.hpp"
+#include "model/vision_inject.hpp"
 #endif
 
 namespace {
@@ -456,6 +457,24 @@ int main(int argc, char** argv) {
       try {
         static std::unique_ptr<pt10::vision::VisionEncoder> g_vision_enc =
             pt10::vision::VisionEncoder::load_from_gguf(vision_model_path, /*device=*/0);
+        pt10::vision::set_global_encoder(
+            g_vision_enc.get(),
+            [](const std::uint8_t* rgb, int w, int h,
+               std::vector<float>* out_emb, std::uint32_t* out_tok,
+               std::uint32_t* out_dim, double* out_ms) -> bool {
+              if (!g_vision_enc) return false;
+              try {
+                auto vo = g_vision_enc->encode_rgb_u8(rgb, w, h);
+                if (out_emb) *out_emb = std::move(vo.embeddings);
+                if (out_tok) *out_tok = vo.merged_tokens;
+                if (out_dim) *out_dim = vo.dim;
+                if (out_ms) *out_ms = vo.encode_ms;
+                return true;
+              } catch (const std::exception& e) {
+                std::fprintf(stderr, "[aerinfer] vision encode failed: %s\n", e.what());
+                return false;
+              }
+            });
         const auto& vc = g_vision_enc->config();
         std::fprintf(stderr,
                      "vision: ViT CUDA encoder ready (model=%s, projector=%s, %u blocks, "
