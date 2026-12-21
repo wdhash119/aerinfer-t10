@@ -319,9 +319,21 @@ __device__ __forceinline__ void load_kv4_to_h2(const float* src, __half2* dst) {
 }
 
 __device__ __forceinline__ void load_kv4_to_h2(const __half* src, __half2* dst) {
-  const __half2* s = reinterpret_cast<const __half2*>(src);
-  dst[0] = s[0];
-  dst[1] = s[1];
+  const uint2 v = *reinterpret_cast<const uint2*>(src);
+  *reinterpret_cast<uint2*>(dst) = v;
+}
+
+__device__ __forceinline__ void load_kv8_to_h2(const float* src, __half2* dst) {
+  const float4 f0 = *reinterpret_cast<const float4*>(src);
+  const float4 f1 = *reinterpret_cast<const float4*>(src + 4);
+  dst[0] = __floats2half2_rn(f0.x, f0.y);
+  dst[1] = __floats2half2_rn(f0.z, f0.w);
+  dst[2] = __floats2half2_rn(f1.x, f1.y);
+  dst[3] = __floats2half2_rn(f1.z, f1.w);
+}
+
+__device__ __forceinline__ void load_kv8_to_h2(const __half* src, __half2* dst) {
+  *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
 }
 
 template <int HD, typename KvT = float, bool kQsaSparse = false>
@@ -436,18 +448,19 @@ __global__ __launch_bounds__(128) void full_attn_flash_tc_kernel(
             ? (static_cast<long long>(block_table[kv_start / block_size]) * block_size +
                (kv_start % block_size))
             : kv_start;
-    // 2. 协作加载 K tile [kBc, HD] 到 sh_kv (half)
+    // 2. 协作加载 K tile [kBc, HD] 到 sh_kv (half, 8 half / uint4 向量化)
+    constexpr int kVec8PerRow = HD / 8;
+    constexpr int kTotalVec8 = kBc * kVec8PerRow;
 #pragma unroll
-    for (int idx = tid; idx < kTotalVec; idx += 128) {
-      const int r = idx / kVecPerRow;
-      const int c4 = idx - r * kVecPerRow;
+    for (int idx = tid; idx < kTotalVec8; idx += 128) {
+      const int r = idx / kVec8PerRow;
+      const int c8 = idx - r * kVec8PerRow;
       const long long kv_pos = kv_start + r;
-      __half2* dst = reinterpret_cast<__half2*>(sh_kv + r * kLdm + c4 * 4);
+      __half2* dst = reinterpret_cast<__half2*>(sh_kv + r * kLdm + c8 * 8);
       if (kv_pos < max_kv) {
-        load_kv4_to_h2(kbase + (phys_base + r) * kv_stride + c4 * 4, dst);
+        load_kv8_to_h2(kbase + (phys_base + r) * kv_stride + c8 * 8, dst);
       } else {
-        dst[0] = __floats2half2_rn(0.0f, 0.0f);
-        dst[1] = __floats2half2_rn(0.0f, 0.0f);
+        *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
       }
     }
     __syncthreads();
@@ -560,18 +573,17 @@ __global__ __launch_bounds__(128) void full_attn_flash_tc_kernel(
 
     __syncthreads();
 
-    // 5. 协作加载 V tile [kBc, HD] 到 sh_kv (half)
+    // 5. 协作加载 V tile [kBc, HD] 到 sh_kv (half, 8 half / uint4 向量化)
 #pragma unroll
-    for (int idx = tid; idx < kTotalVec; idx += 128) {
-      const int r = idx / kVecPerRow;
-      const int c4 = idx - r * kVecPerRow;
+    for (int idx = tid; idx < kTotalVec8; idx += 128) {
+      const int r = idx / kVec8PerRow;
+      const int c8 = idx - r * kVec8PerRow;
       const long long kv_pos = kv_start + r;
-      __half2* dst = reinterpret_cast<__half2*>(sh_kv + r * kLdm + c4 * 4);
+      __half2* dst = reinterpret_cast<__half2*>(sh_kv + r * kLdm + c8 * 8);
       if (kv_pos < max_kv) {
-        load_kv4_to_h2(vbase + (phys_base + r) * kv_stride + c4 * 4, dst);
+        load_kv8_to_h2(vbase + (phys_base + r) * kv_stride + c8 * 8, dst);
       } else {
-        dst[0] = __floats2half2_rn(0.0f, 0.0f);
-        dst[1] = __floats2half2_rn(0.0f, 0.0f);
+        *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
       }
     }
     __syncthreads();

@@ -1,10 +1,10 @@
-# aerinfer-t10 性能优化汇总（M11–M31）
+# aerinfer-t10 性能优化汇总（M11–M32）
 
-本文汇总 `aerinfer-t10` 在 **4× NVIDIA Tesla T10 16G（`sm_75` · PCIe Gen3 · 无 NVLink）** 上针对 **Qwen4-35B-A3B（UD-Q4_K_XL）** 的 M11–M31 完整性能优化历程、端到端实测结果、环境变量参考与剩余热点分析。逐阶段详细报告见 `docs/optimization/M11.md`–`M31.md`。
+本文汇总 `aerinfer-t10` 在 **4× NVIDIA Tesla T10 16G（`sm_75` · PCIe Gen3 · 无 NVLink）** 上针对 **Qwen4-35B-A3B（UD-Q4_K_XL）** 的 M11–M32 完整性能优化历程、端到端实测结果、环境变量参考与剩余热点分析。逐阶段详细报告见 `docs/optimization/M11.md`–`M32.md`。
 
 > 内部 C++ 命名空间 `pt10::`、CMake 内部库 `pt10_*`、单测 `pt10_test_*` 与环境变量 `PT10_*` 保持兼容不变；主程序可执行文件为 `aerinfer-serve` 与 `aerinfer-probe`。
 
-## 1. 阶段里程碑总览（M11–M31）
+## 1. 阶段里程碑总览（M11–M32）
 
 | 阶段 | 核心突破 | 关键实测收益（4× T10 TP4） | 详细报告 |
 |---|---|---|---|
@@ -19,17 +19,18 @@
 | **M29** | `gdn_conv_silu_batch` 2D 并行化、HC 向量化单遍融合、MoE `add_scaled_slots_dev` 单遍融合 | `gdn_conv` **9.37×**、`hc_xn_f16` **1.93×**、MoE combine **6.24×**；16K `7.31 s`（**2,249 tok/s**），32K `15.53 s`（**2,115 tok/s**） | `M29.md` |
 | **M30** | 拓扑感知 2 级层级（`PIX` 配对 + `PHB` 配对）FP16 AllReduce（`pushreduce_f16_hier_kernel`） | 跨 `PHB` 流量减半、AllReduce **-18.0%**；16K **`6.98 s`（2,354 tok/s）**，32K **`14.83 s`（2,214 tok/s）** | `M30.md` |
 | **M31** | `gdn_chunk_scan_kernel` 指数预计算与 `float4`/`uint2` 向量化 + `full_attn_flash_tc_kernel` 单屏障早退与 `uint64_t` 快路径 | `gdn_chunk_scan` **2.31×**、`full_attn_flash_tc` **-3.0%**；16K **`6.71 s`（2,448 tok/s）**，32K **`14.22 s`（2,309 tok/s）** | `M31.md` |
+| **M32** | `full_attn_flash_tc_kernel` `uint4`（`LDG.E.128` + `STS.128`）K/V 瓦片加载向量化 | `full_attn_flash_tc` **-15.5%**；16K **`6.63 s`（2,479 tok/s）**，32K 破 14s **`13.95 s`（2,354 tok/s）** | `M32.md` |
 
-## 2. 最新端到端长上下文实测（M31）
+## 2. 最新端到端长上下文实测（M32）
 
 测试条件：`WS-DEVGUET`（4× Tesla T10 16G TP4），`Qwen4-35B-A3B-OpenUncensored.gguf-bundle`（UD-Q4_K_XL），`max_tokens=16`，`temperature=0.0`，全栈优化环境变量。
 
-| 场景 | Prompt Tokens | M30 TTFT / Prefill TPS | **M31 TTFT / Prefill TPS** | 提速（vs M30 / vs M28） | 峰值显存（4 卡 MiB） |
+| 场景 | Prompt Tokens | M31 TTFT / Prefill TPS | **M32 TTFT / Prefill TPS** | 提速（vs M31 / vs M28） | 峰值显存（4 卡 MiB） |
 |---|---:|---:|---:|---:|---|
-| `exact8k`（冷启动首请求） | `8,034` | `5,182.5 ms` / `1,550.2 tok/s` | **`5,105.9 ms`** / **`1,573.5 tok/s`** | **-1.5% / -18.7%** | `[7925, 7925, 7925, 7925]` |
-| `exact16k` | `16,435` | `6,982.3 ms` / `2,353.8 tok/s` | **`6,713.4 ms`** / **`2,448.1 tok/s`** | **-3.9% / -20.3%** | `[8005, 8005, 8005, 8005]` |
-| `exact32k_A` | `32,835` | `14,833.2 ms` / `2,213.6 tok/s` | **`14,218.2 ms`** / **`2,309.4 tok/s`** | **-4.1% / -21.4%** | `[8071, 8485, 8485, 8485]` |
-| `exact32k_B` | `32,835` | `14,833.1 ms` / `2,213.6 tok/s` | **`14,263.6 ms`** / **`2,302.0 tok/s`** | **-3.8% / -21.4%** | `[8137, 8485, 8485, 8485]` |
+| `exact8k`（冷启动首请求） | `8,034` | `5,105.9 ms` / `1,573.5 tok/s` | **`5,083.4 ms`** / **`1,580.4 tok/s`** | **-0.4% / -19.1%** | `[7925, 7925, 7925, 7925]` |
+| `exact16k` | `16,435` | `6,713.4 ms` / `2,448.1 tok/s` | **`6,629.2 ms`** / **`2,479.2 tok/s`** | **-1.3% / -21.3%** | `[8005, 8005, 8005, 8005]` |
+| `exact32k_A` | `32,835` | `14,218.2 ms` / `2,309.4 tok/s` | **`13,956.0 ms`** / **`2,352.7 tok/s`** | **-1.8% / -22.8%** | `[8071, 8485, 8419, 8485]` |
+| `exact32k_B` | `32,835` | `14,263.6 ms` / `2,302.0 tok/s` | **`13,948.3 ms`** / **`2,354.1 tok/s`** | **-2.2% / -23.1%** | `[8137, 8485, 8485, 8551]` |
 
 ## 3. 环境变量参考
 
@@ -72,11 +73,11 @@
 
 > 实验性有损路径 `PT10_MMVQ=1` / `PT10_TC_GEMM=1`（M13 Track B int8 激活量化）默认关闭且不建议生产启用。
 
-## 4. 当前剩余热点与后续方向（Post-M31 `nsys`，`exact16k`）
+## 4. 当前剩余热点与后续方向（Post-M32 `nsys`，`exact16k`）
 
-M31 后 `exact16k` 总 GPU Kernel 时间为 `24,893.60 ms`（4 卡累计），Top 热点分布如下：
-1. `pushreduce_f16_hier_kernel`：**27.72%**（`6,900.23 ms`, `avg=668.0 us`）— PCIe Gen3 无 NVLink 下的 TP4 AllReduce 通信墙，可探索进一步异步流水与分块通信隐藏。
-2. `full_attn_flash_tc_kernel`：**7.79%**（`1,939.20 ms`, `avg=5,876.4 us`）— 可探索 `uint4` 向量化 KV 加载与 `LDS.U16` 消除。
-3. `turing_s1688gemm_fp16_128x128`：**6.54%**（`1,627.01 ms`）与 `256x128`：**5.41%**（`1,347.48 ms`）— 矩阵核心 GEMM 计算。
-4. `dequant_warp_kernel`：**6.00%**（`1,493.79 ms`, `cnt=132,644`）与 `hc_xn_batch_f16_vec4_kernel`：**5.01%**（`1,246.16 ms`）。
-5. `gdn_chunk_scan_kernel`：已由 M30 的 `1,797.1 us` 降至 **`779.4 us`**（**2.31×**，`742.79 ms`, **2.98%**）。
+M32 后 `exact16k` 总 GPU Kernel 时间为 `24,655.86 ms`（4 卡累计），Top 热点分布如下：
+1. `pushreduce_f16_hier_kernel`：**28.25%**（`6,965.37 ms`, `avg=674.3 us`）— PCIe Gen3 无 NVLink 下的 TP4 AllReduce 通信墙，可探索进一步异步流水与分块通信隐藏。
+2. `full_attn_flash_tc_kernel`：**6.65%**（`1,638.97 ms`, `avg=4,966.6 us`）— 较 M31 下降 `-15.5%`。
+3. `turing_s1688gemm_fp16_128x128`：**6.59%**（`1,625.07 ms`）与 `256x128`：**5.45%**（`1,343.53 ms`）— 矩阵核心 GEMM 计算。
+4. `dequant_warp_kernel`：**6.15%**（`1,517.51 ms`, `cnt=132,644`）与 `hc_xn_batch_f16_vec4_kernel`：**5.06%**（`1,246.49 ms`）。
+5. `gdn_chunk_scan_kernel`：**3.01%**（`741.16 ms`, `avg=777.7 us`）。
