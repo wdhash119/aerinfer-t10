@@ -434,14 +434,11 @@ __device__ __forceinline__ void block_complete_one(unsigned long long* counter,
 //   Stage 2 (PHB 跨对):   me 累加 local+sib 得 pair_sum，直推给 opp=(me^2) -> inbox[2c..4c)
 //   Stage 3 (PIX 开关内): me 累加 pair_sum+opp 得终值，直写 local 与 sib -> result[6c..8c)
 // 不改 PeerFlags 布局、复用双缓冲 region=8c halfs；由 PT10_PREFILL_AR_HIER=1（默认开）控制。
-// M35-v2: 8 线程/Q8块（4 块/warp）100% 合并访存 Q8 层级 AllReduce。
-// 每线程用 float4 (16B) 读写 local，用 3 次 __shfl_xor_sync(4,2,1) 求 32 元素 amax，
-// 将 4 个 int8 打包为单个 uint32_t（warp 内 32 线程合成 128B 连续 PCIe 事务）。
-__device__ __forceinline__ float sub8_max_f32(float v) {
-  v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 4));
-  v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 2));
-  v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 1));
-  return v;
+// M36: 2 线程/Q8块（16 块/warp）uint4 16B 合并访存 Q8 层级 AllReduce。
+// 每线程用 4× float4 (16 元素) 读写 local，仅 1 次 __shfl_xor_sync(1) 求 32 元素 amax，
+// 16 个 int8 打包为单个 uint4（STG.E.128 / LDG.E.128 跨 PCIe 传输）。
+__device__ __forceinline__ float max_f4(float4 v) {
+  return fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
 }
 
 __device__ __forceinline__ uint32_t pack_q8x4(float4 v, float inv) {
@@ -466,6 +463,11 @@ __device__ __forceinline__ float4 unpack_q8x4(uint32_t u, float sc) {
                      sc * static_cast<float>(b2), sc * static_cast<float>(b3));
 }
 
+__device__ __forceinline__ uint4 pack_q8x16(float4 v0, float4 v1, float4 v2, float4 v3,
+                                            float inv) {
+  return make_uint4(pack_q8x4(v0, inv), pack_q8x4(v1, inv), pack_q8x4(v2, inv), pack_q8x4(v3, inv));
+}
+
 __global__ void pushreduce_q8_hier_kernel(CommArgs a) {
   const int me = a.my_group_index;
   const int sib = me ^ 1;
@@ -475,14 +477,14 @@ __global__ void pushreduce_q8_hier_kernel(CommArgs a) {
   const int c = a.chunk;
   const int half_elems = 2 * c;
   const int nblk = half_elems >> 5;  // 32 元素/块
-  const int nu32 = half_elems >> 2;  // 4 元素/uint32_t（每块 8 个 uint32_t）
+  const int nu16 = half_elems >> 4;  // 16 元素/uint4（每块 2 个 uint4）
   const std::size_t qs_bytes = static_cast<std::size_t>(nblk) * 32u;
   const std::size_t sc_bytes = (static_cast<std::size_t>(nblk) * 2u + 15u) & ~std::size_t(15u);
   const std::size_t slot_bytes = qs_bytes + sc_bytes;
 
   const int tid = blockIdx.x * blockDim.x + threadIdx.x;
   const int stride = gridDim.x * blockDim.x;
-  const int sub = threadIdx.x & 7;
+  const int sub = threadIdx.x & 1;
   PeerFlags* self_flags = a.group[me].flags;
 
   __shared__ unsigned long long s_ar_seq;
@@ -510,19 +512,23 @@ __global__ void pushreduce_q8_hier_kernel(CommArgs a) {
   std::uint8_t* sib_b = reinterpret_cast<std::uint8_t*>(a.group[sib].data + pbase);
   std::uint8_t* opp_b = reinterpret_cast<std::uint8_t*>(a.group[opp].data + pbase);
 
-  // Stage 1 (PIX): local[sib_half] float4 -> Q8 uint32 -> sib->slot[0]
+  // Stage 1 (PIX): local[sib_half] 4×float4 -> Q8 uint4 (STG.E.128) -> sib->slot[0]
   {
     const float4* src4 =
         reinterpret_cast<const float4*>(a.local + static_cast<std::size_t>(sib_half) * half_elems);
-    uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(sib_b);
+    uint4* dst_u4 = reinterpret_cast<uint4*>(sib_b);
     __half* dst_sc = reinterpret_cast<__half*>(sib_b + qs_bytes);
-    for (int i = tid; i < nu32; i += stride) {
-      const float4 v = src4[i];
-      const float amax =
-          sub8_max_f32(fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+    for (int i = tid; i < nu16; i += stride) {
+      const int f4i = i << 2;
+      const float4 v0 = src4[f4i + 0];
+      const float4 v1 = src4[f4i + 1];
+      const float4 v2 = src4[f4i + 2];
+      const float4 v3 = src4[f4i + 3];
+      float amax = fmaxf(fmaxf(max_f4(v0), max_f4(v1)), fmaxf(max_f4(v2), max_f4(v3)));
+      amax = fmaxf(amax, __shfl_xor_sync(__activemask(), amax, 1));
       const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-      dst_u32[i] = pack_q8x4(v, inv);
-      if (sub == 0) dst_sc[i >> 3] = __float2half_rn(amax * (1.0f / 127.0f));
+      dst_u4[i] = pack_q8x16(v0, v1, v2, v3, inv);
+      if (sub == 0) dst_sc[i >> 1] = __float2half_rn(amax * (1.0f / 127.0f));
     }
   }
   __threadfence_system();
@@ -534,27 +540,35 @@ __global__ void pushreduce_q8_hier_kernel(CommArgs a) {
   }
   __syncthreads();
 
-  // Stage 2 (PHB): local[my_half] + self->slot[0] -> Q8 uint32 -> self->slot[2] & opp->slot[1]
+  // Stage 2 (PHB): local[my_half] + self->slot[0] -> Q8 uint4 -> self->slot[2] & opp->slot[1]
   {
     const float4* src4 =
         reinterpret_cast<const float4*>(a.local + static_cast<std::size_t>(my_half) * half_elems);
-    const uint32_t* in_u32 = reinterpret_cast<const uint32_t*>(self_b);
+    const uint4* in_u4 = reinterpret_cast<const uint4*>(self_b);
     const __half* in_sc = reinterpret_cast<const __half*>(self_b + qs_bytes);
-    uint32_t* loc_u32 = reinterpret_cast<uint32_t*>(self_b + 2 * slot_bytes);
+    uint4* loc_u4 = reinterpret_cast<uint4*>(self_b + 2 * slot_bytes);
     __half* loc_sc = reinterpret_cast<__half*>(self_b + 2 * slot_bytes + qs_bytes);
-    uint32_t* opp_u32 = reinterpret_cast<uint32_t*>(opp_b + slot_bytes);
+    uint4* opp_u4 = reinterpret_cast<uint4*>(opp_b + slot_bytes);
     __half* opp_sc = reinterpret_cast<__half*>(opp_b + slot_bytes + qs_bytes);
-    for (int i = tid; i < nu32; i += stride) {
-      const int b = i >> 3;
-      const float4 a4 = src4[i];
-      const float4 b4 = unpack_q8x4(in_u32[i], __half2float(in_sc[b]));
-      const float4 s4 = make_float4(a4.x + b4.x, a4.y + b4.y, a4.z + b4.z, a4.w + b4.w);
-      const float amax =
-          sub8_max_f32(fmaxf(fmaxf(fabsf(s4.x), fabsf(s4.y)), fmaxf(fabsf(s4.z), fabsf(s4.w))));
+    for (int i = tid; i < nu16; i += stride) {
+      const int b = i >> 1;
+      const int f4i = i << 2;
+      const float sc = __half2float(in_sc[b]);
+      const uint4 pk_in = in_u4[i];
+      const float4 a0 = src4[f4i + 0], b0 = unpack_q8x4(pk_in.x, sc);
+      const float4 a1 = src4[f4i + 1], b1 = unpack_q8x4(pk_in.y, sc);
+      const float4 a2 = src4[f4i + 2], b2 = unpack_q8x4(pk_in.z, sc);
+      const float4 a3 = src4[f4i + 3], b3 = unpack_q8x4(pk_in.w, sc);
+      const float4 s0 = make_float4(a0.x + b0.x, a0.y + b0.y, a0.z + b0.z, a0.w + b0.w);
+      const float4 s1 = make_float4(a1.x + b1.x, a1.y + b1.y, a1.z + b1.z, a1.w + b1.w);
+      const float4 s2 = make_float4(a2.x + b2.x, a2.y + b2.y, a2.z + b2.z, a2.w + b2.w);
+      const float4 s3 = make_float4(a3.x + b3.x, a3.y + b3.y, a3.z + b3.z, a3.w + b3.w);
+      float amax = fmaxf(fmaxf(max_f4(s0), max_f4(s1)), fmaxf(max_f4(s2), max_f4(s3)));
+      amax = fmaxf(amax, __shfl_xor_sync(__activemask(), amax, 1));
       const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-      const uint32_t pk = pack_q8x4(s4, inv);
-      loc_u32[i] = pk;
-      opp_u32[i] = pk;
+      const uint4 pk = pack_q8x16(s0, s1, s2, s3, inv);
+      loc_u4[i] = pk;
+      opp_u4[i] = pk;
       if (sub == 0) {
         const __half sc_h = __float2half_rn(amax * (1.0f / 127.0f));
         loc_sc[b] = sc_h;
@@ -571,29 +585,43 @@ __global__ void pushreduce_q8_hier_kernel(CommArgs a) {
   }
   __syncthreads();
 
-  // Stage 3 (PIX): self->slot[2] + self->slot[1] -> local[my_half] & Q8 uint32 -> sib->slot[3]
+  // Stage 3 (PIX): self->slot[2] + self->slot[1] -> local[my_half] & Q8 uint4 -> sib->slot[3]
   {
     float4* dst4 =
         reinterpret_cast<float4*>(a.local + static_cast<std::size_t>(my_half) * half_elems);
-    const uint32_t* p_u32 = reinterpret_cast<const uint32_t*>(self_b + 2 * slot_bytes);
+    const uint4* p_u4 = reinterpret_cast<const uint4*>(self_b + 2 * slot_bytes);
     const __half* p_sc = reinterpret_cast<const __half*>(self_b + 2 * slot_bytes + qs_bytes);
-    const uint32_t* o_u32 = reinterpret_cast<const uint32_t*>(self_b + slot_bytes);
+    const uint4* o_u4 = reinterpret_cast<const uint4*>(self_b + slot_bytes);
     const __half* o_sc = reinterpret_cast<const __half*>(self_b + slot_bytes + qs_bytes);
-    uint32_t* sib_u32 = reinterpret_cast<uint32_t*>(sib_b + 3 * slot_bytes);
+    uint4* sib_u4 = reinterpret_cast<uint4*>(sib_b + 3 * slot_bytes);
     __half* sib_sc = reinterpret_cast<__half*>(sib_b + 3 * slot_bytes + qs_bytes);
-    for (int i = tid; i < nu32; i += stride) {
-      const int b = i >> 3;
-      const float4 a4 = unpack_q8x4(p_u32[i], __half2float(p_sc[b]));
-      const float4 b4 = unpack_q8x4(o_u32[i], __half2float(o_sc[b]));
-      const float4 s4 = make_float4(a4.x + b4.x, a4.y + b4.y, a4.z + b4.z, a4.w + b4.w);
-      const float amax =
-          sub8_max_f32(fmaxf(fmaxf(fabsf(s4.x), fabsf(s4.y)), fmaxf(fabsf(s4.z), fabsf(s4.w))));
+    for (int i = tid; i < nu16; i += stride) {
+      const int b = i >> 1;
+      const int f4i = i << 2;
+      const float scp = __half2float(p_sc[b]);
+      const float sco = __half2float(o_sc[b]);
+      const uint4 pkp = p_u4[i];
+      const uint4 pko = o_u4[i];
+      const float4 a0 = unpack_q8x4(pkp.x, scp), b0 = unpack_q8x4(pko.x, sco);
+      const float4 a1 = unpack_q8x4(pkp.y, scp), b1 = unpack_q8x4(pko.y, sco);
+      const float4 a2 = unpack_q8x4(pkp.z, scp), b2 = unpack_q8x4(pko.z, sco);
+      const float4 a3 = unpack_q8x4(pkp.w, scp), b3 = unpack_q8x4(pko.w, sco);
+      const float4 s0 = make_float4(a0.x + b0.x, a0.y + b0.y, a0.z + b0.z, a0.w + b0.w);
+      const float4 s1 = make_float4(a1.x + b1.x, a1.y + b1.y, a1.z + b1.z, a1.w + b1.w);
+      const float4 s2 = make_float4(a2.x + b2.x, a2.y + b2.y, a2.z + b2.z, a2.w + b2.w);
+      const float4 s3 = make_float4(a3.x + b3.x, a3.y + b3.y, a3.z + b3.z, a3.w + b3.w);
+      float amax = fmaxf(fmaxf(max_f4(s0), max_f4(s1)), fmaxf(max_f4(s2), max_f4(s3)));
+      amax = fmaxf(amax, __shfl_xor_sync(__activemask(), amax, 1));
       const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-      const uint32_t pk = pack_q8x4(s4, inv);
+      const uint4 pk = pack_q8x16(s0, s1, s2, s3, inv);
       const __half sc_h = __float2half_rn(amax * (1.0f / 127.0f));
-      sib_u32[i] = pk;
+      const float sc_f = __half2float(sc_h);
+      sib_u4[i] = pk;
       if (sub == 0) sib_sc[b] = sc_h;
-      dst4[i] = unpack_q8x4(pk, __half2float(sc_h));
+      dst4[f4i + 0] = unpack_q8x4(pk.x, sc_f);
+      dst4[f4i + 1] = unpack_q8x4(pk.y, sc_f);
+      dst4[f4i + 2] = unpack_q8x4(pk.z, sc_f);
+      dst4[f4i + 3] = unpack_q8x4(pk.w, sc_f);
     }
   }
   __threadfence_system();
@@ -610,14 +638,20 @@ __global__ void pushreduce_q8_hier_kernel(CommArgs a) {
   }
   __syncthreads();
 
-  // 解包 sib 终值 slot[3] -> local[sib_half]
+  // 解包 sib 终值 slot[3] -> local[sib_half]（LDG.E.128 uint4 读）
   {
     float4* dst4 =
         reinterpret_cast<float4*>(a.local + static_cast<std::size_t>(sib_half) * half_elems);
-    const uint32_t* in_u32 = reinterpret_cast<const uint32_t*>(self_b + 3 * slot_bytes);
+    const uint4* in_u4 = reinterpret_cast<const uint4*>(self_b + 3 * slot_bytes);
     const __half* in_sc = reinterpret_cast<const __half*>(self_b + 3 * slot_bytes + qs_bytes);
-    for (int i = tid; i < nu32; i += stride) {
-      dst4[i] = unpack_q8x4(in_u32[i], __half2float(in_sc[i >> 3]));
+    for (int i = tid; i < nu16; i += stride) {
+      const int f4i = i << 2;
+      const float sc = __half2float(in_sc[i >> 1]);
+      const uint4 pk = in_u4[i];
+      dst4[f4i + 0] = unpack_q8x4(pk.x, sc);
+      dst4[f4i + 1] = unpack_q8x4(pk.y, sc);
+      dst4[f4i + 2] = unpack_q8x4(pk.z, sc);
+      dst4[f4i + 3] = unpack_q8x4(pk.w, sc);
     }
   }
 }

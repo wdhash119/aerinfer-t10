@@ -1,10 +1,10 @@
-# aerinfer-t10 性能优化汇总（M11–M35）
+# aerinfer-t10 性能优化汇总（M11–M36）
 
-本文汇总 `aerinfer-t10` 在 **4× NVIDIA Tesla T10 16G（`sm_75` · PCIe Gen3 · 无 NVLink）** 上针对 **Qwen4-35B-A3B（UD-Q4_K_XL）** 的 M11–M35 完整性能优化历程、端到端实测结果、环境变量参考与剩余热点分析。逐阶段详细报告见 `docs/optimization/M11.md`–`M35.md`。
+本文汇总 `aerinfer-t10` 在 **4× NVIDIA Tesla T10 16G（`sm_75` · PCIe Gen3 · 无 NVLink）** 上针对 **Qwen4-35B-A3B（UD-Q4_K_XL）** 的 M11–M36 完整性能优化历程、端到端实测结果、环境变量参考与剩余热点分析。逐阶段详细报告见 `docs/optimization/M11.md`–`M36.md`。
 
 > 内部 C++ 命名空间 `pt10::`、CMake 内部库 `pt10_*`、单测 `pt10_test_*` 与环境变量 `PT10_*` 保持兼容不变；主程序可执行文件为 `aerinfer-serve` 与 `aerinfer-probe`。
 
-## 1. 阶段里程碑总览（M11–M35）
+## 1. 阶段里程碑总览（M11–M36）
 
 | 阶段 | 核心突破 | 关键实测收益（4× T10 TP4） | 详细报告 |
 |---|---|---|---|
@@ -23,17 +23,20 @@
 | **M33** | `pushreduce_f16_hier_kernel` 移除 3 处冗余 acquire 后 `__threadfence_system()` 并新增 `PT10_PREFILL_AR_BLOCKS` 扫描 | 证实 `blocks=8` 为 PCIe Gen3 甜点；32K 再降至 **`13.93 s`（2,358 tok/s）** | `M33.md` |
 | **M34** | `dequant_q8_0_vec4_kernel` 4 块/warp、`uint2`/`float4` 合并写出 | `Q8_0 → __half` **1.66×（-39.9%）**；16K **`6.59 s`（2,496 tok/s）**，32K **`13.85 s`（2,371 tok/s）** | `M34.md` |
 | **M35** | 结构级 Q8 层级 AllReduce（`PT10_PREFILL_AR_Q8=1`, 8 线程/块 128B 合并事务）+ `Q4_K`/`Q5_K`/`Q6_K` `__ldg`/scale 预加载 | Q8 模式下：8K 破 5s **`4.93 s`**，16K 破 2.6k **`6.29 s`（2,612 tok/s）**，32K **`13.30 s`（2,469 tok/s，vs M28 -26.7%）** | `M35.md` |
+| **M36** | `pushreduce_q8_hier_kernel` 升级 `uint4` 16B（`STG.E.128`/`LDG.E.128`，2 线程/块 + `__activemask()` 修复）+ FP16 vs Q8 多提示质量对照 | Q8 模式下：16K **`6.18 s`（2,660 tok/s，-114 ms）**，32K 破 13s **`13.00 s`（2,526 tok/s，-302 ms vs M35-v2 / -28.4% vs M28）**；数学/逻辑/长文本检索与 FP16 逐字一致 | `M36.md` |
 
-## 2. 最新端到端长上下文实测（M35）
+## 2. 最新端到端长上下文实测（M36）
 
 测试条件：`WS-DEVGUET`（4× Tesla T10 16G TP4），`Qwen4-35B-A3B-OpenUncensored.gguf-bundle`（UD-Q4_K_XL），`max_tokens=16`，`temperature=0.0`，全栈优化环境变量。
 
-| 场景 | Prompt Tokens | M34（FP16 AR）TTFT / TPS | M35（FP16 AR）TTFT / TPS | **M35（`AR_Q8=1`）TTFT / TPS** | 峰值显存（MiB） |
+| 场景 | Prompt Tokens | M34（FP16 AR）TTFT / TPS | M35-v2（Q8 `uint32`）TTFT / TPS | **M36（Q8 `uint4`）TTFT / TPS** | 峰值显存（MiB） |
 |---|---:|---:|---:|---:|---|
-| `exact8k` | `8,034` | `5,314.3 ms` / `1,511.8` | `5,170.1 ms` / `1,553.9` | **`4,931.0 ms` / `1,629.3`** | `[7925, 7925, 7925, 7925]` |
-| `exact16k` | `16,435` | `6,585.3 ms` / `2,495.7` | `6,597.8 ms` / `2,491.0` | **`6,293.4 ms` / `2,611.5`** | `[8005, 8005, 8005, 8005]` |
-| `exact32k_A` | `32,835` | `13,849.4 ms` / `2,370.9` | `13,906.0 ms` / `2,361.2` | **`13,318.4 ms` / `2,465.4`** | `[8071, 8485, 8485, 8485]` |
-| `exact32k_B` | `32,835` | `13,849.5 ms` / `2,370.8` | `13,862.9 ms` / `2,368.5` | **`13,299.7 ms` / `2,468.9`** | `[8137, 8551, 8485, 8551]` |
+| `exact8k` | `8,034` | `5,314.3 ms` / `1,511.8` | `4,931.0 ms` / `1,629.3` | `5,481.8 ms` / `1,465.6`\* | `[7925, 7925, 7925, 7925]` |
+| `exact16k` | `16,435` | `6,585.3 ms` / `2,495.7` | `6,293.4 ms` / `2,611.5` | **`6,179.5 ms` / `2,659.6`** | `[8005, 8005, 8005, 8005]` |
+| `exact32k_A` | `32,835` | `13,849.4 ms` / `2,370.9` | `13,318.4 ms` / `2,465.4` | **`13,027.1 ms` / `2,520.5`** | `[8071, 8557, 8533, 8533]` |
+| `exact32k_B` | `32,835` | `13,849.5 ms` / `2,370.8` | `13,299.7 ms` / `2,468.9` | **`12,998.0 ms` / `2,526.2`** | `[8137, 8599, 8575, 8551]` |
+
+\* M36 `exact8k` 为进程启动后首轮冷预热请求。
 
 ## 3. 环境变量参考
 
@@ -57,7 +60,7 @@
 | `PT10_MOE_FP16_DOWN` | `1` | MoE `down_exps` 是否使用 FP16 TC GEMM；设 `0` 可单独回退 FP32 |
 | `PT10_PREFILL_AR_FP16` | `0` | 设 `1` 启用 FP16-wire PCIe P2P AllReduce（传输量减半） |
 | `PT10_PREFILL_AR_HIER` | `1` | 设 `1` 启用拓扑感知 2 级层级（`PIX` + `PHB`）FP16 AllReduce |
-| `PT10_PREFILL_AR_Q8` | `0` | 可选实验开关：设 `1` 启用 8 线程/块 128B 合并 Q8 层级 AllReduce（较 FP16 再减 46.9% 传输量，有轻微舍入差异） |
+| `PT10_PREFILL_AR_Q8` | `0` | 可选实验开关：设 `1` 启用 2 线程/块 `uint4`（16B `STG.E.128`/`LDG.E.128`）Q8 层级 AllReduce（较 FP16 再减 46.9% 传输量，默认保持关闭） |
 | `PT10_PREFILL_AR_BLOCKS` | `8` | 层级 AllReduce CTA 数（`1..32`），实测 `8` 为 PCIe Gen3 最佳甜点 |
 | `PT10_PREFILL_FLASH_ATTN` | `0` | 设 `1` 启用 FullAttn FP16 Tensor Core FlashAttention 与 TC QSA 块选 |
 | `PT10_PREFILL_GDN_CHUNK` | `0` | 设 `1` 启用 GDN Chunkwise 并行扫描 |
