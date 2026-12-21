@@ -357,6 +357,36 @@ __device__ __forceinline__ __half to_dequant_out<__half>(float v) {
   return __float2half_rn(v);
 }
 
+// M40: Q8_0 -> __half 专用 vec8 反量化（4 线程/块，1 warp 并发处理 8 个 Q8_0 块，grid 再减半）。
+// 4× uint16_t (__ldg) 读取 8 个 int8，输出端按 uint4 (8× __half, STG.E.128 16B) 合并写出。
+__global__ void dequant_q8_0_vec8_f16_kernel(const BlockQ8_0* __restrict__ w, long long nblocks,
+                                             __half* __restrict__ out) {
+  const long long b = (long long)blockIdx.x * (kWarpsPerBlock * 8) + (threadIdx.x >> 2);
+  if (b >= nblocks) return;
+  const int sub = threadIdx.x & 3;  // 0..3，每线程处理 8 元素
+  const BlockQ8_0* blk = w + b;
+  const float d = pt10_half_to_float(ld_u16(&blk->d));
+  const int8_t* qs = blk->qs + sub * 8;
+  const uint16_t q01 = ld_u16(qs + 0);
+  const uint16_t q23 = ld_u16(qs + 2);
+  const uint16_t q45 = ld_u16(qs + 4);
+  const uint16_t q67 = ld_u16(qs + 6);
+  const __half2 h01 = __floats2half2_rn(PT10_FMUL(d, (float)(int8_t)(q01 & 0xFFu)),
+                                        PT10_FMUL(d, (float)(int8_t)(q01 >> 8)));
+  const __half2 h23 = __floats2half2_rn(PT10_FMUL(d, (float)(int8_t)(q23 & 0xFFu)),
+                                        PT10_FMUL(d, (float)(int8_t)(q23 >> 8)));
+  const __half2 h45 = __floats2half2_rn(PT10_FMUL(d, (float)(int8_t)(q45 & 0xFFu)),
+                                        PT10_FMUL(d, (float)(int8_t)(q45 >> 8)));
+  const __half2 h67 = __floats2half2_rn(PT10_FMUL(d, (float)(int8_t)(q67 & 0xFFu)),
+                                        PT10_FMUL(d, (float)(int8_t)(q67 >> 8)));
+  uint4 u;
+  u.x = *reinterpret_cast<const uint32_t*>(&h01);
+  u.y = *reinterpret_cast<const uint32_t*>(&h23);
+  u.z = *reinterpret_cast<const uint32_t*>(&h45);
+  u.w = *reinterpret_cast<const uint32_t*>(&h67);
+  *reinterpret_cast<uint4*>(out + b * 32 + sub * 8) = u;
+}
+
 // M34: Q8_0 专用向量化反量化（8 线程/块，1 warp 并发处理 4 个 Q8_0 块）。
 // sizeof(BlockQ8_0) == 34，故 blk->qs 仅保证 2 字节对齐；用 2× uint16_t (__ldg) 读取 4 个 int8，
 // 输出端按 uint2 (4× __half, 8B) / float4 (4× float, 16B) 合并写出，grid 规模缩减 4×。
@@ -487,6 +517,154 @@ __global__ void dequant_warp_kernel(const void* __restrict__ w, long long nblock
   }
 }
 
+// M40-v2: Q4_K / Q5_K -> __half 专用 vec4 反量化（1 warp/block，ZERO loop，uint32 读 + uint2 写）。
+__device__ __forceinline__ uint2 pack_f4_to_u2(float v0, float v1, float v2, float v3) {
+  const __half2 h01 = __floats2half2_rn(v0, v1);
+  const __half2 h23 = __floats2half2_rn(v2, v3);
+  uint2 u;
+  u.x = *reinterpret_cast<const uint32_t*>(&h01);
+  u.y = *reinterpret_cast<const uint32_t*>(&h23);
+  return u;
+}
+
+__device__ __forceinline__ void q4k_load_scale_min_pair_ldg(const uint8_t* __restrict__ s,
+                                                              int g, float d, float mn, float& d1,
+                                                              float& m1, float& d2, float& m2) {
+  const int j0 = g * 2;
+  uint32_t sc0, m0, sc1, m1i;
+  if (g < 2) {
+    sc0 = __ldg(&s[j0]) & 63u;
+    m0 = __ldg(&s[j0 + 4]) & 63u;
+    sc1 = __ldg(&s[j0 + 1]) & 63u;
+    m1i = __ldg(&s[j0 + 5]) & 63u;
+  } else {
+    const uint32_t hi0 = __ldg(&s[j0 + 4]);
+    const uint32_t lo0 = __ldg(&s[j0 - 4]);
+    const uint32_t mid0 = __ldg(&s[j0]);
+    sc0 = (hi0 & 0x0Fu) | ((lo0 >> 6) << 4);
+    m0 = (hi0 >> 4) | ((mid0 >> 6) << 4);
+    const uint32_t hi1 = __ldg(&s[j0 + 5]);
+    const uint32_t lo1 = __ldg(&s[j0 - 3]);
+    const uint32_t mid1 = __ldg(&s[j0 + 1]);
+    sc1 = (hi1 & 0x0Fu) | ((lo1 >> 6) << 4);
+    m1i = (hi1 >> 4) | ((mid1 >> 6) << 4);
+  }
+  d1 = PT10_FMUL(d, (float)sc0);
+  m1 = PT10_FMUL(mn, (float)m0);
+  d2 = PT10_FMUL(d, (float)sc1);
+  m2 = PT10_FMUL(mn, (float)m1i);
+}
+
+__global__ void dequant_q4k_f16_vec4_kernel(const BlockQ4_K* __restrict__ w, long long nblocks,
+                                            __half* __restrict__ out) {
+  const long long b = (long long)blockIdx.x * kWarpsPerBlock + (threadIdx.x >> 5);
+  if (b >= nblocks) return;
+  const int l = threadIdx.x & 31;
+  const int g = l >> 3;        // 0..3
+  const int idx = (l & 7) * 4; // 0,4,...,28
+  const BlockQ4_K* blk = w + b;
+  const float d = pt10_half_to_float(ld_u16(&blk->d));
+  const float mn = pt10_half_to_float(ld_u16(&blk->dmin));
+  float d1, m1, d2, m2;
+  q4k_load_scale_min_pair_ldg(blk->scales, g, d, mn, d1, m1, d2, m2);
+
+  const uint32_t q4 = __ldg(reinterpret_cast<const uint32_t*>(blk->qs + g * 32 + idx));
+  const uint32_t b0 = (q4 >> 0) & 0xFFu;
+  const uint32_t b1 = (q4 >> 8) & 0xFFu;
+  const uint32_t b2 = (q4 >> 16) & 0xFFu;
+  const uint32_t b3 = (q4 >> 24) & 0xFFu;
+
+  __half* dst = out + b * 256 + g * 64 + idx;
+  *reinterpret_cast<uint2*>(dst) = pack_f4_to_u2(
+      PT10_FSUB(PT10_FMUL(d1, (float)(int)(b0 & 0x0Fu)), m1),
+      PT10_FSUB(PT10_FMUL(d1, (float)(int)(b1 & 0x0Fu)), m1),
+      PT10_FSUB(PT10_FMUL(d1, (float)(int)(b2 & 0x0Fu)), m1),
+      PT10_FSUB(PT10_FMUL(d1, (float)(int)(b3 & 0x0Fu)), m1));
+  *reinterpret_cast<uint2*>(dst + 32) = pack_f4_to_u2(
+      PT10_FSUB(PT10_FMUL(d2, (float)(int)(b0 >> 4)), m2),
+      PT10_FSUB(PT10_FMUL(d2, (float)(int)(b1 >> 4)), m2),
+      PT10_FSUB(PT10_FMUL(d2, (float)(int)(b2 >> 4)), m2),
+      PT10_FSUB(PT10_FMUL(d2, (float)(int)(b3 >> 4)), m2));
+}
+
+__global__ void dequant_q5k_f16_vec4_kernel(const BlockQ5_K* __restrict__ w, long long nblocks,
+                                            __half* __restrict__ out) {
+  const long long b = (long long)blockIdx.x * kWarpsPerBlock + (threadIdx.x >> 5);
+  if (b >= nblocks) return;
+  const int l = threadIdx.x & 31;
+  const int g = l >> 3;        // 0..3
+  const int idx = (l & 7) * 4; // 0,4,...,28
+  const BlockQ5_K* blk = w + b;
+  const float d = pt10_half_to_float(ld_u16(&blk->d));
+  const float mn = pt10_half_to_float(ld_u16(&blk->dmin));
+  float d1, m1, d2, m2;
+  q4k_load_scale_min_pair_ldg(blk->scales, g, d, mn, d1, m1, d2, m2);
+
+  const uint32_t q4 = __ldg(reinterpret_cast<const uint32_t*>(blk->qs + g * 32 + idx));
+  const uint32_t qh4 = __ldg(reinterpret_cast<const uint32_t*>(blk->qh + idx));
+  const uint32_t u1 = 1u << (g * 2);
+  const uint32_t u2 = 2u << (g * 2);
+
+  const uint32_t b0 = (q4 >> 0) & 0xFFu, h0 = (qh4 >> 0) & 0xFFu;
+  const uint32_t b1 = (q4 >> 8) & 0xFFu, h1 = (qh4 >> 8) & 0xFFu;
+  const uint32_t b2 = (q4 >> 16) & 0xFFu, h2 = (qh4 >> 16) & 0xFFu;
+  const uint32_t b3 = (q4 >> 24) & 0xFFu, h3 = (qh4 >> 24) & 0xFFu;
+
+  __half* dst = out + b * 256 + g * 64 + idx;
+  *reinterpret_cast<uint2*>(dst) = pack_f4_to_u2(
+      PT10_FSUB(PT10_FMUL(d1, (float)((int)(b0 & 0x0Fu) + ((h0 & u1) ? 16 : 0))), m1),
+      PT10_FSUB(PT10_FMUL(d1, (float)((int)(b1 & 0x0Fu) + ((h1 & u1) ? 16 : 0))), m1),
+      PT10_FSUB(PT10_FMUL(d1, (float)((int)(b2 & 0x0Fu) + ((h2 & u1) ? 16 : 0))), m1),
+      PT10_FSUB(PT10_FMUL(d1, (float)((int)(b3 & 0x0Fu) + ((h3 & u1) ? 16 : 0))), m1));
+  *reinterpret_cast<uint2*>(dst + 32) = pack_f4_to_u2(
+      PT10_FSUB(PT10_FMUL(d2, (float)((int)(b0 >> 4) + ((h0 & u2) ? 16 : 0))), m2),
+      PT10_FSUB(PT10_FMUL(d2, (float)((int)(b1 >> 4) + ((h1 & u2) ? 16 : 0))), m2),
+      PT10_FSUB(PT10_FMUL(d2, (float)((int)(b2 >> 4) + ((h2 & u2) ? 16 : 0))), m2),
+      PT10_FSUB(PT10_FMUL(d2, (float)((int)(b3 >> 4) + ((h3 & u2) ? 16 : 0))), m2));
+}
+
+__global__ void dequant_q6k_f16_vec2_kernel(const BlockQ6_K* __restrict__ w, long long nblocks,
+                                            __half* __restrict__ out) {
+  const long long b = (long long)blockIdx.x * kWarpsPerBlock + (threadIdx.x >> 5);
+  if (b >= nblocks) return;
+  const int l = threadIdx.x & 31;
+  const int h = l >> 4;        // 0..1
+  const int idx = (l & 15) * 2; // 0,2,...,30
+  const int is = idx >> 4;     // 0 or 1 (same for idx and idx+1)
+  const BlockQ6_K* blk = w + b;
+  const float d = pt10_half_to_float(ld_u16(&blk->d));
+  const uint8_t* ql = blk->ql + h * 64;
+  const uint8_t* qh = blk->qh + h * 32;
+  const int8_t* sc = blk->scales + h * 8;
+  const float d0 = PT10_FMUL(d, (float)__ldg(&sc[is + 0]));
+  const float d2 = PT10_FMUL(d, (float)__ldg(&sc[is + 2]));
+  const float d4 = PT10_FMUL(d, (float)__ldg(&sc[is + 4]));
+  const float d6 = PT10_FMUL(d, (float)__ldg(&sc[is + 6]));
+
+  const uint16_t ql0_p = ld_u16(ql + idx);
+  const uint16_t ql32_p = ld_u16(ql + idx + 32);
+  const uint16_t qh_p = ld_u16(qh + idx);
+
+  const uint32_t ql0_a = ql0_p & 0xFFu, ql0_b = ql0_p >> 8;
+  const uint32_t ql32_a = ql32_p & 0xFFu, ql32_b = ql32_p >> 8;
+  const uint32_t qh_a = qh_p & 0xFFu, qh_b = qh_p >> 8;
+
+  const int q1a = (int)((ql0_a & 0x0Fu) | (((qh_a >> 0) & 3u) << 4)) - 32;
+  const int q1b = (int)((ql0_b & 0x0Fu) | (((qh_b >> 0) & 3u) << 4)) - 32;
+  const int q2a = (int)((ql32_a & 0x0Fu) | (((qh_a >> 2) & 3u) << 4)) - 32;
+  const int q2b = (int)((ql32_b & 0x0Fu) | (((qh_b >> 2) & 3u) << 4)) - 32;
+  const int q3a = (int)((ql0_a >> 4) | (((qh_a >> 4) & 3u) << 4)) - 32;
+  const int q3b = (int)((ql0_b >> 4) | (((qh_b >> 4) & 3u) << 4)) - 32;
+  const int q4a = (int)((ql32_a >> 4) | (((qh_a >> 6) & 3u) << 4)) - 32;
+  const int q4b = (int)((ql32_b >> 4) | (((qh_b >> 6) & 3u) << 4)) - 32;
+
+  __half2* o = reinterpret_cast<__half2*>(out + b * 256 + h * 128 + idx);
+  o[0] = __floats2half2_rn(PT10_FMUL(d0, (float)q1a), PT10_FMUL(d0, (float)q1b));
+  o[16] = __floats2half2_rn(PT10_FMUL(d2, (float)q2a), PT10_FMUL(d2, (float)q2b));
+  o[32] = __floats2half2_rn(PT10_FMUL(d4, (float)q3a), PT10_FMUL(d4, (float)q3b));
+  o[48] = __floats2half2_rn(PT10_FMUL(d6, (float)q4a), PT10_FMUL(d6, (float)q4b));
+}
+
 bool supported_dtype(DType dt) {
   return dt == DType::Q8_0 || dt == DType::Q4_0 || dt == DType::Q4_K || dt == DType::Q5_K ||
          dt == DType::Q6_K || dt == DType::IQ4_NL;
@@ -509,6 +687,14 @@ void launch_dequant_row(const void* w, DType dtype, std::int64_t n, OutT* out, v
   const int grid = (int)((nblocks + kWarpsPerBlock - 1) / kWarpsPerBlock);
   switch (dtype) {
     case DType::Q8_0: {
+      if constexpr (sizeof(OutT) == 2) {
+        if ((reinterpret_cast<std::uintptr_t>(out) & 15u) == 0u) {
+          const long long q8_grid = (nblocks + kWarpsPerBlock * 8 - 1) / (kWarpsPerBlock * 8);
+          dequant_q8_0_vec8_f16_kernel<<<(int)q8_grid, kThreads, 0, s>>>(
+              reinterpret_cast<const BlockQ8_0*>(w), nblocks, reinterpret_cast<__half*>(out));
+          break;
+        }
+      }
       const long long q8_grid = (nblocks + kWarpsPerBlock * 4 - 1) / (kWarpsPerBlock * 4);
       dequant_q8_0_vec4_kernel<OutT><<<(int)q8_grid, kThreads, 0, s>>>(
           reinterpret_cast<const BlockQ8_0*>(w), nblocks, out);
@@ -518,12 +704,35 @@ void launch_dequant_row(const void* w, DType dtype, std::int64_t n, OutT* out, v
       dequant_warp_kernel<DType::Q4_0, OutT><<<grid, kThreads, 0, s>>>(w, nblocks, out);
       break;
     case DType::Q4_K:
+      if constexpr (sizeof(OutT) == 2) {
+        if ((reinterpret_cast<std::uintptr_t>(w) & 3u) == 0u &&
+            (reinterpret_cast<std::uintptr_t>(out) & 7u) == 0u) {
+          dequant_q4k_f16_vec4_kernel<<<grid, kThreads, 0, s>>>(
+              reinterpret_cast<const BlockQ4_K*>(w), nblocks, reinterpret_cast<__half*>(out));
+          break;
+        }
+      }
       dequant_warp_kernel<DType::Q4_K, OutT><<<grid, kThreads, 0, s>>>(w, nblocks, out);
       break;
     case DType::Q5_K:
+      if constexpr (sizeof(OutT) == 2) {
+        if ((reinterpret_cast<std::uintptr_t>(w) & 3u) == 0u &&
+            (reinterpret_cast<std::uintptr_t>(out) & 7u) == 0u) {
+          dequant_q5k_f16_vec4_kernel<<<grid, kThreads, 0, s>>>(
+              reinterpret_cast<const BlockQ5_K*>(w), nblocks, reinterpret_cast<__half*>(out));
+          break;
+        }
+      }
       dequant_warp_kernel<DType::Q5_K, OutT><<<grid, kThreads, 0, s>>>(w, nblocks, out);
       break;
     case DType::Q6_K:
+      if constexpr (sizeof(OutT) == 2) {
+        if ((reinterpret_cast<std::uintptr_t>(out) & 3u) == 0u) {
+          dequant_q6k_f16_vec2_kernel<<<grid, kThreads, 0, s>>>(
+              reinterpret_cast<const BlockQ6_K*>(w), nblocks, reinterpret_cast<__half*>(out));
+          break;
+        }
+      }
       dequant_warp_kernel<DType::Q6_K, OutT><<<grid, kThreads, 0, s>>>(w, nblocks, out);
       break;
     case DType::IQ4_NL:

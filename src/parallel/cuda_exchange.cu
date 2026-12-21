@@ -585,10 +585,10 @@ __global__ void pushreduce_q8_hier_kernel(CommArgs a) {
   }
   __syncthreads();
 
-  // Stage 3 (PIX): self->slot[2] + self->slot[1] -> local[my_half] & Q8 uint4 -> sib->slot[3]
+  // Stage 3 (PIX): self->slot[2] + self->slot[1] -> Q8 uint4 -> sib->slot[3]
+  // M40: 先发 sib_u4 + fence + notify sib（移出本地 dst4 写出延迟），
+  // 再在等待 sib result_ready 期间从 L2 写出 local[my_half]（重叠通信与本地写）。
   {
-    float4* dst4 =
-        reinterpret_cast<float4*>(a.local + static_cast<std::size_t>(my_half) * half_elems);
     const uint4* p_u4 = reinterpret_cast<const uint4*>(self_b + 2 * slot_bytes);
     const __half* p_sc = reinterpret_cast<const __half*>(self_b + 2 * slot_bytes + qs_bytes);
     const uint4* o_u4 = reinterpret_cast<const uint4*>(self_b + slot_bytes);
@@ -597,7 +597,6 @@ __global__ void pushreduce_q8_hier_kernel(CommArgs a) {
     __half* sib_sc = reinterpret_cast<__half*>(sib_b + 3 * slot_bytes + qs_bytes);
     for (int i = tid; i < nu16; i += stride) {
       const int b = i >> 1;
-      const int f4i = i << 2;
       const float scp = __half2float(p_sc[b]);
       const float sco = __half2float(o_sc[b]);
       const uint4 pkp = p_u4[i];
@@ -614,14 +613,8 @@ __global__ void pushreduce_q8_hier_kernel(CommArgs a) {
       amax = fmaxf(amax, __shfl_xor_sync(__activemask(), amax, 1));
       const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
       const uint4 pk = pack_q8x16(s0, s1, s2, s3, inv);
-      const __half sc_h = __float2half_rn(amax * (1.0f / 127.0f));
-      const float sc_f = __half2float(sc_h);
       sib_u4[i] = pk;
-      if (sub == 0) sib_sc[b] = sc_h;
-      dst4[f4i + 0] = unpack_q8x4(pk.x, sc_f);
-      dst4[f4i + 1] = unpack_q8x4(pk.y, sc_f);
-      dst4[f4i + 2] = unpack_q8x4(pk.z, sc_f);
-      dst4[f4i + 3] = unpack_q8x4(pk.w, sc_f);
+      if (sub == 0) sib_sc[b] = __float2half_rn(amax * (1.0f / 127.0f));
     }
   }
   __threadfence_system();
@@ -632,6 +625,31 @@ __global__ void pushreduce_q8_hier_kernel(CommArgs a) {
     self_flags->dev_seq[0] = ar_seq;
     self_flags->dev_seq[1] = t3;
     self_flags->dev_seq[2] = t2;
+  }
+  // M40: 与 sib 的 PCIe result_ready 同步重叠，将终值写回 local[my_half]
+  {
+    float4* dst4 =
+        reinterpret_cast<float4*>(a.local + static_cast<std::size_t>(my_half) * half_elems);
+    const uint4* p_u4 = reinterpret_cast<const uint4*>(self_b + 2 * slot_bytes);
+    const __half* p_sc = reinterpret_cast<const __half*>(self_b + 2 * slot_bytes + qs_bytes);
+    const uint4* o_u4 = reinterpret_cast<const uint4*>(self_b + slot_bytes);
+    const __half* o_sc = reinterpret_cast<const __half*>(self_b + slot_bytes + qs_bytes);
+    for (int i = tid; i < nu16; i += stride) {
+      const int b = i >> 1;
+      const int f4i = i << 2;
+      const float scp = __half2float(p_sc[b]);
+      const float sco = __half2float(o_sc[b]);
+      const uint4 pkp = p_u4[i];
+      const uint4 pko = o_u4[i];
+      const float4 a0 = unpack_q8x4(pkp.x, scp), b0 = unpack_q8x4(pko.x, sco);
+      const float4 a1 = unpack_q8x4(pkp.y, scp), b1 = unpack_q8x4(pko.y, sco);
+      const float4 a2 = unpack_q8x4(pkp.z, scp), b2 = unpack_q8x4(pko.z, sco);
+      const float4 a3 = unpack_q8x4(pkp.w, scp), b3 = unpack_q8x4(pko.w, sco);
+      dst4[f4i + 0] = make_float4(a0.x + b0.x, a0.y + b0.y, a0.z + b0.z, a0.w + b0.w);
+      dst4[f4i + 1] = make_float4(a1.x + b1.x, a1.y + b1.y, a1.z + b1.z, a1.w + b1.w);
+      dst4[f4i + 2] = make_float4(a2.x + b2.x, a2.y + b2.y, a2.z + b2.z, a2.w + b2.w);
+      dst4[f4i + 3] = make_float4(a3.x + b3.x, a3.y + b3.y, a3.z + b3.z, a3.w + b3.w);
+    }
   }
   if (threadIdx.x == 0) {
     while (ld_acquire_sys(&self_flags->result_ready[sib]) < ar_seq) poll_pause();

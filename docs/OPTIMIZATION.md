@@ -1,10 +1,10 @@
-# aerinfer-t10 性能优化汇总（M11–M39）
+# aerinfer-t10 性能优化汇总（M11–M40）
 
-本文汇总 `aerinfer-t10` 在 **4× NVIDIA Tesla T10 16G（`sm_75` · PCIe Gen3 · 无 NVLink）** 上针对 **Qwen4-35B-A3B（UD-Q4_K_XL）** 的 M11–M39 完整性能优化历程、端到端实测结果、环境变量参考与剩余热点分析。逐阶段详细报告见 `docs/optimization/M11.md`–`M39.md`。
+本文汇总 `aerinfer-t10` 在 **4× NVIDIA Tesla T10 16G（`sm_75` · PCIe Gen3 · 无 NVLink）** 上针对 **Qwen4-35B-A3B（UD-Q4_K_XL）** 的 M11–M40 完整性能优化历程、端到端实测结果、环境变量参考与剩余热点分析。逐阶段详细报告见 `docs/optimization/M11.md`–`M40.md`。
 
 > 内部 C++ 命名空间 `pt10::`、CMake 内部库 `pt10_*`、单测 `pt10_test_*` 与环境变量 `PT10_*` 保持兼容不变；主程序可执行文件为 `aerinfer-serve` 与 `aerinfer-probe`。
 
-## 1. 阶段里程碑总览（M11–M39）
+## 1. 阶段里程碑总览（M11–M40）
 
 | 阶段 | 核心突破 | 关键实测收益（4× T10 TP4） | 详细报告 |
 |---|---|---|---|
@@ -27,6 +27,7 @@
 | **M37** | HC 三算子微优化 + `hc_up` 直接输出 `CUDA_R_16F` 复用 `gate_raw`（DRAM 流量减半 `128 → 64 MiB/chunk`） | Q8 模式下：8K **`4.83 s`（1,665 tok/s）**，16K 破 2.7k **`6.04 s`（2,720 tok/s，-137 ms）**，32K **`12.73 s`（2,579 tok/s，-264 ms vs M36 / -29.8% vs M28）** | `M37.md` |
 | **M38** | 纯 FP16 `xn` 快路径（`hc_xn_batch_f16_only_vec4` + `hc_gate_mixed_epilogue_f16_xn16_vec4`），零额外显存 | 8K **`4.69 s`（1,712 tok/s）**，16K 破 6s/2.8k **`5.82 s`（2,822 tok/s，-219 ms）**，32K **`12.31 s`（2,668 tok/s，-426 ms vs M37 / -32.2% vs M28）** | `M38.md` |
 | **M39** | A+B+C 三向协同：`f32_to_f16_vec8`、`full_attn_flash_tc` 位移快路径、`gdn_chunk_wy` `float4` 合并加载与 `sh_beta_expg` 消除 4,064 次 `expf` | 16K **`5.79 s`（2,836 tok/s，-29 ms）**，32K 破 2.7k **`12.16 s`（2,700 tok/s，-148 ms vs M38 / -33.0% vs M28）** | `M39.md` |
+| **M40** | `dequant_q8_0_vec8_f16`（4 线程/块、`uint4` 16B）、`Q4_K`/`Q5_K`/`Q6_K` 无栈帧向量化（`q4k_load_scale_min_pair_ldg` 消除 16B stack frame）、`pushreduce_q8_hier_kernel` Stage-3 写回重叠 | 16K 新纪录 **`5.79 s`（2,840 tok/s，-8.3 ms）**，32K **`12.16–12.19 s`（~2,700 tok/s，-33.0% vs M28）**；5-prompt 质量与 3/3 ctest 全通过 | `M40.md` |
 
 ## 2. 最新端到端长上下文实测（M39）
 
