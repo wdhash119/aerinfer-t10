@@ -1504,6 +1504,14 @@ class ReferenceEngine final : public Engine {
       const long v = std::strtol(e, nullptr, 10);
       return v >= 32 ? static_cast<std::uint32_t>(v) : 0u;
     }();
+    const std::uint32_t decode_rounds_per_prefill = []() -> std::uint32_t {
+      const char* e = std::getenv("PT10_CB_DECODE_ROUNDS_PER_PREFILL");
+      // 对齐 ninfer-t10 balanced 档位默认 8：存在活跃解码槽时每 8 轮解码推进 1 个 prefill chunk。
+      if (e == nullptr || e[0] == '\0') return 8u;
+      const long v = std::strtol(e, nullptr, 10);
+      return v >= 1 ? static_cast<std::uint32_t>(v) : 1u;
+    }();
+    std::uint32_t decode_rounds_since_prefill = 0;
     const bool prefix_cache_on = []() {
       const char* e = std::getenv("PT10_PREFIX_CACHE");
       return e != nullptr && e[0] == '1' && e[1] == '\0';
@@ -1535,15 +1543,17 @@ class ReferenceEngine final : public Engine {
     active.reserve(max_slots);
 
     for (;;) {
-      std::uint64_t n_pref = 0, n_dec = 0;
+      std::uint64_t n_pref = 0, n_dec = 0, n_mtp = 0;
       for (const auto& item : active) {
         if (item.prefilling) ++n_pref;
         else ++n_dec;
+        if (item.use_mtp) ++n_mtp;
       }
       {
         auto& ts = pt10::telemetry::runtime_stats();
         ts.active_prefill.store(n_pref, std::memory_order_relaxed);
         ts.active_decode.store(n_dec, std::memory_order_relaxed);
+        ts.active_mtp.store(n_mtp, std::memory_order_relaxed);
         std::lock_guard<std::mutex> qlk(cb_mu_);
         ts.queue_depth.store(cb_queue_.size(), std::memory_order_relaxed);
       }
@@ -1990,9 +2000,20 @@ class ReferenceEngine final : public Engine {
         }
       }
 
-      // 3. M22-2 Chunked Prefill 推进：每轮解码后推进至多 1 个预填中槽位的下一块，
-      // 保证活跃解码槽与长提示预填交错执行，不阻塞流式首包/帧间隔。
-      if (prefill_chunk > 0) {
+      // 3. M22-2 Chunked Prefill 推进：存在活跃解码槽时每 decode_rounds_per_prefill 轮推进 1 块，
+      // 避免长提示预填把活跃解码流饿死（对齐 ninfer-t10 --decode-rounds-per-prefill）。
+      bool has_active_decode = false;
+      bool has_active_prefill = false;
+      for (const auto& item : active) {
+        if (item.prefilling) has_active_prefill = true;
+        else has_active_decode = true;
+      }
+      if (has_active_decode) ++decode_rounds_since_prefill;
+      const bool allow_prefill_step =
+          prefill_chunk > 0 && has_active_prefill &&
+          (!has_active_decode || decode_rounds_since_prefill >= decode_rounds_per_prefill);
+      if (allow_prefill_step) {
+        decode_rounds_since_prefill = 0;
         for (std::size_t i = 0; i < active.size(); ++i) {
           auto& a = active[i];
           if (!a.prefilling) continue;
@@ -2020,6 +2041,8 @@ class ReferenceEngine final : public Engine {
               const std::uint32_t init_k =
                   a.max_new > 1 ? std::min<std::uint32_t>(a.mtp_k, a.max_new - 1) : 0u;
               backend_->mtp_prefill(chunk, init_k, &first_tok, &a.drafts);
+              pt10::telemetry::runtime_stats().prefill_tokens_total.fetch_add(
+                  chunk.size(), std::memory_order_relaxed);
               a.pos = backend_->position();
               a.prefill_done = end;
               a.prefilling = false;
@@ -2038,6 +2061,8 @@ class ReferenceEngine final : public Engine {
               }
             } else {
               backend_->step(chunk, a.pos, nullptr, &a.logits);
+              pt10::telemetry::runtime_stats().prefill_tokens_total.fetch_add(
+                  chunk.size(), std::memory_order_relaxed);
               a.pos = backend_->position();
               a.prefill_done = end;
               if (is_last) {

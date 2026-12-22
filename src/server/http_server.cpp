@@ -2303,6 +2303,7 @@ void HttpServer::start(bool block) {
 
         const std::uint64_t ap = ts.active_prefill.load(std::memory_order_relaxed);
         const std::uint64_t ad = ts.active_decode.load(std::memory_order_relaxed);
+        const std::uint64_t am = ts.active_mtp.load(std::memory_order_relaxed);
         const std::uint64_t aq = ts.queue_depth.load(std::memory_order_relaxed);
         const std::uint64_t p_tot = ts.prompt_tokens_total.load(std::memory_order_relaxed);
         const std::uint64_t p_hit = ts.prefix_hit_tokens_total.load(std::memory_order_relaxed);
@@ -2317,13 +2318,14 @@ void HttpServer::start(bool block) {
         const double tok_step = m_rnd > 0 ? (static_cast<double>(m_rnd + m_acc) / static_cast<double>(m_rnd)) : 0.0;
 
         std::fprintf(stderr,
-                     "[stats] req=%llu active(p=%llu d=%llu q=%llu) | "
+                     "[stats] req=%llu active(p=%llu d=%llu mtp=%llu q=%llu) | "
                      "prefill=%.1f tok/s | decode=%.1f tok/s | "
                      "pfx_hit=%.1f%% (%llu/%llu tok, %llu/%llu req) | "
                      "draft_acc=%.1f%% (%llu/%llu, %.2f tok/step) | "
                      "err=%llu cancel=%llu\n",
                      (unsigned long long)im2.requests.load(std::memory_order_relaxed),
-                     (unsigned long long)ap, (unsigned long long)ad, (unsigned long long)aq,
+                     (unsigned long long)ap, (unsigned long long)ad,
+                     (unsigned long long)am, (unsigned long long)aq,
                      pf_tps, dc_tps, hit_pct,
                      (unsigned long long)p_hit, (unsigned long long)p_tot,
                      (unsigned long long)pf_ht, (unsigned long long)pf_lk,

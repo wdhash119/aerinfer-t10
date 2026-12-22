@@ -11,6 +11,7 @@ struct RuntimeStats {
   // 瞬时状态
   std::atomic<std::uint64_t> active_prefill{0};
   std::atomic<std::uint64_t> active_decode{0};
+  std::atomic<std::uint64_t> active_mtp{0};
   std::atomic<std::uint64_t> queue_depth{0};
 
   // 累计吞吐
