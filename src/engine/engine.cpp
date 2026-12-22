@@ -1518,9 +1518,9 @@ class ReferenceEngine final : public Engine {
     }() && backend_->supports_prefix_cache();
     const std::uint32_t prefix_block = []() -> std::uint32_t {
       const char* e = std::getenv("PT10_PREFIX_BLOCK");
-      if (e == nullptr || e[0] == '\0') return 256u;
+      if (e == nullptr || e[0] == '\0') return 16u;
       const long v = std::strtol(e, nullptr, 10);
-      return v >= 64 ? static_cast<std::uint32_t>(v) : 256u;
+      return v >= 16 ? static_cast<std::uint32_t>(v) : 16u;
     }();
     struct PrefixMeta {
       bool valid = false;
@@ -1706,6 +1706,8 @@ class ReferenceEngine final : public Engine {
               std::vector<int> pfx_chunk(prompt.begin() + prefix_hit_len,
                                          prompt.begin() + aligned_cache_len);
               backend_->step(pfx_chunk, prefix_hit_len, nullptr, &a.logits);
+              pt10::telemetry::runtime_stats().prefill_tokens_total.fetch_add(
+                  pfx_chunk.size(), std::memory_order_relaxed);
               a.pos = backend_->position();
               // 选 LRU 槽保存 Exact Block-Aligned Prefix（KV + indexer + GDN + PLE）
               std::size_t victim = 0;
@@ -1856,7 +1858,7 @@ class ReferenceEngine final : public Engine {
       // 合并为单次 M = B * (1 + K) 共享权重验证前向 + 逐槽独立回滚与 blk.40 Graph 草稿。
       const bool want_batch_mtp = []() {
         const char* e = std::getenv("PT10_CB_BATCH_MTP");
-        return e != nullptr && e[0] == '1' && e[1] == '\0';
+        return !(e != nullptr && e[0] == '0' && e[1] == '\0');
       }();
       std::vector<bool> mtp_batched(active.size(), false);
       if (want_batch_mtp && backend_->supports_mtp() && backend_->supports_decode_batch()) {

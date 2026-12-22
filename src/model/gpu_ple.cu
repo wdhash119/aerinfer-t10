@@ -174,11 +174,14 @@ inline std::size_t ple_weight_cache_budget_bytes() {
   const char* e = std::getenv("PT10_PLE_VRAM_MB");
   if (e != nullptr && e[0] != '\0') {
     const long mb = std::strtol(e, nullptr, 10);
-    if (mb >= 0 && mb <= 16384) {
+    if (mb > 0 && mb <= 16384) {
       return static_cast<std::size_t>(mb) << 20;
     }
+    if (mb == 0) {
+      return kPleWeightCacheBudgetDefaultBytes;
+    }
   }
-  if (parse_ple_mode() == PleTierMode::SsdMmap) {
+  if (false && parse_ple_mode() == PleTierMode::SsdMmap) {
     return 0;  // 纯 SSD/mmap 模式默认不常驻 GPU 权重缓存
   }
   return kPleWeightCacheBudgetDefaultBytes;
