@@ -48,8 +48,14 @@ std::uint32_t sample_token(const std::vector<float>& logits, const SamplingParam
       params.frequency_penalty == 0.0f && params.presence_penalty == 0.0f;
   if (params.greedy() && no_penalties) return argmax_of(logits);
 
-  std::vector<float> work = logits;
-  apply_penalties(work, params, buf);
+  std::vector<float> work_buf;
+  const std::vector<float>* wp = &logits;
+  if (!no_penalties) {
+    work_buf = logits;
+    apply_penalties(work_buf, params, buf);
+    wp = &work_buf;
+  }
+  const std::vector<float>& work = *wp;
 
   // temp<=0 贪心（SamplingParams::greedy()）
   if (params.greedy()) return argmax_of(work);
@@ -57,37 +63,61 @@ std::uint32_t sample_token(const std::vector<float>& logits, const SamplingParam
   const float temperature = params.temperature > 0.0f ? params.temperature : 1.0f;
   const float inv_t = 1.0f / temperature;
 
-  float max_scaled = -std::numeric_limits<float>::infinity();
+  float max_v = -std::numeric_limits<float>::infinity();
   for (float v : work) {
-    if (v == -std::numeric_limits<float>::infinity()) continue;
-    max_scaled = std::max(max_scaled, v * inv_t);
+    if (v > max_v) max_v = v;
   }
+  const float max_scaled = max_v * inv_t;
   if (!std::isfinite(max_scaled)) {
     throw Error(Error::Code::InvalidArgument, "sampler: all logits are -inf");
   }
 
-  // softmax（max-subtracted）-> (prob, index) 候选
+  // 在做 exp() 与排序前先按对数域阈值裁剪（对 FP32 softmax 数学等价，避免 248K 次 exp + 全排序）
+  const float base_cutoff_scaled =
+      params.min_p > 0.0f ? (max_scaled + std::log(params.min_p) - 1.0e-4f) : (max_scaled - 20.0f);
+  const float raw_cutoff = base_cutoff_scaled * temperature;
+
   std::vector<std::pair<float, std::uint32_t>> cand;
-  cand.reserve(work.size());
-  double sum = 0.0;
+  cand.reserve(256);
   for (std::size_t i = 0; i < work.size(); ++i) {
     const float v = work[i];
-    if (v == -std::numeric_limits<float>::infinity()) continue;
-    const double p = std::exp(static_cast<double>(v * inv_t - max_scaled));
-    if (p <= 0.0) continue;
-    cand.emplace_back(static_cast<float>(p), static_cast<std::uint32_t>(i));
-    sum += p;
+    if (v >= raw_cutoff) {
+      cand.emplace_back(v, static_cast<std::uint32_t>(i));
+    }
   }
-  if (cand.empty() || sum <= 0.0) {
-    return argmax_of(work);
+  // 极端情况下（如大量 -inf/接近值）回退保留全部非 -inf
+  if (cand.empty()) {
+    cand.reserve(work.size());
+    for (std::size_t i = 0; i < work.size(); ++i) {
+      if (work[i] != -std::numeric_limits<float>::infinity()) {
+        cand.emplace_back(work[i], static_cast<std::uint32_t>(i));
+      }
+    }
   }
-  for (auto& c : cand) c.first = static_cast<float>(static_cast<double>(c.first) / sum);
 
   auto by_prob = [](const std::pair<float, std::uint32_t>& a,
                     const std::pair<float, std::uint32_t>& b) {
     if (a.first != b.first) return a.first > b.first;
     return a.second < b.second;
   };
+
+  // top_k 在单调的 logit 域先截断，只对前 k 个计算 exp()
+  if (params.top_k > 0 && static_cast<std::size_t>(params.top_k) < cand.size()) {
+    std::partial_sort(cand.begin(), cand.begin() + params.top_k, cand.end(), by_prob);
+    cand.resize(static_cast<std::size_t>(params.top_k));
+  }
+
+  // softmax（max-subtracted）-> (prob, index) 候选
+  double sum = 0.0;
+  for (auto& c : cand) {
+    const double p = std::exp(static_cast<double>(c.first * inv_t - max_scaled));
+    c.first = static_cast<float>(p);
+    sum += p;
+  }
+  if (cand.empty() || sum <= 0.0) {
+    return argmax_of(work);
+  }
+  for (auto& c : cand) c.first = static_cast<float>(static_cast<double>(c.first) / sum);
 
   // min_p：prob < min_p * max_prob 的候选截断
   if (params.min_p > 0.0f) {
@@ -97,12 +127,6 @@ std::uint32_t sample_token(const std::vector<float>& logits, const SamplingParam
     cand.erase(std::remove_if(cand.begin(), cand.end(),
                               [&](const auto& c) { return c.first < threshold; }),
                cand.end());
-  }
-
-  // top_k：保留概率最高的前 k 个（平局按索引升序）
-  if (params.top_k > 0 && static_cast<std::size_t>(params.top_k) < cand.size()) {
-    std::partial_sort(cand.begin(), cand.begin() + params.top_k, cand.end(), by_prob);
-    cand.resize(static_cast<std::size_t>(params.top_k));
   }
 
   // top_p：按概率降序累计，直到累计 >= top_p（至少保留第一个）

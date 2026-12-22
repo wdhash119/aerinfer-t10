@@ -2973,7 +2973,8 @@ class TpFastForward {
                                   const std::vector<std::uint32_t>& positions,
                                   std::vector<GpuModelState>& slot_states,
                                   std::vector<std::unique_ptr<GpuPleRuntime>>& ples, bool ple_env,
-                                  std::vector<int>* out_tokens);
+                                  std::vector<int>* out_tokens,
+                                  std::vector<std::vector<float>>* out_logits);
   bool try_run_mtp_batch_graph(const std::vector<int>& slot_ids,
                                const std::vector<std::uint32_t>& positions, std::uint32_t n_verify,
                                const std::vector<std::uint32_t>& next_k_draft,
@@ -10023,13 +10024,15 @@ struct TpBatchGraphKey {
   bool ple_on = false;
   bool gdn_shard = false;
   bool hc_q8_direct = false;
+  bool full_logits = false;
 
   bool operator==(const TpBatchGraphKey& o) const noexcept {
     if (device != o.device || geom_hash != o.geom_hash || weight_table != o.weight_table ||
         rt_ptr != o.rt_ptr || weight_evictions != o.weight_evictions ||
         expert_evictions != o.expert_evictions || B != o.B ||
         attn_fast_mask != o.attn_fast_mask || qsa_active_mask != o.qsa_active_mask ||
-        ple_on != o.ple_on || gdn_shard != o.gdn_shard || hc_q8_direct != o.hc_q8_direct) {
+        ple_on != o.ple_on || gdn_shard != o.gdn_shard || hc_q8_direct != o.hc_q8_direct ||
+        full_logits != o.full_logits) {
       return false;
     }
     for (std::uint32_t b = 0; b < B; ++b) {
@@ -10061,6 +10064,10 @@ struct TpBatchDecodeGraphEntry {
   std::int32_t* h_err = nullptr;
   float* h_pairs = nullptr;
   std::size_t h_pairs_cap = 0;
+  float* h_logits = nullptr;
+  std::size_t h_logits_cap = 0;
+  std::size_t logits_nloc = 0;
+  bool logits_row_split = false;
   std::vector<std::uint32_t> ple_layers;
   std::vector<cudaGraphExec_t> seg_execs;
   std::uint64_t hits = 0;
@@ -10109,6 +10116,11 @@ struct TpBatchDecodeGraphEntry {
       h_pairs = nullptr;
       h_pairs_cap = 0;
     }
+    if (h_logits != nullptr) {
+      cudaFreeHost(h_logits);
+      h_logits = nullptr;
+      h_logits_cap = 0;
+    }
     ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "cb batch graph stream");
     ck(cudaEventCreateWithFlags(&ev_to_ple, cudaEventDisableTiming), "cb batch graph ev_to_ple");
     ck(cudaEventCreateWithFlags(&ev_from_ple, cudaEventDisableTiming),
@@ -10127,6 +10139,17 @@ struct TpBatchDecodeGraphEntry {
     }
     ck(cudaMallocHost(&h_pairs, n * sizeof(float)), "cb batch graph h_pairs");
     h_pairs_cap = n;
+  }
+
+  void ensure_h_logits(std::size_t n) {
+    if (n <= h_logits_cap && h_logits != nullptr) return;
+    if (h_logits != nullptr) {
+      cudaFreeHost(h_logits);
+      h_logits = nullptr;
+      h_logits_cap = 0;
+    }
+    ck(cudaMallocHost(&h_logits, n * sizeof(float)), "cb batch graph h_logits");
+    h_logits_cap = n;
   }
 };
 
@@ -10342,7 +10365,8 @@ inline TpMtpBatchGraphCache& tp_mtp_batch_graph_cache() {
 bool TpFastForward::try_run_decode_batch_graph(
     const std::vector<int>& slot_ids, const std::vector<std::uint32_t>& positions,
     std::vector<GpuModelState>& slot_states, std::vector<std::unique_ptr<GpuPleRuntime>>& ples,
-    bool ple_env, std::vector<int>* out_tokens) {
+    bool ple_env, std::vector<int>* out_tokens,
+    std::vector<std::vector<float>>* out_logits) {
   const std::size_t B = tokens_.size();
   if (!parse_cb_batch_graph_enabled() || !dev_route_ || B < 2 ||
       B > static_cast<std::size_t>(kMaxTpSlots)) {
@@ -10379,6 +10403,7 @@ bool TpFastForward::try_run_decode_batch_graph(
     if (ple_env && b < ples.size() && ples[b]->active()) any_ple_active = true;
   }
   want.ple_on = any_ple_active;
+  want.full_logits = (out_logits != nullptr);
 
   bool graph_hit = false;
   TpBatchDecodeGraphEntry& ge = tp_batch_decode_graph_cache().find_or_evict(want, &graph_hit);
@@ -10519,6 +10544,11 @@ bool TpFastForward::try_run_decode_batch_graph(
     ge.d_emb_partial = palloc(hidden, "cb_g_emb_partial");
 
     ge.ensure_h_pairs(loc_pairs_n * tp_sz);
+    if (want.full_logits) {
+      const std::size_t max_row =
+          ((static_cast<std::size_t>(g_.vocab) + tp_sz - 1u) / tp_sz) * tp_sz;
+      ge.ensure_h_logits(B * std::max<std::size_t>(g_.vocab, max_row));
+    }
 
     // 预加载全部层权重 + final HC + lm_head 到 tp_weight_cache
     const std::size_t fb_before = gpu_tp_weight_cache_info().fallbacks;
@@ -10878,26 +10908,45 @@ bool TpFastForward::try_run_decode_batch_graph(
           const std::uint64_t nloc = lm.local_rows;
           float* d_local_all = lalloc(B * static_cast<std::size_t>(nloc), "cb_g_lm_local");
           gemv_multi_dev(lm.w, d_finals, mtok, d_local_all, stream_);
-          float* d_pair_local = lalloc(loc_pairs_n, "cb_g_pair_loc");
-          for (std::size_t b = 0; b < B; ++b) {
-            k_local_topk_f32<<<1, 256, 0, stream_>>>(
-                d_local_all + b * static_cast<std::size_t>(nloc), static_cast<std::uint32_t>(nloc),
-                static_cast<std::uint32_t>(lm.rows_begin), 1, static_cast<int>(kPairFloats),
-                d_pair_local + b * kPairFloats);
-          }
-          ck(cudaGetLastError(), "cb_g lm_head topk");
-          if (lm.mode == parallel::TpShardMode::RowSplit && tp_sz > 1) {
-            float* d_pair_whole = lalloc(loc_pairs_n * tp_sz, "cb_g_pair_all");
-            DeviceBuffer lb(d_pair_local, loc_pairs_n * sizeof(float), rt_dev);
-            DeviceBuffer wb(d_pair_whole, loc_pairs_n * tp_sz * sizeof(float), rt_dev);
-            parallel::tp_allgather_rows(rt_, lb, wb);
-            ck(cudaMemcpyAsync(ge.h_pairs, d_pair_whole, loc_pairs_n * tp_sz * sizeof(float),
-                               cudaMemcpyDeviceToHost, stream_),
-               "cb_g pair D2H");
+          if (want.full_logits) {
+            const std::size_t loc_logits_n = B * static_cast<std::size_t>(nloc);
+            ge.logits_nloc = static_cast<std::size_t>(nloc);
+            ge.logits_row_split = (lm.mode == parallel::TpShardMode::RowSplit && tp_sz > 1);
+            if (ge.logits_row_split) {
+              float* d_whole_all = lalloc(loc_logits_n * tp_sz, "cb_g_lm_whole");
+              DeviceBuffer lb(d_local_all, loc_logits_n * sizeof(float), rt_dev);
+              DeviceBuffer wb(d_whole_all, loc_logits_n * tp_sz * sizeof(float), rt_dev);
+              parallel::tp_allgather_rows(rt_, lb, wb);
+              ck(cudaMemcpyAsync(ge.h_logits, d_whole_all, loc_logits_n * tp_sz * sizeof(float),
+                                 cudaMemcpyDeviceToHost, stream_),
+                 "cb_g logits D2H");
+            } else {
+              ck(cudaMemcpyAsync(ge.h_logits, d_local_all, loc_logits_n * sizeof(float),
+                                 cudaMemcpyDeviceToHost, stream_),
+                 "cb_g logits D2H single");
+            }
           } else {
-            ck(cudaMemcpyAsync(ge.h_pairs, d_pair_local, loc_pairs_n * sizeof(float),
-                               cudaMemcpyDeviceToHost, stream_),
-               "cb_g pair D2H single");
+            float* d_pair_local = lalloc(loc_pairs_n, "cb_g_pair_loc");
+            for (std::size_t b = 0; b < B; ++b) {
+              k_local_topk_f32<<<1, 256, 0, stream_>>>(
+                  d_local_all + b * static_cast<std::size_t>(nloc), static_cast<std::uint32_t>(nloc),
+                  static_cast<std::uint32_t>(lm.rows_begin), 1, static_cast<int>(kPairFloats),
+                  d_pair_local + b * kPairFloats);
+            }
+            ck(cudaGetLastError(), "cb_g lm_head topk");
+            if (lm.mode == parallel::TpShardMode::RowSplit && tp_sz > 1) {
+              float* d_pair_whole = lalloc(loc_pairs_n * tp_sz, "cb_g_pair_all");
+              DeviceBuffer lb(d_pair_local, loc_pairs_n * sizeof(float), rt_dev);
+              DeviceBuffer wb(d_pair_whole, loc_pairs_n * tp_sz * sizeof(float), rt_dev);
+              parallel::tp_allgather_rows(rt_, lb, wb);
+              ck(cudaMemcpyAsync(ge.h_pairs, d_pair_whole, loc_pairs_n * tp_sz * sizeof(float),
+                                 cudaMemcpyDeviceToHost, stream_),
+                 "cb_g pair D2H");
+            } else {
+              ck(cudaMemcpyAsync(ge.h_pairs, d_pair_local, loc_pairs_n * sizeof(float),
+                                 cudaMemcpyDeviceToHost, stream_),
+                 "cb_g pair D2H single");
+            }
           }
           ck(cudaMemcpyAsync(ge.h_err, dr_err_, sizeof(std::int32_t), cudaMemcpyDeviceToHost,
                              stream_),
@@ -10972,7 +11021,41 @@ bool TpFastForward::try_run_decode_batch_graph(
                 "gpu_model tp cb_batch_graph: devroute expert id out of range");
   }
 
-  if (out_tokens != nullptr) {
+  if (want.full_logits) {
+    out_logits->resize(B);
+    const std::size_t nloc = ge.logits_nloc;
+    for (std::size_t b = 0; b < B; ++b) {
+      (*out_logits)[b].resize(g_.vocab);
+      if (ge.logits_row_split) {
+        for (std::size_t r = 0; r < tp_sz; ++r) {
+          const std::size_t dst_off = r * nloc;
+          if (dst_off >= static_cast<std::size_t>(g_.vocab)) break;
+          const std::size_t copy_n =
+              std::min<std::size_t>(nloc, static_cast<std::size_t>(g_.vocab) - dst_off);
+          std::memcpy((*out_logits)[b].data() + dst_off,
+                      ge.h_logits + (r * B + b) * nloc, copy_n * sizeof(float));
+        }
+      } else {
+        std::memcpy((*out_logits)[b].data(), ge.h_logits + b * nloc,
+                    static_cast<std::size_t>(g_.vocab) * sizeof(float));
+      }
+    }
+    if (out_tokens != nullptr) {
+      out_tokens->assign(B, 0);
+      for (std::size_t b = 0; b < B; ++b) {
+        const auto& lv = (*out_logits)[b];
+        int best_id = 0;
+        float best_v = lv.empty() ? -1.0e30f : lv[0];
+        for (std::size_t v = 1; v < lv.size(); ++v) {
+          if (lv[v] > best_v) {
+            best_v = lv[v];
+            best_id = static_cast<int>(v);
+          }
+        }
+        (*out_tokens)[b] = best_id;
+      }
+    }
+  } else if (out_tokens != nullptr) {
     out_tokens->assign(B, 0);
     const bool row_split = (tp_sz > 1);
     if (row_split) {
@@ -11172,8 +11255,8 @@ bool TpFastForward::run_decode_batch(const std::vector<int>& slot_ids,
     }
   }
 
-  if (out_logits == nullptr &&
-      try_run_decode_batch_graph(slot_ids, positions, slot_states, ples, ple_env, out_tokens)) {
+  if (try_run_decode_batch_graph(slot_ids, positions, slot_states, ples, ple_env, out_tokens,
+                                 out_logits)) {
     return true;
   }
 
