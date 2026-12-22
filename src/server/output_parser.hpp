@@ -127,20 +127,25 @@ inline bool parse_one_tool_call(std::string_view raw, std::uint64_t seq_num, boo
 // 非流式解析完整输出 -> reasoning + content + tool_calls。
 inline ParsedOutput parse_model_output(std::string_view text, bool parse_thinking,
                                        bool parse_tools, bool anthropic_ids,
-                                       std::uint64_t id_base = 1) {
+                                       std::uint64_t id_base = 1,
+                                       bool start_in_think = false) {
   ParsedOutput res;
   std::string remaining(text);
 
   if (parse_thinking) {
     static constexpr std::string_view kOpen = "<think>";
     static constexpr std::string_view kClose = "</think>";
-    // 若模板已在 prompt 末尾注入了 <think>，模型输出会直接从思考正文开始、只带 </think>
+    // 若模板已在 prompt 末尾注入了 <think>，模型输出会直接从思考正文开始、只带 </think>（或被截断未闭合）
     const std::size_t first_open = remaining.find(kOpen);
     const std::size_t first_close = remaining.find(kClose);
     if (first_close != std::string::npos &&
         (first_open == std::string::npos || first_close < first_open)) {
       res.reasoning.append(remaining, 0, first_close);
       remaining.erase(0, first_close + kClose.size());
+    } else if (start_in_think && first_open == std::string::npos &&
+               first_close == std::string::npos) {
+      res.reasoning = std::move(remaining);
+      remaining.clear();
     }
     std::string cleaned;
     std::size_t pos = 0;
@@ -258,8 +263,10 @@ inline std::size_t trailing_partial_tag_len(std::string_view buf, std::string_vi
 // 若启用了 parse_tools，检测到 <tool_call> 后把后续工具块缓冲到流结束由调用方统一发出 tool_calls。
 class StreamTagSplitter {
  public:
-  StreamTagSplitter(bool parse_thinking, bool parse_tools)
-      : parse_thinking_(parse_thinking), parse_tools_(parse_tools) {}
+  StreamTagSplitter(bool parse_thinking, bool parse_tools, bool start_in_think = false)
+      : parse_thinking_(parse_thinking),
+        parse_tools_(parse_tools),
+        in_think_(parse_thinking && start_in_think) {}
 
   struct Delta {
     std::string reasoning;

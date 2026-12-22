@@ -22,6 +22,7 @@
 //   - 不接并行 KV arena / DeviceArena（真实引擎的 KV 状态在主机 Session/GpuModelState 里）；
 //   - 2TP+2PP（pp != 1）抛 Unsupported；TP 仅支持真实 bundle + GPU 前向（合成/CPU 路径拒绝）。
 #include "cpu_reference_engine.hpp"
+#include "runtime_stats.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -1110,9 +1111,13 @@ class ReferenceEngine final : public Engine {
         double v_ms = 0.0, r_ms = 0.0, d_ms = 0.0;
         backend_->mtp_step(verify_tokens, pos, next_k, &out_tokens, &next_drafts, &accepted,
                            &v_ms, &r_ms, &d_ms);
-        ++mtp_rounds;
+        mtp_rounds += 1;
         mtp_drafted += static_cast<std::uint64_t>(verify_tokens.size() - 1);
         mtp_accepted += accepted;
+        pt10::telemetry::runtime_stats().mtp_rounds.fetch_add(1, std::memory_order_relaxed);
+        pt10::telemetry::runtime_stats().mtp_drafted.fetch_add(
+            static_cast<std::uint64_t>(verify_tokens.size() - 1), std::memory_order_relaxed);
+        pt10::telemetry::runtime_stats().mtp_accepted.fetch_add(accepted, std::memory_order_relaxed);
         mtp_verify_ms += v_ms;
         mtp_rollback_ms += r_ms;
         mtp_draft_ms += d_ms;
@@ -1422,6 +1427,7 @@ class ReferenceEngine final : public Engine {
       return false;
     }
     ++a.completion;
+    pt10::telemetry::runtime_stats().decode_tokens_total.fetch_add(1, std::memory_order_relaxed);
     if (!a.use_mtp && static_cast<std::uint64_t>(token) < profile_.vocab) {
       a.sampler_buf.observe(token);
     }
@@ -1529,6 +1535,18 @@ class ReferenceEngine final : public Engine {
     active.reserve(max_slots);
 
     for (;;) {
+      std::uint64_t n_pref = 0, n_dec = 0;
+      for (const auto& item : active) {
+        if (item.prefilling) ++n_pref;
+        else ++n_dec;
+      }
+      {
+        auto& ts = pt10::telemetry::runtime_stats();
+        ts.active_prefill.store(n_pref, std::memory_order_relaxed);
+        ts.active_decode.store(n_dec, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> qlk(cb_mu_);
+        ts.queue_depth.store(cb_queue_.size(), std::memory_order_relaxed);
+      }
       // 1. 准入阶段：只要有空闲槽位与待调度请求，立即预填并吐出首 token（消除队头阻塞）
       for (;;) {
         std::shared_ptr<CbJob> next_job;
@@ -1629,6 +1647,17 @@ class ReferenceEngine final : public Engine {
               a.prefill_done = prefix_hit_len;
             }
           }
+          {
+            auto& ts = pt10::telemetry::runtime_stats();
+            ts.prompt_tokens_total.fetch_add(prompt_len, std::memory_order_relaxed);
+            if (allow_prefix_cache) {
+              ts.prefix_lookups.fetch_add(1, std::memory_order_relaxed);
+              if (prefix_hit_len > 0) {
+                ts.prefix_hits.fetch_add(1, std::memory_order_relaxed);
+                ts.prefix_hit_tokens_total.fetch_add(prefix_hit_len, std::memory_order_relaxed);
+              }
+            }
+          }
           const std::uint32_t rem_prompt = prompt_len - prefix_hit_len;
           if (prefill_chunk > 0 && rem_prompt > prefill_chunk) {
             // M22-2 / M25-2 / M26-1 统一 Chunked Prefill（非 MTP 与 MTP 均走同一分块与 Chunk-0 Prefix Cache 路径）：
@@ -1637,6 +1666,8 @@ class ReferenceEngine final : public Engine {
             std::vector<int> chunk(prompt.begin() + prefix_hit_len,
                                    prompt.begin() + prefix_hit_len + prefill_chunk);
             backend_->step(chunk, prefix_hit_len, nullptr, &a.logits);
+            pt10::telemetry::runtime_stats().prefill_tokens_total.fetch_add(
+                chunk.size(), std::memory_order_relaxed);
             a.pos = backend_->position();
             a.prefill_done = prefix_hit_len + prefill_chunk;
             a.prefilling = true;
@@ -1688,6 +1719,8 @@ class ReferenceEngine final : public Engine {
               const std::uint32_t init_k =
                   a.max_new > 1 ? std::min<std::uint32_t>(a.mtp_k, a.max_new - 1) : 0u;
               backend_->mtp_prefill(suffix, init_k, &first_tok, &a.drafts);
+              pt10::telemetry::runtime_stats().prefill_tokens_total.fetch_add(
+                  suffix.size(), std::memory_order_relaxed);
               a.t_prefill = Clock::now();
               a.usage.prefill_ms =
                   std::max(std::chrono::duration<double, std::milli>(a.t_prefill - next_job->t_start)
@@ -1698,6 +1731,8 @@ class ReferenceEngine final : public Engine {
               cb_emit_token(a, static_cast<std::uint32_t>(first_tok));
             } else {
               backend_->step(suffix, prefix_hit_len, nullptr, &a.logits);
+              pt10::telemetry::runtime_stats().prefill_tokens_total.fetch_add(
+                  suffix.size(), std::memory_order_relaxed);
               a.t_prefill = Clock::now();
               a.usage.prefill_ms =
                   std::max(std::chrono::duration<double, std::milli>(a.t_prefill - next_job->t_start)
@@ -1849,6 +1884,12 @@ class ReferenceEngine final : public Engine {
                                      &out_drafts, &out_acc);
             for (std::size_t b = 0; b < mtp_idx.size(); ++b) {
               auto& a = active[mtp_idx[b]];
+              {
+                auto& ts = pt10::telemetry::runtime_stats();
+                ts.mtp_rounds.fetch_add(1, std::memory_order_relaxed);
+                ts.mtp_drafted.fetch_add(target_nv > 1 ? (target_nv - 1) : 0u, std::memory_order_relaxed);
+                ts.mtp_accepted.fetch_add(out_acc[b], std::memory_order_relaxed);
+              }
               a.pos += out_acc[b] + 1u;
               for (int ot : out_toks[b]) {
                 a.cur_token = ot;
@@ -1906,6 +1947,12 @@ class ReferenceEngine final : public Engine {
             std::uint32_t accepted = 0;
             backend_->mtp_step(vtoks, a.pos, next_k, &out_toks, &next_drafts, &accepted,
                                nullptr, nullptr, nullptr);
+            {
+              auto& ts = pt10::telemetry::runtime_stats();
+              ts.mtp_rounds.fetch_add(1, std::memory_order_relaxed);
+              ts.mtp_drafted.fetch_add(vtoks.size() > 1 ? (vtoks.size() - 1) : 0u, std::memory_order_relaxed);
+              ts.mtp_accepted.fetch_add(accepted, std::memory_order_relaxed);
+            }
             a.pos = backend_->position();
             for (int ot : out_toks) {
               a.cur_token = ot;

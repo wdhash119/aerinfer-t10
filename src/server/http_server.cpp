@@ -27,6 +27,7 @@
 #include "pt10/tokenizer.hpp"
 #include "server/json_mini.hpp"
 #include "server/output_parser.hpp"
+#include "engine/runtime_stats.hpp"
 #include "model/vision_image_decode.hpp"
 #include "model/vision_inject.hpp"
 #include "tokenizer/bpe_tokenizer.hpp"
@@ -394,6 +395,9 @@ struct HttpServer::Impl {
   std::uint16_t port = 0;
   std::atomic<bool> running{false};
   std::thread accept_thread;
+  std::thread stats_thread;
+  std::mutex stats_mu;
+  std::condition_variable stats_cv;
   std::vector<std::thread> conns;
   std::mutex conns_mu;
 
@@ -401,6 +405,7 @@ struct HttpServer::Impl {
   struct ReqMeta {
     bool parse_thinking = true;
     bool disable_thinking = false;
+    bool starts_in_think = false;
     bool parse_tools = false;
     bool is_responses = false;
     std::string response_id;
@@ -900,6 +905,18 @@ struct HttpServer::Impl {
     if (const auto* bpe = dynamic_cast<const BpeTokenizer*>(tok.get())) add_bos = bpe->add_bos_default();
     const std::vector<int> prompt_tokens = tok->encode(prompt_text, add_bos, /*parse_special=*/true);
 
+    const bool completions_style_pre = !req.raw_prompt.empty();
+    const std::size_t last_think_open = prompt_text.rfind("<think>");
+    const std::size_t last_think_close = prompt_text.rfind("</think>");
+    const bool prompt_starts_in_think =
+        !completions_style_pre && meta.parse_thinking &&
+        last_think_open != std::string::npos &&
+        (last_think_close == std::string::npos || last_think_open > last_think_close);
+    if (prompt_starts_in_think) {
+      std::lock_guard<std::mutex> lk(meta_mu);
+      meta_map[req.request_id].starts_in_think = true;
+    }
+
     const std::int64_t created = unix_now();
     const std::string model_out = req.model.empty() ? eng.info().model : req.model;
 
@@ -938,7 +955,8 @@ struct HttpServer::Impl {
     const bool completions_style = !req.raw_prompt.empty();
     const bool use_splitter = !completions_style && (meta.parse_thinking || meta.parse_tools);
     detail::StreamTagSplitter splitter(meta.parse_thinking && !completions_style,
-                                       meta.parse_tools && !completions_style);
+                                       meta.parse_tools && !completions_style,
+                                       prompt_starts_in_think);
     const std::string stream_id = meta.is_responses
                                       ? (meta.response_id.empty() ? ("resp-" + hex_id(seq.fetch_add(1) + 1)) : meta.response_id)
                                       : (std::string(completions_style ? "cmpl-" : "chatcmpl-") +
@@ -1586,7 +1604,8 @@ struct HttpServer::Impl {
             ? detail::ParsedOutput{{}, resp.text, {}}
             : detail::parse_model_output(resp.text, meta.parse_thinking, meta.parse_tools,
                                          gr.family == ApiFamily::Anthropic,
-                                         seq.fetch_add(16) + 1);
+                                         seq.fetch_add(16) + 1,
+                                         meta.starts_in_think);
 
     if (gr.family == ApiFamily::Anthropic) {
       json_mini::Array blocks;
@@ -2251,6 +2270,71 @@ void HttpServer::start(bool block) {
     }
   });
 
+  // 周期性状态日志（默认每 5 秒输出一次；PT10_STATS_INTERVAL_S=0 可关闭）
+  const int stats_interval_s = []() {
+    const char* e = std::getenv("PT10_STATS_INTERVAL_S");
+    if (!e || !*e) return 5;
+    const int v = std::atoi(e);
+    return v < 0 ? 0 : v;
+  }();
+  if (stats_interval_s > 0) {
+    im.stats_thread = std::thread([this, stats_interval_s] {
+      Impl& im2 = *impl_;
+      auto& ts = pt10::telemetry::runtime_stats();
+      std::uint64_t last_prefill_tok = ts.prefill_tokens_total.load(std::memory_order_relaxed);
+      std::uint64_t last_decode_tok = ts.decode_tokens_total.load(std::memory_order_relaxed);
+      auto last_t = std::chrono::steady_clock::now();
+      while (im2.running.load()) {
+        std::unique_lock<std::mutex> lk(im2.stats_mu);
+        im2.stats_cv.wait_for(lk, std::chrono::seconds(stats_interval_s),
+                              [&] { return !im2.running.load(); });
+        if (!im2.running.load()) break;
+        const auto now = std::chrono::steady_clock::now();
+        const double dt = std::max(
+            std::chrono::duration<double>(now - last_t).count(), 1.0e-6);
+        last_t = now;
+
+        const std::uint64_t cur_pf = ts.prefill_tokens_total.load(std::memory_order_relaxed);
+        const std::uint64_t cur_dc = ts.decode_tokens_total.load(std::memory_order_relaxed);
+        const double pf_tps = static_cast<double>(cur_pf - last_prefill_tok) / dt;
+        const double dc_tps = static_cast<double>(cur_dc - last_decode_tok) / dt;
+        last_prefill_tok = cur_pf;
+        last_decode_tok = cur_dc;
+
+        const std::uint64_t ap = ts.active_prefill.load(std::memory_order_relaxed);
+        const std::uint64_t ad = ts.active_decode.load(std::memory_order_relaxed);
+        const std::uint64_t aq = ts.queue_depth.load(std::memory_order_relaxed);
+        const std::uint64_t p_tot = ts.prompt_tokens_total.load(std::memory_order_relaxed);
+        const std::uint64_t p_hit = ts.prefix_hit_tokens_total.load(std::memory_order_relaxed);
+        const std::uint64_t pf_lk = ts.prefix_lookups.load(std::memory_order_relaxed);
+        const std::uint64_t pf_ht = ts.prefix_hits.load(std::memory_order_relaxed);
+        const std::uint64_t m_rnd = ts.mtp_rounds.load(std::memory_order_relaxed);
+        const std::uint64_t m_drf = ts.mtp_drafted.load(std::memory_order_relaxed);
+        const std::uint64_t m_acc = ts.mtp_accepted.load(std::memory_order_relaxed);
+
+        const double hit_pct = p_tot > 0 ? (100.0 * static_cast<double>(p_hit) / static_cast<double>(p_tot)) : 0.0;
+        const double acc_pct = m_drf > 0 ? (100.0 * static_cast<double>(m_acc) / static_cast<double>(m_drf)) : 0.0;
+        const double tok_step = m_rnd > 0 ? (static_cast<double>(m_rnd + m_acc) / static_cast<double>(m_rnd)) : 0.0;
+
+        std::fprintf(stderr,
+                     "[stats] req=%llu active(p=%llu d=%llu q=%llu) | "
+                     "prefill=%.1f tok/s | decode=%.1f tok/s | "
+                     "pfx_hit=%.1f%% (%llu/%llu tok, %llu/%llu req) | "
+                     "draft_acc=%.1f%% (%llu/%llu, %.2f tok/step) | "
+                     "err=%llu cancel=%llu\n",
+                     (unsigned long long)im2.requests.load(std::memory_order_relaxed),
+                     (unsigned long long)ap, (unsigned long long)ad, (unsigned long long)aq,
+                     pf_tps, dc_tps, hit_pct,
+                     (unsigned long long)p_hit, (unsigned long long)p_tot,
+                     (unsigned long long)pf_ht, (unsigned long long)pf_lk,
+                     acc_pct, (unsigned long long)m_acc, (unsigned long long)m_drf, tok_step,
+                     (unsigned long long)im2.errors.load(std::memory_order_relaxed),
+                     (unsigned long long)im2.cancelled.load(std::memory_order_relaxed));
+        std::fflush(stderr);
+      }
+    });
+  }
+
   if (block) {
     // 阻塞模式：由 accept 线程持续服务，直到进程被终止或 stop() 被其它线程调用。
     if (im.accept_thread.joinable()) im.accept_thread.join();
@@ -2260,6 +2344,8 @@ void HttpServer::start(bool block) {
 void HttpServer::stop() {
   Impl& im = *impl_;
   if (!im.running.exchange(false)) return;
+  im.stats_cv.notify_all();
+  if (im.stats_thread.joinable()) im.stats_thread.join();
   if (im.listen_fd >= 0) {
     ::shutdown(im.listen_fd, SHUT_RDWR);
     ::close(im.listen_fd);

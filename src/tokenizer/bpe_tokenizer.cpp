@@ -502,6 +502,11 @@ std::string BpeTokenizer::decode_incremental(const std::vector<int>& new_tokens,
   for (const int id : new_tokens) {
     if (id >= 0 && static_cast<std::size_t>(id) < meta_.token_type.size() &&
         (meta_.token_type[id] == 3 || meta_.token_type[id] == 4)) {
+      const std::string& tok_s = meta_.tokens[id];
+      if (tok_s == "<think>" || tok_s == "</think>" ||
+          tok_s == "<tool_call>" || tok_s == "</tool_call>") {
+        buf += tok_s;
+      }
       continue;
     }
     buf += decode_token_bytes(id, scratch);

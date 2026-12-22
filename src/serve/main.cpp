@@ -220,6 +220,8 @@ int main(int argc, char** argv) {
   std::string kv_dtype_flag;
   bool vision_enabled = false;
   std::string vision_model_path;
+  bool default_max_tokens_explicit = false;
+  bool qwen4_mode = false;
 
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -246,7 +248,10 @@ int main(int argc, char** argv) {
     else if (a == "--port") cfg.port = uint16_t(std::strtoul(next("--port").c_str(), nullptr, 10));
     else if (a == "--api-key") cfg.api_keys.push_back(next("--api-key"));
     else if (a == "--max-concurrency") max_concurrency = std::atoi(next("--max-concurrency").c_str());
-    else if (a == "--default-max-tokens") cfg.default_max_tokens = uint32_t(std::strtoul(next("--default-max-tokens").c_str(), nullptr, 10));
+    else if (a == "--default-max-tokens") {
+      cfg.default_max_tokens = uint32_t(std::strtoul(next("--default-max-tokens").c_str(), nullptr, 10));
+      default_max_tokens_explicit = true;
+    }
     else if (a == "--no-anthropic-version") cfg.require_anthropic_version = false;
     else if (a == "--delay-us") delay_us = std::atoi(next("--delay-us").c_str());
     else if (a == "--topology") topology_spec = next("--topology");
@@ -316,7 +321,10 @@ int main(int argc, char** argv) {
       set_env_kv("PT10_VISION_MODEL", vision_model_path);
     } else if (a == "--vision-max-pixels") {
       set_env_kv("PT10_VISION_MAX_PIXELS", next("--vision-max-pixels"));
-    } else if (a == "--qwen4" || a == "--qwen4-defaults") apply_qwen4_defaults();
+    } else if (a == "--qwen4" || a == "--qwen4-defaults") {
+      qwen4_mode = true;
+      apply_qwen4_defaults();
+    }
     else if (a == "--help" || a == "-h") { usage(); return 0; }
     else {
       std::fprintf(stderr, "unknown arg: %s\n", a.c_str());
@@ -325,6 +333,9 @@ int main(int argc, char** argv) {
     }
   }
 
+  if (qwen4_mode && !default_max_tokens_explicit && cfg.default_max_tokens == 1024u) {
+    cfg.default_max_tokens = 32768u;
+  }
   if (!kv_dtype_flag.empty() &&
       kv_dtype_flag != "f16" && kv_dtype_flag != "fp16" &&
       kv_dtype_flag != "f32" && kv_dtype_flag != "fp32") {
